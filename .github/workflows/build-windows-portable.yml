@@ -32,11 +32,10 @@ jobs:
           sudo apt-get install -y nodejs npm python3-pip
           sudo npm install -g coffee-script@1.12.7
           python3 -m pip install --user jsmin
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "Checking installed tools..."
-          coffee --version
-          jsmin --help
+          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
+          export PATH="$(python3 -m site --user-base)/bin:$PATH"
+          command -v coffee
+          command -v jsmin
 
       - name: Build original application
         working-directory: upstream
