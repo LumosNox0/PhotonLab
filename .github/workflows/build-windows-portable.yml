@@ -1,0 +1,123 @@
+
+name: build-windows-portable
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'zenphoton-portable-wrapper/zenphoton-portable/**'
+      - '.github/workflows/build-windows-portable.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-upstream:
+    name: Build original Zen Photon Garden
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout original source
+        uses: actions/checkout@v4
+        with:
+          repository: billyoc/zenphoton
+          ref: master
+          path: upstream
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jsmin
+          npm install -g coffee-script@1.12.7
+
+      - name: Build original application
+        working-directory: upstream
+        run: bash build.sh
+
+      - name: Verify generated files
+        run: |
+          test -f upstream/html/index.html
+          test -f upstream/html/zenphoton.js
+          test -f upstream/html/rayworker.js
+          test -f upstream/html/rayworker-asm.js
+
+      - name: Upload original application
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenphoton-html
+          path: upstream/html/
+
+  build-windows:
+    name: Package and test Windows x64
+    needs: build-upstream
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout wrapper
+        uses: actions/checkout@v4
+
+      - name: Download original application
+        uses: actions/download-artifact@v4
+        with:
+          name: zenphoton-html
+          path: zenphoton-portable-wrapper/zenphoton-portable/app-content
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        working-directory: zenphoton-portable-wrapper/zenphoton-portable
+        run: npm install
+
+      - name: Build portable application
+        working-directory: zenphoton-portable-wrapper/zenphoton-portable
+        run: npm run dist
+
+      - name: Prepare portable ZIP and extract for testing
+        shell: pwsh
+        run: |
+          $app = "zenphoton-portable-wrapper/zenphoton-portable/dist/win-unpacked"
+          $exe = Join-Path $app "ZenPhotonGarden.exe"
+
+          if (!(Test-Path $exe)) {
+            throw "Executable was not generated."
+          }
+
+          $zip = "$env:RUNNER_TEMP/ZenPhotonGarden-win-x64-portable.zip"
+          Compress-Archive -Path "$app/*" -DestinationPath $zip
+
+          $test = "$env:RUNNER_TEMP/portable-test"
+          Expand-Archive -Path $zip -DestinationPath $test
+
+      - name: Smoke test extracted application
+        id: smoke
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $wrapper = "zenphoton-portable-wrapper/zenphoton-portable"
+          $exe = "$env:RUNNER_TEMP/portable-test/ZenPhotonGarden.exe"
+          $report = "$env:GITHUB_WORKSPACE/smoke-report.json"
+
+          & "$wrapper/ci/smoke.ps1" -Exe $exe -Report $report
+
+      - name: Upload smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-report
+          path: smoke-report.json
+          if-no-files-found: warn
+
+      - name: Stop if smoke test failed
+        if: steps.smoke.outcome != 'success'
+        run: exit 1
+
+      - name: Upload finished portable application
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZenPhotonGarden-win-x64-portable
+          path: ${{ runner.temp }}/ZenPhotonGarden-win-x64-portable.zip
