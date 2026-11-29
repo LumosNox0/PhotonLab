@@ -79,7 +79,7 @@ const COLLECT = `(() => {
     canvases,
     title: document.title
   };
-})`;
+})()`;
 
 function arg(name) {
   const a = process.argv.find(x => x.startsWith(name + '='));
