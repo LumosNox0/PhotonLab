@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nodejs npm python3-pip
           sudo npm install -g coffee-script@1.12.7
-          python3 -m pip install --user jsmin
+          python3 -m pip install --user --no-warn-script-location jsmin
           echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
           export PATH="$(python3 -m site --user-base)/bin:$PATH"
           command -v coffee
