@@ -29,8 +29,8 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y jsmin
-          npm install -g coffee-script@1.12.7
+          sudo apt-get install -y python3-pip
+          python3 -m pip install jsmin --break-system-packages
 
       - name: Build original application
         working-directory: upstream
