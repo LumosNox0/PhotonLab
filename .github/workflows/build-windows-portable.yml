@@ -35,9 +35,11 @@ jobs:
           echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
           export PATH="$(python3 -m site --user-base)/bin:$PATH"
           command -v coffee
-          python3 -m site --user-base
-          python3 -m pip show -f jsmin
-          ls -la "$(python3 -m site --user-base)/bin/"
+          echo '#!/bin/sh' > /usr/local/bin/jsmin
+          echo 'exec python3 -m jsmin "$@"' >> /usr/local/bin/jsmin
+          sudo chmod +x /usr/local/bin/jsmin
+          command -v coffee
+          command -v jsmin
 
       - name: Build original application
         working-directory: upstream
