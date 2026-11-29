@@ -4,59 +4,81 @@
 const fs = require('fs');
 const { app } = require('electron');
 
+const EXPECTED_WORKERS = 3;
+const TEST_TIMEOUT_MS = 45000;
+const POLL_INTERVAL_MS = 500;
+
 const INJECT = `(() => {
+  const W = window.Worker;
+
   const s = window.__zpSmoke = {
     workers: 0,
     workerErrors: [],
     workerMessages: 0,
-    errors: []
+    firstTraceMessages: 0,
+    errors: [],
+    workerConstructorAvailable: typeof W === 'function'
   };
 
-  const W = window.Worker;
+  if (typeof W === 'function') {
+    window.Worker = function (url, opts) {
+      s.workers++;
 
-  window.Worker = function (url, opts) {
-    s.workers++;
-    const w = new W(url, opts);
+      const w = new W(url, opts);
 
-    w.addEventListener('error', e =>
-      s.workerErrors.push(String(e.message || 'error') + ' @' + e.filename)
-    );
+      w.addEventListener('error', e => {
+        s.workerErrors.push(
+          String(e.message || 'error') + ' @' + e.filename
+        );
+      });
 
-    w.addEventListener('message', () => {
-      s.workerMessages++;
-    });
+      w.addEventListener('message', e => {
+        s.workerMessages++;
 
-    return w;
-  };
+        if (
+          e.data &&
+          (e.data.job === 'firstTrace' || e.data.job === 'render')
+        ) {
+          s.firstTraceMessages++;
+        }
+      });
 
-  window.Worker.prototype = W.prototype;
+      return w;
+    };
 
-  window.addEventListener('error', e =>
-    s.errors.push(String(e.message))
-  );
+    window.Worker.prototype = W.prototype;
+  }
 
-  window.addEventListener('unhandledrejection', e =>
-    s.errors.push(String(e.reason))
-  );
+  window.addEventListener('error', e => {
+    s.errors.push(String(e.message));
+  });
+
+  window.addEventListener('unhandledrejection', e => {
+    s.errors.push(String(e.reason));
+  });
 })();`;
 
 const COLLECT = `(() => {
-  const canvases = [...document.querySelectorAll('canvas')].map(c => {
-    let nonUniform = null;
+  const canvas = document.querySelector('#histogramImage');
 
+  let nonUniform = false;
+  let canvasReadError = null;
+
+  if (canvas && canvas.width > 0 && canvas.height > 0) {
     try {
-      const g = c.getContext('2d');
+      const g = canvas.getContext('2d');
 
-      if (g && c.width && c.height) {
-        const d = g.getImageData(0, 0, c.width, c.height).data;
-        nonUniform = false;
+      if (g) {
+        const d = g.getImageData(
+          0, 0, canvas.width, canvas.height
+        ).data;
 
         for (let i = 4; i < d.length; i += 4) {
           if (
             d[i] !== d[0] ||
-            d[i+1] !== d[1] ||
-            d[i+2] !== d[2] ||
-            d[i+3] !== d[3]
+            d[i + 1] !== d[1] ||
+            d[i + 2] !== d[2] ||
+            d[i + 3] !== d[3]
           ) {
             nonUniform = true;
             break;
@@ -64,25 +86,45 @@ const COLLECT = `(() => {
         }
       }
     } catch (e) {
-      nonUniform = 'error: ' + e.message;
+      canvasReadError = String(e.message || e);
     }
+  }
 
-    return {
-      width: c.width,
-      height: c.height,
-      nonUniform
-    };
-  });
+  const unsupported = document.querySelector('#notsupported');
+  const help = document.querySelector('#help');
+
+  const unsupportedHidden = unsupported
+    ? getComputedStyle(unsupported).display === 'none'
+    : false;
+
+  const helpVisible = help
+    ? getComputedStyle(help).display !== 'none'
+    : false;
 
   return {
+    title: document.title,
+
     smoke: window.__zpSmoke || null,
-    canvases,
-    title: document.title
+
+    renderer: {
+      unsupportedHidden,
+      helpVisible
+    },
+
+    canvas: canvas ? {
+      width: canvas.width,
+      height: canvas.height,
+      nonUniform,
+      canvasReadError
+    } : null
   };
 })()`;
 
 function arg(name) {
-  const a = process.argv.find(x => x.startsWith(name + '='));
+  const a = process.argv.find(
+    x => x.startsWith(name + '=')
+  );
+
   return a ? a.slice(name.length + 1) : null;
 }
 
@@ -92,17 +134,29 @@ async function attach(win, ctx) {
 
   const wc = win.webContents;
 
-  wc.on('console-message', (a, b, c) => {
-    const level = typeof b === 'number' ? b : (a && a.level);
-    const msg = typeof c === 'string' ? c : (a && a.message);
+  wc.on('console-message', (...args) => {
+    let level;
+    let message;
+
+    // Newer Electron event format.
+    if (args[1] && typeof args[1] === 'object') {
+      level = args[1].level;
+      message = args[1].message;
+    } else {
+      // Older Electron event format.
+      level = args[1];
+      message = args[2];
+    }
 
     if (level === 3 || level === 'error') {
-      ctx.consoleErrors.push(String(msg));
+      ctx.consoleErrors.push(String(message));
     }
   });
 
-  wc.on('did-fail-load', (_e, code, desc, url) => {
-    ctx.loadFailures.push(`${code} ${desc} ${url}`);
+  wc.on('did-fail-load', (_event, code, description, url) => {
+    ctx.loadFailures.push(
+      `${code} ${description} ${url}`
+    );
   });
 
   console.log('[SMOKE] Before debugger.attach');
@@ -121,17 +175,16 @@ async function attach(win, ctx) {
   console.log('[SMOKE] Script injection completed');
 }
 
-  console.log('[SMOKE] Debugger bypassed.');
-}
-
 function finishAfterDelay(win, ctx) {
-  const reportPath = arg('--smoke-report') || 'smoke-report.json';
+  const reportPath =
+    arg('--smoke-report') || 'smoke-report.json';
 
-  const hardTimeout = setTimeout(() => {
-    write({ pass: false, reason: 'hard timeout' }, 1);
-  }, 60000);
+  let finished = false;
 
   function write(report, code) {
+    if (finished) return;
+
+    finished = true;
     clearTimeout(hardTimeout);
 
     try {
@@ -139,6 +192,8 @@ function finishAfterDelay(win, ctx) {
         reportPath,
         JSON.stringify(report, null, 2)
       );
+
+      console.log('[SMOKE] Report written:', reportPath);
     } catch (e) {
       console.error('[SMOKE] Report write failed:', e);
     }
@@ -146,53 +201,115 @@ function finishAfterDelay(win, ctx) {
     app.exit(code);
   }
 
+  const hardTimeout = setTimeout(() => {
+    write({
+      pass: false,
+      reason: 'Hard timeout reached before test completion',
+      missingLocalFiles: ctx.missing,
+      loadFailures: ctx.loadFailures,
+      consoleErrors: ctx.consoleErrors
+    }, 1);
+  }, 60000);
+
   win.webContents.once('did-finish-load', () => {
     console.log('[SMOKE] Page finished loading');
 
-    setTimeout(async () => {
-      try {
-        console.log('[SMOKE] Collecting results');
+    const deadline = Date.now() + TEST_TIMEOUT_MS;
 
+    async function poll() {
+      if (finished) return;
+
+      try {
         const r = await win.webContents.executeJavaScript(COLLECT);
         const s = r.smoke || {};
+        const canvas = r.canvas || {};
 
-        const checks = {
-          workerCreated: (s.workers || 0) >= 1,
-          noWorkerErrors: (s.workerErrors || []).length === 0,
-          noPageErrors:
-            (s.errors || []).length === 0 &&
-            ctx.consoleErrors.length === 0,
-          noMissingLocalFiles:
-            ctx.missing.length === 0 &&
-            ctx.loadFailures.length === 0,
-          canvasPresent: r.canvases.length >= 1,
-          canvasHasContent:
-            r.canvases.some(c => c.nonUniform === true)
-        };
+        const ready =
+          s.workers === EXPECTED_WORKERS &&
+          s.firstTraceMessages >= 1 &&
+          r.renderer &&
+          r.renderer.unsupportedHidden &&
+          canvas.nonUniform === true;
 
-        const pass = Object.values(checks).every(Boolean);
+        if (ready || Date.now() >= deadline) {
+          console.log('[SMOKE] Collecting final results');
 
-        write({
-          pass,
-          checks,
-          details: r,
-          missingLocalFiles: ctx.missing,
-          loadFailures: ctx.loadFailures,
-          consoleErrors: ctx.consoleErrors,
-          blockedExternalRequests: ctx.blocked,
-          electron: process.versions.electron,
-          chrome: process.versions.chrome
-        }, pass ? 0 : 1);
+          const checks = {
+            expectedWorkerCount:
+              s.workers === EXPECTED_WORKERS,
+
+            workerMessagesReceived:
+              (s.workerMessages || 0) >= 1,
+
+            firstTraceReceived:
+              (s.firstTraceMessages || 0) >= 1,
+
+            noWorkerErrors:
+              (s.workerErrors || []).length === 0,
+
+            noPageErrors:
+              (s.errors || []).length === 0 &&
+              ctx.consoleErrors.length === 0,
+
+            noMissingLocalFiles:
+              ctx.missing.length === 0 &&
+              ctx.loadFailures.length === 0,
+
+            rendererSupported:
+              !!(
+                r.renderer &&
+                r.renderer.unsupportedHidden &&
+                r.renderer.helpVisible
+              ),
+
+            canvasPresent:
+              !!r.canvas,
+
+            canvasHasContent:
+              canvas.nonUniform === true,
+
+            canvasReadable:
+              canvas.canvasReadError === null
+          };
+
+          const pass = Object.values(checks).every(Boolean);
+
+          write({
+            pass,
+            checks,
+            details: r,
+
+            missingLocalFiles: ctx.missing,
+            loadFailures: ctx.loadFailures,
+            consoleErrors: ctx.consoleErrors,
+
+            blockedExternalRequests: ctx.blocked,
+
+            electron: process.versions.electron,
+            chrome: process.versions.chrome
+          }, pass ? 0 : 1);
+
+          return;
+        }
+
+        setTimeout(poll, POLL_INTERVAL_MS);
 
       } catch (e) {
         write({
           pass: false,
-          reason: String(e)
+          reason: String(e),
+          missingLocalFiles: ctx.missing,
+          loadFailures: ctx.loadFailures,
+          consoleErrors: ctx.consoleErrors
         }, 1);
       }
-    }, 10000);
+    }
+
+    poll();
   });
 }
 
-module.exports = { attach, finishAfterDelay };
-
+module.exports = {
+  attach,
+  finishAfterDelay
+};
