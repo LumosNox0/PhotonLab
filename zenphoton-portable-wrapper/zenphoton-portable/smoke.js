@@ -108,25 +108,6 @@ async function attach(win, ctx) {
   console.log('[SMOKE] Debugger bypassed.');
 }
 
-  wc.on('did-fail-load', (_e, code, desc, url) => {
-    ctx.loadFailures.push(`${code} ${desc} ${url}`);
-  });
-
-  console.log('[SMOKE] Before debugger.attach');
-  wc.debugger.attach('1.3');
-  console.log('[SMOKE] After debugger.attach');
-
-  await wc.debugger.sendCommand('Page.enable');
-  console.log('[SMOKE] Page.enable completed');
-
-  await wc.debugger.sendCommand(
-    'Page.addScriptToEvaluateOnNewDocument',
-    { source: INJECT }
-  );
-
-  console.log('[SMOKE] Script injection completed');
-}
-
 function finishAfterDelay(win, ctx) {
   const reportPath = arg('--smoke-report') || 'smoke-report.json';
 
@@ -198,3 +179,4 @@ function finishAfterDelay(win, ctx) {
 }
 
 module.exports = { attach, finishAfterDelay };
+
