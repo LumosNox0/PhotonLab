@@ -88,10 +88,11 @@ async function createWindow() {
     console.log('[SMOKE] Attaching debugger...');
     await smoke.attach(win, ctx);
     console.log('[SMOKE] Debugger attached.');
-    win.loadURL(START_URL);
-    console.log('[SMOKE] Loading app...');
     smoke.finishAfterDelay(win, ctx);
     console.log('[SMOKE] Test timers started.');
+
+    console.log('[SMOKE] Loading app...');
+    win.loadURL(START_URL);
   } else {
     win.loadURL(START_URL);
   }
