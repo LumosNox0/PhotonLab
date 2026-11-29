@@ -29,8 +29,12 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-pip
+          sudo apt-get install -y nodejs npm python3-pip
+          sudo npm install -g coffee-script@1.12.7
           python3 -m pip install jsmin --break-system-packages
+          echo "Checking installed tools..."
+          coffee --version
+          jsmin --help
 
       - name: Build original application
         working-directory: upstream
