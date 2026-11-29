@@ -105,6 +105,22 @@ async function attach(win, ctx) {
     ctx.loadFailures.push(`${code} ${desc} ${url}`);
   });
 
+  console.log('[SMOKE] Before debugger.attach');
+
+  wc.debugger.attach('1.3');
+
+  console.log('[SMOKE] After debugger.attach');
+
+  await wc.debugger.sendCommand('Page.enable');
+
+  await wc.debugger.sendCommand(
+    'Page.addScriptToEvaluateOnNewDocument',
+    { source: INJECT }
+  );
+
+  console.log('[SMOKE] Script injection completed');
+}
+
   console.log('[SMOKE] Debugger bypassed.');
 }
 
