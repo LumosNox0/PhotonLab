@@ -5,6 +5,7 @@
 const { app, BrowserWindow, protocol, session, shell, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const smoke = require('./smoke.js');
 
 const SMOKE = process.argv.includes('--smoke-test');
 const SCHEME = 'zenphoton';
@@ -50,8 +51,23 @@ function registerHandler() {
     }
     try {
       const buf = await fs.promises.readFile(file);
+      const contentType = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+
+      // Smoke: inject the instrumentation script into index.html so it runs
+      // before the app's scripts (wrapping window.Worker). This avoids the
+      // pre-load wc.executeJavaScript / wc.debugger calls that can hang in a
+      // packaged app and prevent the report from ever being written.
+      if (SMOKE && rel.toLowerCase().replace(/\/+$/, '') === '/index.html') {
+        const html = buf.toString('utf8');
+        const tag = '<script>' + smoke.INJECT + '</script>\n';
+        const injected = html.includes("<script src='zenphoton.js'")
+          ? html.replace("<script src='zenphoton.js'", tag + "<script src='zenphoton.js'")
+          : html.replace('</head>', tag + '</head>');
+        return new Response(injected, { headers: { 'Content-Type': contentType } });
+      }
+
       return new Response(buf, {
-        headers: { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' }
+        headers: { 'Content-Type': contentType }
       });
     } catch (_) {
       if (!/favicon\.ico$/i.test(rel)) ctx.missing.push(rel);
@@ -84,10 +100,8 @@ async function createWindow() {
   });
 
   if (SMOKE) {
-    const smoke = require('./smoke.js');
-    console.log('[SMOKE] Attaching debugger...');
+    console.log('[SMOKE] Attaching smoke listeners...');
     await smoke.attach(win, ctx);
-    console.log('[SMOKE] Debugger attached.');
     smoke.finishAfterDelay(win, ctx);
     console.log('[SMOKE] Test timers started.');
 
