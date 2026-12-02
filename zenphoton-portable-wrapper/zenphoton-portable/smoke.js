@@ -135,11 +135,8 @@ async function attach(win, ctx) {
 
   const wc = win.webContents;
 
-  wc.on('console-message', (event) => {
-    const level = event.level;
-    const message = event.message;
-
-    if (level === 'error' || level === 3) {
+  wc.on('console-message', (_event, level, message) => {
+    if (level === 3) {
       ctx.consoleErrors.push(String(message));
     }
   });
@@ -177,50 +174,7 @@ function finishAfterDelay(win, ctx) {
   const reportPath =
     arg('--smoke-report') || 'smoke-report.json';
 
-  async function attach(win, ctx) {
-  ctx.consoleErrors = [];
-  ctx.loadFailures = [];
-  ctx.blocked = ctx.blocked || [];
-
-  const wc = win.webContents;
-
-  wc.on('console-message', (event) => {
-    const level = event.level;
-    const message = event.message;
-
-    if (level === 'error' || level === 3) {
-      ctx.consoleErrors.push(String(message));
-    }
-  });
-
-  wc.on('did-fail-load', (_event, code, description, url) => {
-    ctx.loadFailures.push(`${code} ${description} ${url}`);
-  });
-
-  // CI-only instrumentation. This deliberately remains separate from normal
-  // application execution and does not attach the debugger to user sessions.
-  console.log('[SMOKE] Installing smoke instrumentation');
-
-  try {
-    await wc.executeJavaScript(
-      `window.__zpSmoke = { installed: true }`,
-      true
-    );
-
-    await wc.debugger.attach('1.3');
-    await wc.debugger.sendCommand('Page.enable');
-    await wc.debugger.sendCommand(
-      'Page.addScriptToEvaluateOnNewDocument',
-      { source: INJECT }
-    );
-  } catch (error) {
-    ctx.consoleErrors.push(
-      `Smoke debugger/setup failed: ${String(error)}`
-    );
-  }
-
-  console.log('[SMOKE] Instrumentation ready');
-}
+  let finished = false;
 
   function write(report, code) {
     if (finished) return;
