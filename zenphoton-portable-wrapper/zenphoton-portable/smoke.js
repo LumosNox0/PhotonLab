@@ -145,29 +145,13 @@ async function attach(win, ctx) {
     ctx.loadFailures.push(`${code} ${description} ${url}`);
   });
 
-  // CI-only instrumentation. This deliberately remains separate from normal
-  // application execution and does not attach the debugger to user sessions.
-  console.log('[SMOKE] Installing smoke instrumentation');
-
-  try {
-    await wc.executeJavaScript(
-      `window.__zpSmoke = { installed: true }`,
-      true
-    );
-
-    await wc.debugger.attach('1.3');
-    await wc.debugger.sendCommand('Page.enable');
-    await wc.debugger.sendCommand(
-      'Page.addScriptToEvaluateOnNewDocument',
-      { source: INJECT }
-    );
-  } catch (error) {
-    ctx.consoleErrors.push(
-      `Smoke debugger/setup failed: ${String(error)}`
-    );
-  }
-
-  console.log('[SMOKE] Instrumentation ready');
+  // CI-only instrumentation. The smoke script itself is injected into
+  // index.html by the protocol handler in main.js (see registerHandler), so it
+  // runs before the app's scripts without attaching the DevTools debugger.
+  // We intentionally avoid wc.executeJavaScript / wc.debugger here: those
+  // pre-load CDP calls can hang in a packaged app, which would prevent
+  // finishAfterDelay() (and thus the report write + app.exit) from ever running.
+  console.log('[SMOKE] Smoke listeners attached');
 }
 
 function finishAfterDelay(win, ctx) {
@@ -306,5 +290,6 @@ function finishAfterDelay(win, ctx) {
 
 module.exports = {
   attach,
-  finishAfterDelay
+  finishAfterDelay,
+  INJECT
 };
