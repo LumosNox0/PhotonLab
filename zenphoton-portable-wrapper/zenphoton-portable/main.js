@@ -2,7 +2,7 @@
 // Thin Electron shell. It serves the unmodified upstream html/ directory over a
 // privileged custom scheme (file:// cannot start Web Workers, per upstream README),
 // blocks all network access, and opens the app's index.html.
-const { app, BrowserWindow, protocol, session, shell, Menu } = require('electron');
+const { app, BrowserWindow, protocol, session, shell, Menu, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const smoke = require('./smoke.js');
@@ -38,6 +38,7 @@ const MIME = {
 };
 
 const ctx = { blocked: [], missing: [] }; // inspected by the smoke test
+let mainWindow = null; // the app window; parent for native dialogs
 
 function registerHandler() {
   protocol.handle(SCHEME, async (request) => {
@@ -83,6 +84,35 @@ function blockNetwork() {
   );
 }
 
+// Electron disables window.prompt() in renderers, which breaks the upstream
+// app's "Share link…" button. The preload overrides window.prompt to ask the
+// main process for a native dialog; handle that request here. The app uses
+// prompt() to display a shareable URL (ignoring the return value), but we
+// resolve with the default value (or '' on cancel) so callers that read it
+// still get a usable string. Always resolves so the renderer's returned
+// promise never rejects.
+function registerPromptDialog() {
+  ipcMain.handle('zenphoton:prompt', async (_event, args) => {
+    const message = (args && args.message) || '';
+    const defaultValue = (args && args.defaultValue) || '';
+    const win = mainWindow || BrowserWindow.getFocusedWindow() || undefined;
+    try {
+      const result = await dialog.showMessageBox(win, {
+        type: 'info',
+        title: 'Share link',
+        message: message || 'Copy this URL to share your garden.',
+        detail: defaultValue,
+        buttons: ['Cancel', 'OK'],
+        defaultId: 1,
+        cancelId: 0
+      });
+      return result.response === 1 ? defaultValue : '';
+    } catch (_) {
+      return defaultValue;
+    }
+  });
+}
+
 // Surface renderer-side failures to the terminal. The upstream app shows a
 // generic "browser not supported" message whenever it fails to initialize
 // (browserSupported() is false, the Renderer constructor throws, or the app
@@ -113,8 +143,9 @@ function attachDiagnostics(win) {
 async function createWindow() {
   const win = new BrowserWindow({
     width: 1280, height: 900, backgroundColor: '#000000', autoHideMenuBar: true,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false }
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false, preload: path.join(__dirname, 'preload.js') }
   });
+  mainWindow = win;
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) shell.openExternal(url); // opens in the OS browser; app itself stays offline
     return { action: 'deny' };
@@ -145,6 +176,7 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   registerHandler();
   blockNetwork();
+  registerPromptDialog();
   await createWindow();
 });
 
