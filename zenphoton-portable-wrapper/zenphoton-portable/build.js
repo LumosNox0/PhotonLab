@@ -1,0 +1,90 @@
+'use strict';
+// Build step for the wrapper.
+//
+// The upstream app ships its compiled bundles (zenphoton.js, rayworker.js,
+// rayworker-asm.js) as gitignored build artifacts produced by its own
+// build.sh (`coffee -c/-p | jsmin`). The CI workflow compiles them in a
+// separate job and drops them into app-content via an artifact download, but
+// there was no equivalent step for a local build. As a result, a local
+// `npm run dist` produced an app whose app-content contained only the
+// .coffee sources: index.html's <script src='zenphoton.js'> 404'd, the app
+// never initialized, and the upstream #notsupported fallback -- the generic
+// "your browser isn't supported" message -- was shown. That message is
+// misleading: it is not about browser support, it is the app failing to load.
+//
+// This script reproduces upstream build.sh (using the JS API of the
+// coffee-script and jsmin devDependencies) so a local build produces a working
+// app. Run it directly, or via `npm run build` / `npm run dist` / `npm start`.
+
+const fs = require('fs');
+const path = require('path');
+
+let coffee;
+let jsmin;
+try {
+  coffee = require('coffee-script');
+  jsmin = require('jsmin').jsmin;
+} catch (_) {
+  console.error('[BUILD] Build dependencies are missing.');
+  console.error('[BUILD] Run `npm install` first (needs devDependencies: coffee-script, jsmin).');
+  process.exit(1);
+}
+
+const ROOT = path.join(__dirname, 'app-content');
+const SRC = path.join(ROOT, 'src');
+
+function read(name) {
+  return fs.readFileSync(path.join(SRC, name), 'utf8');
+}
+
+// Match upstream `coffee -c -p` / `coffee -p -s`: compile with the default
+// wrapping (no --bare). The stdin form used by build.sh is byte-identical to
+// compile() of the concatenated sources.
+function compile(code) {
+  return coffee.compile(code, {});
+}
+
+function write(name, contents) {
+  const out = path.join(ROOT, name);
+  fs.writeFileSync(out, contents);
+  console.log(`[BUILD] wrote ${path.relative(process.cwd(), out)} (${contents.length} bytes)`);
+}
+
+function build() {
+  if (!fs.existsSync(SRC)) {
+    console.error('[BUILD] app-content/src is missing.');
+    console.error('[BUILD] Populate app-content with the upstream html/ directory first');
+    console.error('[BUILD] (e.g. clone billyoc/zenphoton and copy its html/* into app-content),');
+    console.error('[BUILD] then run `npm run build`.');
+    process.exit(1);
+  }
+
+  const header = read('header.js');
+
+  // Worker thread (plain JS version): header + compiled worker-noasm.coffee
+  let rayworker = jsmin(header + compile(read('worker-noasm.coffee')));
+  write('rayworker.js', rayworker);
+
+  // Worker thread (asm.js version): header + asm core + compiled asm shell
+  let rayworkerAsm = jsmin(header + read('worker-asm-core.js') + compile(read('worker-asm-shell.coffee')));
+  write('rayworker-asm.js', rayworkerAsm);
+
+  // Main file: header + jQuery + hotkeys + asm feature test + all app CoffeeScript
+  let main = jsmin(
+    header +
+    read('jquery-1.9.1.min.js') +
+    read('jquery.hotkeys.js') +
+    read('asmjs-feature-test.js') +
+    compile(
+      read('zen-renderer.coffee') +
+      read('zen-widgets.coffee') +
+      read('zen-ui.coffee') +
+      read('zen-setup.coffee')
+    )
+  );
+  write('zenphoton.js', main);
+
+  console.log('[BUILD] Done.');
+}
+
+build();
