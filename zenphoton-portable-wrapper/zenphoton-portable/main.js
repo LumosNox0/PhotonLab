@@ -83,6 +83,33 @@ function blockNetwork() {
   );
 }
 
+// Surface renderer-side failures to the terminal. The upstream app shows a
+// generic "browser not supported" message whenever it fails to initialize
+// (browserSupported() is false, the Renderer constructor throws, or the app
+// scripts never run). That message hides the real error, so we log the actual
+// console errors, load failures, and renderer crashes here to make the true
+// cause visible. Run the app from a terminal to see these lines.
+function attachDiagnostics(win) {
+  const wc = win.webContents;
+
+  wc.on('dom-ready', () => console.log('[RENDERER] DOM ready'));
+  wc.on('did-finish-load', () => console.log('[RENDERER] Page finished loading'));
+
+  wc.on('console-message', (_event, level, message) => {
+    if (level === 3) {
+      console.error('[RENDERER ERROR]', String(message));
+    }
+  });
+
+  wc.on('did-fail-load', (_event, code, description, url) => {
+    console.error(`[RENDERER ERROR] Load failed: ${code} ${description} ${url}`);
+  });
+
+  wc.on('render-process-gone', (_event, details) => {
+    console.error('[RENDERER ERROR] Renderer process gone:', JSON.stringify(details));
+  });
+}
+
 async function createWindow() {
   const win = new BrowserWindow({
     width: 1280, height: 900, backgroundColor: '#000000', autoHideMenuBar: true,
@@ -98,6 +125,8 @@ async function createWindow() {
       if (/^https?:/i.test(url)) shell.openExternal(url);
     }
   });
+
+  attachDiagnostics(win);
 
   if (SMOKE) {
     console.log('[SMOKE] Attaching smoke listeners...');
