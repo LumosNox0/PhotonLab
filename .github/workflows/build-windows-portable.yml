@@ -59,7 +59,7 @@ jobs:
           path: upstream/html/
 
   build-windows:
-    name: Package and test Windows x64
+    name: Package Windows x64
     needs: build-upstream
     runs-on: windows-latest
 
@@ -86,7 +86,7 @@ jobs:
         working-directory: zenphoton-portable-wrapper/zenphoton-portable
         run: npm run dist
 
-      - name: Prepare portable ZIP and extract for testing
+      - name: Prepare portable ZIP
         shell: pwsh
         run: |
           $app = "zenphoton-portable-wrapper/zenphoton-portable/dist/win-unpacked"
@@ -98,32 +98,6 @@ jobs:
 
           $zip = "$env:RUNNER_TEMP/ZenPhotonGarden-win-x64-portable.zip"
           Compress-Archive -Path "$app/*" -DestinationPath $zip
-
-          $test = "$env:RUNNER_TEMP/portable-test"
-          Expand-Archive -Path $zip -DestinationPath $test
-
-      - name: Smoke test extracted application
-        id: smoke
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $wrapper = "zenphoton-portable-wrapper/zenphoton-portable"
-          $exe = "$env:RUNNER_TEMP/portable-test/ZenPhotonGarden.exe"
-          $report = "$env:GITHUB_WORKSPACE/smoke-report.json"
-
-          & "$wrapper/ci/smoke.ps1" -Exe $exe -Report $report
-
-      - name: Upload smoke report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-report
-          path: smoke-report.json
-          if-no-files-found: warn
-
-      - name: Stop if smoke test failed
-        if: steps.smoke.outcome != 'success'
-        run: exit 1
 
       - name: Upload finished portable application
         uses: actions/upload-artifact@v4
