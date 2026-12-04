@@ -26,7 +26,10 @@
 #
 
 class Segment
-    constructor: (@x0, @y0, @x1, @y1, @diffuse, @reflective, @transmissive) ->
+    # @ior is the index of refraction. It only has an optical effect when the
+    # segment is transmissive (the worker refracts on the transmissive branch).
+    # Default 1.5 matches the IOR slider's midpoint; 1.0 would mean no bending.
+    constructor: (@x0, @y0, @x1, @y1, @diffuse, @reflective, @transmissive, @ior = 1.5) ->
 
     length: ->
         dx = @x1 - @x0
@@ -60,6 +63,9 @@ class Renderer
     constructor: (canvasId) ->
         @canvas = document.getElementById(canvasId)
         @canvas.addEventListener('resize', (e) => @resize())
+        # Also react to window-level resizes so the canvas keeps filling the
+        # window as it is resized or maximized (dynamic sizing).
+        window.addEventListener('resize', (e) => @resize())
 
         # We create one 'interactive' worker (where we do accumulation and merges).
         # All other workers are 'batch' workers, which perform bulk background rendering.
@@ -188,8 +194,20 @@ class Renderer
         # Create an ImageData that we'll use to transfer pixels back to the canvas
         @pixelImage = @ctx.getImageData(0, 0, @width, @height)
 
-        @setDefaultLightSource()
+        # Keep the light where it is (clamped into the new bounds) so resizing
+        # the window doesn't yank it back to the center. On a fresh start this
+        # is equivalent to centering it.
+        if @lightX == null
+            @setDefaultLightSource()
+        else
+            @moveLight([@lightX, @lightY])
+
         @setDefaultWalls()
+
+        # The worker's accumulator is sized to the canvas, so a resize requires
+        # a fresh trace at the new dimensions. The cookie mechanism discards any
+        # in-flight trace from the old size.
+        @clear()
 
     setDefaultLightSource: ->
         @lightX = @width / 2
@@ -359,7 +377,9 @@ class Renderer
 
     getStateBlob: ->
         bytes = []
-        formatVersion = 1
+        # v2 adds a per-segment IOR field (encoded as ior-1). v1 (lenses, no
+        # segment IOR) and v0 (segments only) are still decodable below.
+        formatVersion = 2
 
         push8 = (v) ->
             bytes.push(String.fromCharCode(v|0))
@@ -388,6 +408,7 @@ class Renderer
             push8F(s.diffuse)
             push8F(s.reflective)
             push8F(s.transmissive)
+            push8F(s.ior - 1.0)
 
         # Lenses: center, radius (unsigned), signed focal length f, and ior
         # (encoded as ior-1 so it fits the 8-bit [0,1] float).
@@ -405,8 +426,10 @@ class Renderer
         formatVersion = s.charCodeAt(0)
         if formatVersion == 0
             @setStateBlobV0(s)
-        else
+        else if formatVersion == 1
             @setStateBlobV1(s)
+        else
+            @setStateBlobV2(s)
         @clear()
 
     decode16: (s, n) ->
@@ -470,6 +493,48 @@ class Renderer
             o += 11
             @segments.push(new Segment(
                 x0, y0, x1, y1, diffuse, reflective, transmissive))
+
+        numLenses = @decode16 s, o
+        o += 2
+        @lenses = []
+        while numLenses > 0
+            numLenses--
+
+            cx = @decode16 s, o+0
+            cy = @decode16 s, o+2
+            r = @decode16 s, o+4
+            f = @decode16 s, o+6
+            ior = 1.0 + @decode8F s, o+8
+
+            o += 10
+            @lenses.push({x: cx, y: cy, r: r, f: f, ior: ior})
+
+    setStateBlobV2: (s) ->
+        # v2 is v1 plus a per-segment IOR field (12 bytes per segment).
+        @width = @decode16 s, 1
+        @height = @decode16 s, 3
+        @lightX = @decode16 s, 5
+        @lightY = @decode16 s, 7
+        @exposure = @decode8F s, 9
+        numSegments = @decode16 s, 10
+
+        o = 12
+        @segments = []
+        while numSegments > 0
+            numSegments--
+
+            x0 = @decode16 s, o+0
+            y0 = @decode16 s, o+2
+            x1 = @decode16 s, o+4
+            y1 = @decode16 s, o+6
+            diffuse = @decode8F s, o+8
+            reflective = @decode8F s, o+9
+            transmissive = @decode8F s, o+10
+            ior = 1.0 + @decode8F s, o+11
+
+            o += 12
+            @segments.push(new Segment(
+                x0, y0, x1, y1, diffuse, reflective, transmissive, ior))
 
         numLenses = @decode16 s, o
         o += 2

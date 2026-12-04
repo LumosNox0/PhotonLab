@@ -79,8 +79,11 @@ class GardenUI
             e.endChange = () => @updateLink()
 
         # Set up the 'ior' (index of refraction) slider. The slider range [0,1]
-        # maps to ior [1.0, 2.0]. It sets the ior for the lens being drawn, and
-        # live-updates the lens currently being tuned.
+        # maps to ior [1.0, 2.0]. It sets the ior for whatever is being drawn or
+        # tuned: the lens currently being tuned, or the line currently being
+        # drawn. The ior only has an optical effect on transmissive lines/lenses
+        # (the worker refracts on the transmissive branch), so a non-transmissive
+        # line's ior is simply ignored.
         do (i = @iorSlider = new VSlider $('#iorSlider'), $('#workspace')) =>
             i.setValue(@ior - 1.0)
             i.valueChanged = (v) =>
@@ -89,6 +92,12 @@ class GardenUI
                     @activeLens.ior = @ior
                     @renderer.clear()
                     @renderer.redraw()
+                else if @drawingSegment
+                    s = @renderer.segments[@renderer.segments.length - 1]
+                    if s
+                        s.ior = @ior
+                        @renderer.clear()
+                        @renderer.redraw()
 
         @renderer.callback = () =>
             $('#raysTraced').text(@renderer.raysTraced)
@@ -258,6 +267,12 @@ class GardenUI
             .click () =>
                 document.location.href = @renderer.toDataURL('image/png').replace('image/png', 'image/octet-stream')
 
+        # Fullscreen: toggle the browser fullscreen on the light-sim screen so
+        # it fills the whole display. The button itself only appears on hover.
+        $('#fullscreenButton').button()
+            .click () =>
+                @toggleFullscreen()
+
         $('#linkButton').button()
             .click () =>
                 @updateLink()
@@ -277,6 +292,21 @@ class GardenUI
 
     updateLink: ->
         document.location.hash = btoa @renderer.getStateBlob()
+
+    toggleFullscreen: ->
+        # Toggle browser fullscreen on the light-sim screen. Uses whichever
+        # fullscreen API the browser exposes, and falls back gracefully.
+        el = document.getElementById('workspace')
+        if not document.fullscreenElement and not document.webkitFullscreenElement
+            if el.requestFullscreen
+                el.requestFullscreen()
+            else if el.webkitRequestFullscreen
+                el.webkitRequestFullscreen()
+        else
+            if document.exitFullscreen
+                document.exitFullscreen()
+            else if document.webkitExitFullscreen
+                document.webkitExitFullscreen()
 
     mouseXY: (e) ->
         o = $(@renderer.canvas).offset()
@@ -318,7 +348,7 @@ class GardenUI
 
         [x, y] = @mouseXY e
         @renderer.segments.push(new Segment(x, y, x, y,
-            @material[0].value, @material[1].value, @material[2].value))
+            @material[0].value, @material[1].value, @material[2].value, @ior))
 
         @drawingSegment = true
         @renderer.showSegments++

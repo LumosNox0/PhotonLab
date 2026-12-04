@@ -203,6 +203,9 @@ else
         s.d1 = s.diffuse
         s.r2 = s.d1 + s.reflective
         s.t3 = s.r2 + s.transmissive
+        # Index of refraction for this line. Only used on the transmissive
+        # branch; a value of 1.0 (or a non-transmissive line) means no bending.
+        s.ior = s.ior or 1.0
 
     while numRays--
 
@@ -443,7 +446,40 @@ else
                 rayDirX -= d * xn
                 rayDirY -= d * yn
 
-            else if r >= closestSeg.t3
+            else if r < closestSeg.t3
+                # Transmissive: light passes through the line, refracted by
+                # Snell's law using the line's index of refraction. The IOR only
+                # has an optical effect here -- on transmissive lines. A line
+                # with no transmissive value never reaches this branch, so its
+                # IOR is irrelevant (the ray is instead reflected or absorbed).
+                ior = closestSeg.ior
+                if ior != 1.0
+                    xn = closestSeg.xn
+                    yn = closestSeg.yn
+                    # Make sure the normal faces against the incoming ray.
+                    dot = rayDirX * xn + rayDirY * yn
+                    if dot > 0
+                        xn = -xn
+                        yn = -yn
+                        dot = -dot
+                    cosI = -dot
+                    eta = 1.0 / ior
+                    sin2T = eta * eta * (1.0 - cosI * cosI)
+                    if sin2T > 1.0
+                        # Total internal reflection: bounce back off the line.
+                        rayDirX -= 2 * dot * xn
+                        rayDirY -= 2 * dot * yn
+                    else
+                        cosT = sqrt(1.0 - sin2T)
+                        rayDirX = eta * rayDirX + (eta * cosI - cosT) * xn
+                        rayDirY = eta * rayDirY + (eta * cosI - cosT) * yn
+                    # Renormalize (refraction preserves length; guard float error).
+                    mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
+                    if mag > 0
+                        rayDirX /= mag
+                        rayDirY /= mag
+
+            else
                 # Absorbed
                 break
 
