@@ -76,10 +76,14 @@ class GardenUI
         # initial trace.
         $('#leftColumn, #rightColumn').fadeIn(1000, () => @renderer.resize())
 
-        # Set up our 'exposure' slider
-        do (e = @exposureSlider = new VSlider $('#exposureSlider'), $('#workspace')) =>
-            e.setValue(@renderer.exposure)
-            e.valueChanged = (v) => @renderer.setExposure(v)
+        # Set up our 'exposure' slider. All sliders are horizontal HSliders,
+        # matching the material sliders. The numeric value is shown in a
+        # .slider-val label on the right side of each slider.
+        do (e = @exposureSlider = new HSlider $('#exposureSlider')) =>
+            @setSliderValue(e, @renderer.exposure)
+            e.valueChanged = (v) =>
+                @renderer.setExposure(v)
+                @showSliderValue(e, v.toFixed(2))
             e.beginChange = () => @undo.checkpoint()
             e.endChange = () => @updateLink()
 
@@ -95,10 +99,11 @@ class GardenUI
         # scene, which would drag the ior around and re-render on every pixel
         # of movement. The ior is applied to the active lens or the segment
         # being drawn on endChange, when the drag finishes.
-        do (i = @iorSlider = new VSlider $('#iorSlider'), $('#workspace')) =>
-            i.setValue(@ior - 1.0)
+        do (i = @iorSlider = new HSlider $('#iorSlider')) =>
+            @setSliderValue(i, @ior - 1.0)
             i.valueChanged = (v) =>
                 @ior = 1.0 + v
+                @showSliderValue(i, @ior.toFixed(2))
             i.beginChange = () => @undo.checkpoint()
             i.endChange = () =>
                 if @activeLens
@@ -161,11 +166,11 @@ class GardenUI
                             @activeLens = lens
                             # Reflect the lens's material and ior in the sliders so
                             # the user sees and can adjust what they're tuning.
-                            @material[0].setValue(lens.diffuse or 0)
-                            @material[1].setValue(lens.reflective or 0)
-                            @material[2].setValue(lens.transmissive or 1)
+                            @setSliderValue(@material[0], lens.diffuse or 0)
+                            @setSliderValue(@material[1], lens.reflective or 0)
+                            @setSliderValue(@material[2], lens.transmissive or 1)
                             @ior = lens.ior or 1.5
-                            @iorSlider.setValue(@ior - 1.0)
+                            @setSliderValue(@iorSlider, @ior - 1.0, @ior.toFixed(2))
                             @renderer.clear()
                             @renderer.redraw()
                         else
@@ -281,7 +286,7 @@ class GardenUI
             .hotkey('meta+z')
             .click (e) =>
                 @undo.undo()
-                @exposureSlider.setValue(@renderer.exposure)
+                @setSliderValue(@exposureSlider, @renderer.exposure)
                 @updateLink()
 
         $('#redoButton').button()
@@ -289,7 +294,7 @@ class GardenUI
             .hotkey('meta+shift+z')
             .click (e) =>
                 @undo.redo()
-                @exposureSlider.setValue(@renderer.exposure)
+                @setSliderValue(@exposureSlider, @renderer.exposure)
                 @updateLink()
 
         $('#pngButton').button()
@@ -302,16 +307,11 @@ class GardenUI
             .click () =>
                 @toggleFullscreen()
 
-        $('#linkButton').button()
-            .click () =>
-                @updateLink()
-                window.prompt("Copy this URL to share your garden.", document.location)
-
         # Load saved state, if any
         saved = document.location.hash.replace('#', '')
         if saved
             @renderer.setStateBlob(atob(saved))
-            @exposureSlider.setValue(@renderer.exposure)
+            @setSliderValue(@exposureSlider, @renderer.exposure)
         @renderer.clear()
 
         # If the scene is empty, let our 'first run' help show through.
@@ -404,9 +404,23 @@ class GardenUI
         @updateLink()
         @drawingSegment = false
 
+    # Set a slider's value (and its fill bar) and refresh the numeric amount
+    # shown in its .slider-val label. HSlider.setValue only moves the fill bar
+    # -- it does not fire valueChanged -- so programmatic updates (lens
+    # selection, undo/redo, loading a saved link) must update the label here.
+    setSliderValue: (slider, value, display) ->
+        slider.setValue(value)
+        text = if display != null then display else value.toFixed(2)
+        slider.button.find('.slider-val').text(text)
+
+    # Update just the numeric amount label on a slider.
+    showSliderValue: (slider, text) ->
+        slider.button.find('.slider-val').text(text)
+
     initMaterialSlider: (sel, defaultValue) ->
         widget = new HSlider $(sel)
         widget.setValue(defaultValue)
+        @showSliderValue(widget, defaultValue.toFixed(2))
 
         # If the material properties add up to more than 1, rebalance them.
         # The material sliders drive whatever is being drawn or tuned: a line
@@ -416,6 +430,7 @@ class GardenUI
         # scene. The final material is propagated to the active lens and the
         # scene is re-traced on endChange, when the drag finishes.
         widget.valueChanged = (v) =>
+            @showSliderValue(widget, v.toFixed(2))
             total = 0
             for m in @material
                 total += m.value
@@ -426,8 +441,11 @@ class GardenUI
                     continue if m == widget
                     if v == 1
                         m.setValue(0)
+                        @showSliderValue(m, '0.00')
                     else
-                        m.setValue( m.value * (1 - v) / (total - v) )
+                        nv = m.value * (1 - v) / (total - v)
+                        m.setValue(nv)
+                        @showSliderValue(m, nv.toFixed(2))
 
         widget.beginChange = () => @undo.checkpoint()
         widget.endChange = () =>
