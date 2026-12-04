@@ -88,6 +88,14 @@ class Renderer
         @running = false
         @showSegments = 0
 
+        # Initialize the light source to null so resize()'s `@lightX == null`
+        # check (compiled as === null) is true on the first call. Without this,
+        # @lightX is undefined, undefined === null is false, and resize() takes
+        # the moveLight([undefined, undefined]) branch, producing NaN light
+        # coordinates and a black canvas with no light.
+        @lightX = null
+        @lightY = null
+
         @resize()
 
     browserSupported: ->
@@ -270,6 +278,16 @@ class Renderer
         # the worker is already busy we'll defer this until it becomes idle. This is
         # important to prevent interactive udpates from piling up.
 
+        # Don't start a trace before the scene is set up. resize() (deferred until
+        # the UI is visible) sets @walls and the canvas; until then, posting a
+        # trace would throw inside sceneMessage() (which reads @walls) -- but
+        # firstTrace() has already incremented the interactive worker's
+        # _numPending, so the throw leaves it incremented-but-unsatisfied. That
+        # permanently blocks every later clear()/asyncRender(), producing a blank
+        # canvas with no light, no drawing, and no slider response. Bail out early
+        # so no message is sent and _numPending stays 0.
+        return unless @walls
+
         @latestCookie++
         @startTime = new Date
 
@@ -281,9 +299,15 @@ class Renderer
         # Begin the first trace on a new scene. This should be performed when
         # the interactive worker's cookie is out of date.
 
+        # No scene to trace until resize() has set up the walls/canvas. Guard
+        # here (not just in clear()) so a call before the scene exists can never
+        # increment _numPending and then throw in sceneMessage(), which would
+        # leave the worker permanently busy.
+        return unless @walls
+
         # Scale our batch size to hit a target interactive frame rate
         numRays = 0 | Math.max(kMinBatchRays, @speedEstimate / kInteractiveTargetFPS)
- 
+
         @interactive._numPending++
         @interactive.postMessage @sceneMessage
             job: 'firstTrace'
@@ -292,6 +316,10 @@ class Renderer
     asyncRender: ->
         # Request an asynchronous rendering update, either immediately or once
         # the interactive thread becomes idle.
+
+        # Same guard as firstTrace: never post a scene message before the scene
+        # (walls) exists, or the throw in sceneMessage would strand _numPending.
+        return unless @walls
 
         if @interactive._numPending == 0
             @interactive._numPending++
