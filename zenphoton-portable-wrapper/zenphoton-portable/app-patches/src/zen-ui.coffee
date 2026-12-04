@@ -89,20 +89,27 @@ class GardenUI
         # drawn. The ior only has an optical effect on transmissive lines/lenses
         # (the worker refracts on the transmissive branch), so a non-transmissive
         # line's ior is simply ignored.
+        #
+        # The slider is "static": valueChanged fires on every mousemove during a
+        # drag and only updates the target ior -- it does not re-trace the
+        # scene, which would drag the ior around and re-render on every pixel
+        # of movement. The ior is applied to the active lens or the segment
+        # being drawn on endChange, when the drag finishes.
         do (i = @iorSlider = new VSlider $('#iorSlider'), $('#workspace')) =>
             i.setValue(@ior - 1.0)
             i.valueChanged = (v) =>
                 @ior = 1.0 + v
+            i.beginChange = () => @undo.checkpoint()
+            i.endChange = () =>
                 if @activeLens
                     @activeLens.ior = @ior
                     @renderer.clear()
-                    @renderer.redraw()
                 else if @drawingSegment
                     s = @renderer.segments[@renderer.segments.length - 1]
                     if s
                         s.ior = @ior
                         @renderer.clear()
-                        @renderer.redraw()
+                @updateLink()
 
         @renderer.callback = () =>
             $('#raysTraced').text(@renderer.raysTraced)
@@ -152,11 +159,13 @@ class GardenUI
                         if lens
                             @undo.checkpoint()
                             @activeLens = lens
-                            # Reflect the lens's material in the sliders so the
-                            # user sees and can adjust what they're tuning.
+                            # Reflect the lens's material and ior in the sliders so
+                            # the user sees and can adjust what they're tuning.
                             @material[0].setValue(lens.diffuse or 0)
                             @material[1].setValue(lens.reflective or 0)
                             @material[2].setValue(lens.transmissive or 1)
+                            @ior = lens.ior or 1.5
+                            @iorSlider.setValue(@ior - 1.0)
                             @renderer.clear()
                             @renderer.redraw()
                         else
@@ -401,9 +410,11 @@ class GardenUI
 
         # If the material properties add up to more than 1, rebalance them.
         # The material sliders drive whatever is being drawn or tuned: a line
-        # currently being drawn, or the active lens. So after (re)balancing,
-        # propagate the final values to the active lens so its material updates
-        # live (e.g. making a lens reflective turns it into a mirror).
+        # currently being drawn, or the active lens. As with the ior slider,
+        # valueChanged fires on every mousemove during a drag and only updates
+        # the value and rebalances sibling sliders -- it does not re-trace the
+        # scene. The final material is propagated to the active lens and the
+        # scene is re-traced on endChange, when the drag finishes.
         widget.valueChanged = (v) =>
             total = 0
             for m in @material
@@ -418,11 +429,13 @@ class GardenUI
                     else
                         m.setValue( m.value * (1 - v) / (total - v) )
 
+        widget.beginChange = () => @undo.checkpoint()
+        widget.endChange = () =>
             if @activeLens
                 @activeLens.diffuse = @material[0].value
                 @activeLens.reflective = @material[1].value
                 @activeLens.transmissive = @material[2].value
                 @renderer.clear()
-                @renderer.redraw()
+                @updateLink()
 
         return widget
