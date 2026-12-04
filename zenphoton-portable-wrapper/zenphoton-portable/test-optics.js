@@ -187,5 +187,43 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         convex < concave, 'convex minBw=' + convex + ' concave minBw=' + concave);
 }
 
+// --- Test 5: lens materials — reflective lens acts as a mirror ---
+// A fully reflective lens should reflect light back (to the left) and
+// transmit almost nothing through to the right. A fully transmissive lens
+// (the default) transmits light through as before.
+{
+    const LENS_X = 180, LENS_Y = 200, R = 60;
+    function runLensMat(diffuse, reflective, transmissive) {
+        const wk = makeWorker(SEED);
+        const lens = {
+            x: LENS_X, y: LENS_Y, r: R, f: 40, ior: 1.5,
+            diffuse: diffuse, reflective: reflective, transmissive: transmissive
+        };
+        const tube = [
+            makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
+        ];
+        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        // Light to the right of the lens (past it) vs to the left (source side).
+        const right = stats(c, W, LENS_X + R + 10, W - 1);
+        const left = stats(c, W, 0, LENS_X - R - 10);
+        return { right: right.total, left: left.total };
+    }
+    const trans = runLensMat(0.0, 0.0, 1.0);
+    const refl = runLensMat(0.0, 1.0, 0.0);
+
+    // Reflective lens transmits far less light past itself than transmissive.
+    check('reflective lens transmits far less light through than transmissive',
+        refl.right < trans.right * 0.5,
+        'reflective right=' + refl.right.toFixed(0) + ' transmissive right=' + trans.right.toFixed(0));
+
+    // Reflective lens sends more light back to the source side (mirror).
+    check('reflective lens reflects light back to the source side',
+        refl.left > trans.left,
+        'reflective left=' + refl.left.toFixed(0) + ' transmissive left=' + trans.left.toFixed(0));
+}
+
 console.log('\n' + (failures === 0 ? 'ALL OPTICS TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);

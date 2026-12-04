@@ -321,16 +321,17 @@ class Renderer
         # at a glance. The light bending through each lens is already drawn
         # in the histogram (entry/exit segments), making the internal path
         # and its curvature visible.
+        #
+        # The outline color reflects the lens's material: the lens color shows
+        # through at opacity = transmissive; reflective overlays a dark gray;
+        # diffuse overlays a mid gray. So a reflective lens reads as a dark
+        # mirror, a diffuse lens as mid gray, and a transmissive lens as the
+        # full lens color.
         @ctx.lineWidth = 2
         for lens in @lenses
-            @ctx.strokeStyle = '#8cf'
-            @ctx.setLineDash([6, 4]) if lens.f < 0
-            @ctx.setLineDash([]) if lens.f >= 0
-            @ctx.beginPath()
-            @ctx.arc(lens.x, lens.y, lens.r, 0, 6.283185307179586)
-            @ctx.stroke()
+            @drawLensOutline lens
 
-        # In-progress placement preview (drawn while right-dragging to size a
+        # In-progress placement preview (drawn while ctrl-dragging to size a
         # new lens, before it is committed to the scene).
         if @previewLens
             @ctx.strokeStyle = '#fc8'
@@ -338,6 +339,33 @@ class Renderer
             @ctx.beginPath()
             @ctx.arc(@previewLens.x, @previewLens.y, @previewLens.r, 0, 6.283185307179586)
             @ctx.stroke()
+
+    drawLensOutline: (lens) ->
+        # Stroke a lens circle with material-driven layered colors. The lens
+        # color (#8cf) is drawn at opacity = transmissive; a dark gray is
+        # overlaid at opacity = reflective; a mid gray at opacity = diffuse.
+        @ctx.setLineDash([6, 4]) if lens.f < 0
+        @ctx.setLineDash([]) if lens.f >= 0
+        @ctx.beginPath()
+        @ctx.arc(lens.x, lens.y, lens.r, 0, 6.283185307179586)
+
+        t = lens.transmissive or 0
+        r = lens.reflective or 0
+        d = lens.diffuse or 0
+
+        @ctx.strokeStyle = '#8cf'
+        @ctx.globalAlpha = t
+        @ctx.stroke()
+
+        @ctx.strokeStyle = '#2a2a2a'
+        @ctx.globalAlpha = r
+        @ctx.stroke()
+
+        @ctx.strokeStyle = '#6e6e6e'
+        @ctx.globalAlpha = d
+        @ctx.stroke()
+
+        @ctx.globalAlpha = 1
 
     elapsedSeconds: ->
         t = new Date()
@@ -377,9 +405,10 @@ class Renderer
 
     getStateBlob: ->
         bytes = []
-        # v2 adds a per-segment IOR field (encoded as ior-1). v1 (lenses, no
-        # segment IOR) and v0 (segments only) are still decodable below.
-        formatVersion = 2
+        # v3 adds per-lens material fields (diffuse/reflective/transmissive).
+        # v2 (per-segment IOR), v1 (lenses, no segment IOR) and v0 (segments
+        # only) are still decodable below.
+        formatVersion = 3
 
         push8 = (v) ->
             bytes.push(String.fromCharCode(v|0))
@@ -410,8 +439,9 @@ class Renderer
             push8F(s.transmissive)
             push8F(s.ior - 1.0)
 
-        # Lenses: center, radius (unsigned), signed focal length f, and ior
-        # (encoded as ior-1 so it fits the 8-bit [0,1] float).
+        # Lenses: center, radius (unsigned), signed focal length f, ior
+        # (encoded as ior-1 so it fits the 8-bit [0,1] float), and the lens's
+        # own material (diffuse/reflective/transmissive).
         push16(@lenses.length)
         for lens in @lenses
             push16(lens.x)
@@ -419,6 +449,9 @@ class Renderer
             push16(lens.r)
             push16(lens.f)
             push8F(lens.ior - 1.0)
+            push8F(lens.diffuse or 0.0)
+            push8F(lens.reflective or 0.0)
+            push8F(lens.transmissive or 1.0)
 
         return bytes.join('')
 
@@ -428,8 +461,10 @@ class Renderer
             @setStateBlobV0(s)
         else if formatVersion == 1
             @setStateBlobV1(s)
-        else
+        else if formatVersion == 2
             @setStateBlobV2(s)
+        else
+            @setStateBlobV3(s)
         @clear()
 
     decode16: (s, n) ->
@@ -507,7 +542,18 @@ class Renderer
             ior = 1.0 + @decode8F s, o+8
 
             o += 10
-            @lenses.push({x: cx, y: cy, r: r, f: f, ior: ior})
+            # v1/v2 lenses have no material fields; default to fully
+            # transmissive (plain refracting glass).
+            @lenses.push({
+                x: cx
+                y: cy
+                r: r
+                f: f
+                ior: ior
+                diffuse: 0.0
+                reflective: 0.0
+                transmissive: 1.0
+            })
 
     setStateBlobV2: (s) ->
         # v2 is v1 plus a per-segment IOR field (12 bytes per segment).
@@ -549,5 +595,69 @@ class Renderer
             ior = 1.0 + @decode8F s, o+8
 
             o += 10
-            @lenses.push({x: cx, y: cy, r: r, f: f, ior: ior})
+            # v2 lenses have no material fields; default to fully transmissive.
+            @lenses.push({
+                x: cx
+                y: cy
+                r: r
+                f: f
+                ior: ior
+                diffuse: 0.0
+                reflective: 0.0
+                transmissive: 1.0
+            })
+
+    setStateBlobV3: (s) ->
+        # v3 is v2 plus per-lens material fields (13 bytes per lens).
+        @width = @decode16 s, 1
+        @height = @decode16 s, 3
+        @lightX = @decode16 s, 5
+        @lightY = @decode16 s, 7
+        @exposure = @decode8F s, 9
+        numSegments = @decode16 s, 10
+
+        o = 12
+        @segments = []
+        while numSegments > 0
+            numSegments--
+
+            x0 = @decode16 s, o+0
+            y0 = @decode16 s, o+2
+            x1 = @decode16 s, o+4
+            y1 = @decode16 s, o+6
+            diffuse = @decode8F s, o+8
+            reflective = @decode8F s, o+9
+            transmissive = @decode8F s, o+10
+            ior = 1.0 + @decode8F s, o+11
+
+            o += 12
+            @segments.push(new Segment(
+                x0, y0, x1, y1, diffuse, reflective, transmissive, ior))
+
+        numLenses = @decode16 s, o
+        o += 2
+        @lenses = []
+        while numLenses > 0
+            numLenses--
+
+            cx = @decode16 s, o+0
+            cy = @decode16 s, o+2
+            r = @decode16 s, o+4
+            f = @decode16 s, o+6
+            ior = 1.0 + @decode8F s, o+8
+            ld = @decode8F s, o+9
+            lr = @decode8F s, o+10
+            lt = @decode8F s, o+11
+
+            o += 12
+            @lenses.push({
+                x: cx
+                y: cy
+                r: r
+                f: f
+                ior: ior
+                diffuse: ld
+                reflective: lr
+                transmissive: lt
+            })
 

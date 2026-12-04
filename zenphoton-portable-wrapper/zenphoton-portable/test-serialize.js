@@ -40,30 +40,66 @@ function makeRenderer(segments, lenses, w, h, lightX, lightY, exposure) {
 
 const segs = [
     new Segment(10, 20, 100, 200, 0.2, 0.3, 0.5, 1.7),
-    new Segment(5, 5, 50, 50, 1.0, 0.0, 0.0, 1.5), // default ior when not given? no, given
+    new Segment(5, 5, 50, 50, 1.0, 0.0, 0.0, 1.5),
 ];
-const lenses = [{ x: 100, y: 100, r: 40, f: 30, ior: 1.5 }];
+const lenses = [{ x: 100, y: 100, r: 40, f: 30, ior: 1.5,
+    diffuse: 0.1, reflective: 0.7, transmissive: 0.2 }];
 const r = makeRenderer(segs, lenses, 300, 200, 150, 100, 0.5);
 
-// --- v2 round-trip preserves segment IOR + lens IOR ---
+// --- v3 round-trip preserves segment IOR + lens IOR + lens materials ---
 const blob = r.getStateBlob();
-check('blob version byte is 2', blob.charCodeAt(0) === 2, 'got ' + blob.charCodeAt(0));
+check('blob version byte is 3', blob.charCodeAt(0) === 3, 'got ' + blob.charCodeAt(0));
 
 const r2 = makeRenderer([], [], 0, 0, 0, 0, 0);
 r2.setStateBlob(blob);
-check('v2 round-trip: segment count', r2.segments.length === 2, 'got ' + r2.segments.length);
-check('v2 round-trip: seg0 ior', Math.abs(r2.segments[0].ior - 1.7) < 0.01, 'got ' + r2.segments[0].ior);
-check('v2 round-trip: seg0 diffuse', Math.abs(r2.segments[0].diffuse - 0.2) < 0.01, 'got ' + r2.segments[0].diffuse);
-check('v2 round-trip: seg1 ior (default 1.5)', Math.abs(r2.segments[1].ior - 1.5) < 0.01, 'got ' + r2.segments[1].ior);
-check('v2 round-trip: lens count', r2.lenses.length === 1, 'got ' + r2.lenses.length);
-check('v2 round-trip: lens ior', Math.abs(r2.lenses[0].ior - 1.5) < 0.01, 'got ' + r2.lenses[0].ior);
-check('v2 round-trip: lens f', r2.lenses[0].f === 30, 'got ' + r2.lenses[0].f);
-check('v2 round-trip: dimensions', r2.width === 300 && r2.height === 200, r2.width + 'x' + r2.height);
-check('v2 round-trip: light', r2.lightX === 150 && r2.lightY === 100, r2.lightX + ',' + r2.lightY);
+check('v3 round-trip: segment count', r2.segments.length === 2, 'got ' + r2.segments.length);
+check('v3 round-trip: seg0 ior', Math.abs(r2.segments[0].ior - 1.7) < 0.01, 'got ' + r2.segments[0].ior);
+check('v3 round-trip: seg0 diffuse', Math.abs(r2.segments[0].diffuse - 0.2) < 0.01, 'got ' + r2.segments[0].diffuse);
+check('v3 round-trip: seg1 ior (default 1.5)', Math.abs(r2.segments[1].ior - 1.5) < 0.01, 'got ' + r2.segments[1].ior);
+check('v3 round-trip: lens count', r2.lenses.length === 1, 'got ' + r2.lenses.length);
+check('v3 round-trip: lens ior', Math.abs(r2.lenses[0].ior - 1.5) < 0.01, 'got ' + r2.lenses[0].ior);
+check('v3 round-trip: lens f', r2.lenses[0].f === 30, 'got ' + r2.lenses[0].f);
+check('v3 round-trip: lens diffuse', Math.abs(r2.lenses[0].diffuse - 0.1) < 0.01, 'got ' + r2.lenses[0].diffuse);
+check('v3 round-trip: lens reflective', Math.abs(r2.lenses[0].reflective - 0.7) < 0.01, 'got ' + r2.lenses[0].reflective);
+check('v3 round-trip: lens transmissive', Math.abs(r2.lenses[0].transmissive - 0.2) < 0.01, 'got ' + r2.lenses[0].transmissive);
+check('v3 round-trip: dimensions', r2.width === 300 && r2.height === 200, r2.width + 'x' + r2.height);
+check('v3 round-trip: light', r2.lightX === 150 && r2.lightY === 100, r2.lightX + ',' + r2.lightY);
 
 // --- Segment default ior when omitted ---
 const segNoIor = new Segment(0, 0, 1, 1, 0, 0, 0);
 check('Segment default ior is 1.5', Math.abs(segNoIor.ior - 1.5) < 0.01, 'got ' + segNoIor.ior);
+
+// --- v2 backward compat: a v2 blob (lenses, no lens materials) still decodes,
+//     with lenses defaulting to fully transmissive (plain glass) ---
+function encodeV2(segments, lenses, w, h, lightX, lightY, exposure) {
+    const bytes = [];
+    const push8 = (v) => bytes.push(String.fromCharCode(v | 0));
+    const push8F = (v) => push8(Math.max(0, Math.min(255, (v * 255) | 0)));
+    const push16 = (v) => { push8(((v | 0) >> 8) & 0xFF); push8((v | 0) & 0xFF); };
+    push8(2);
+    push16(w); push16(h); push16(lightX); push16(lightY); push8F(exposure);
+    push16(segments.length);
+    for (const s of segments) {
+        push16(s.x0); push16(s.y0); push16(s.x1); push16(s.y1);
+        push8F(s.diffuse); push8F(s.reflective); push8F(s.transmissive);
+        push8F(s.ior - 1.0);
+    }
+    push16(lenses.length);
+    for (const l of lenses) {
+        push16(l.x); push16(l.y); push16(l.r); push16(l.f); push8F(l.ior - 1.0);
+    }
+    return bytes.join('');
+}
+const v2Blob = encodeV2(segs, [{ x: 100, y: 100, r: 40, f: 30, ior: 1.5 }], 300, 200, 150, 100, 0.5);
+const r3 = makeRenderer([], [], 0, 0, 0, 0, 0);
+r3.setStateBlob(v2Blob);
+check('v2 blob decodes (version dispatch)', r3.segments.length === 2 && r3.lenses.length === 1,
+    'segs=' + r3.segments.length + ' lenses=' + r3.lenses.length);
+check('v2 decode: seg0 ior preserved', Math.abs(r3.segments[0].ior - 1.7) < 0.01, 'got ' + r3.segments[0].ior);
+check('v2 decode: lens ior preserved', Math.abs(r3.lenses[0].ior - 1.5) < 0.01, 'got ' + r3.lenses[0].ior);
+check('v2 decode: lens material defaults to transmissive',
+    Math.abs(r3.lenses[0].transmissive - 1.0) < 0.01 && Math.abs(r3.lenses[0].reflective) < 0.01,
+    'trans=' + r3.lenses[0].transmissive + ' refl=' + r3.lenses[0].reflective);
 
 // --- v1 backward compat: encode a v1-style blob (no segment ior) and decode ---
 // v1 layout: version=1, then segments (11 bytes each, no ior), then lenses.
@@ -86,12 +122,14 @@ function encodeV1(segments, lenses, w, h, lightX, lightY, exposure) {
     return bytes.join('');
 }
 const v1Blob = encodeV1(segs, lenses, 300, 200, 150, 100, 0.5);
-const r3 = makeRenderer([], [], 0, 0, 0, 0, 0);
-r3.setStateBlob(v1Blob);
-check('v1 blob decodes (version dispatch)', r3.segments.length === 2 && r3.lenses.length === 1,
-    'segs=' + r3.segments.length + ' lenses=' + r3.lenses.length);
-check('v1 decode: seg0 ior defaults to 1.5', Math.abs(r3.segments[0].ior - 1.5) < 0.01, 'got ' + r3.segments[0].ior);
-check('v1 decode: lens ior preserved', Math.abs(r3.lenses[0].ior - 1.5) < 0.01, 'got ' + r3.lenses[0].ior);
+const r4 = makeRenderer([], [], 0, 0, 0, 0, 0);
+r4.setStateBlob(v1Blob);
+check('v1 blob decodes (version dispatch)', r4.segments.length === 2 && r4.lenses.length === 1,
+    'segs=' + r4.segments.length + ' lenses=' + r4.lenses.length);
+check('v1 decode: seg0 ior defaults to 1.5', Math.abs(r4.segments[0].ior - 1.5) < 0.01, 'got ' + r4.segments[0].ior);
+check('v1 decode: lens ior preserved', Math.abs(r4.lenses[0].ior - 1.5) < 0.01, 'got ' + r4.lenses[0].ior);
+check('v1 decode: lens material defaults to transmissive',
+    Math.abs(r4.lenses[0].transmissive - 1.0) < 0.01, 'got ' + r4.lenses[0].transmissive);
 
 console.log('\n' + (failures === 0 ? 'ALL SERIALIZATION TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);

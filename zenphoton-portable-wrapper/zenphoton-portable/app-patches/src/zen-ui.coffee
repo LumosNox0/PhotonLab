@@ -122,15 +122,17 @@ class GardenUI
                     @renderer.moveLight xy
                     @renderer.clear()
 
-                else if e.which == 3
-                    # Right button: lenses. A click on the active lens commits its
-                    # curvature; otherwise start placing a new lens (the drag sets
-                    # the diameter).
+                else if e.ctrlKey
+                    # Ctrl+drag: lenses. A click on the active lens commits its
+                    # curvature; otherwise start placing a new lens (the drag
+                    # sets the diameter). Ctrl+drag is used instead of a
+                    # right-click because button identity is unreliable across
+                    # platforms/wrappers, so a modifier key is a robust trigger.
                     if @activeLens
                         @commitLens()
                     else
                         @undo.checkpoint()
-                        @placingLens = {x0: xy[0], y0: xy[1]}
+                        @placingLens = {x0: xy[0], y0: xy[1], cx: xy[0], cy: xy[1], r: 8}
                         @activeLens = null
                         @renderer.clear()
                         @renderer.redraw()
@@ -145,6 +147,11 @@ class GardenUI
                         if lens
                             @undo.checkpoint()
                             @activeLens = lens
+                            # Reflect the lens's material in the sliders so the
+                            # user sees and can adjust what they're tuning.
+                            @material[0].setValue(lens.diffuse or 0)
+                            @material[1].setValue(lens.reflective or 0)
+                            @material[2].setValue(lens.transmissive or 1)
                             @renderer.clear()
                             @renderer.redraw()
                         else
@@ -196,15 +203,23 @@ class GardenUI
                     @placingLens.cx = (@placingLens.x0 + xy[0]) / 2
                     @placingLens.cy = (@placingLens.y0 + xy[1]) / 2
                     @placingLens.r = Math.max(8, Math.sqrt((xy[0]-@placingLens.x0)**2 + (xy[1]-@placingLens.y0)**2) / 2)
-                    @renderer.previewLens = {x: @placingLens.cx, y: @placingLens.cy, r: @placingLens.r, f: 0, ior: @ior}
+                    @renderer.previewLens = {
+                        x: @placingLens.cx, y: @placingLens.cy, r: @placingLens.r,
+                        f: 0, ior: @ior,
+                        diffuse: @material[0].value,
+                        reflective: @material[1].value,
+                        transmissive: @material[2].value
+                    }
                     @renderer.clear()
                     @renderer.redraw()
 
-                else if @activeLens and !e.buttons
-                    # Faux-drag: with no button held, the cursor position sets the
-                    # lens curvature (signed f). Cursor above the lens -> convex
-                    # (f>0); below -> concave (f<0). Only while the cursor is near
-                    # the lens so moving to the UI doesn't scramble it.
+                else if @activeLens and !e.buttons and !e.ctrlKey
+                    # Faux-drag: with no button (and no ctrl) held, the cursor
+                    # position sets the lens curvature (signed f). Cursor above
+                    # the lens -> convex (f>0); below -> concave (f<0). Only while
+                    # the cursor is near the lens so moving to the UI doesn't
+                    # scramble it. Ctrl is excluded so ctrl+drag places lenses
+                    # rather than tuning the active one.
                     dx = xy[0] - @activeLens.x
                     dy = xy[1] - @activeLens.y
                     if dx*dx + dy*dy <= (@activeLens.r * 3) * (@activeLens.r * 3)
@@ -320,14 +335,19 @@ class GardenUI
         return null
 
     commitPlacement: ->
-        # Finalize a right-drag placement: add the lens to the scene and make it
-        # the active lens so its curvature can be tuned with a faux-drag.
+        # Finalize a ctrl-drag placement: add the lens to the scene and make it
+        # the active lens so its curvature can be tuned with a faux-drag. The
+        # lens inherits the current material (diffuse/reflective/transmissive)
+        # from the material sliders, so a reflective lens doubles as a mirror.
         @renderer.lenses.push({
             x: @placingLens.cx,
             y: @placingLens.cy,
             r: @placingLens.r,
             f: 0,
-            ior: @ior
+            ior: @ior,
+            diffuse: @material[0].value,
+            reflective: @material[1].value,
+            transmissive: @material[2].value
         })
         @renderer.previewLens = null
         @placingLens = null
@@ -375,18 +395,29 @@ class GardenUI
         widget.setValue(defaultValue)
 
         # If the material properties add up to more than 1, rebalance them.
+        # The material sliders drive whatever is being drawn or tuned: a line
+        # currently being drawn, or the active lens. So after (re)balancing,
+        # propagate the final values to the active lens so its material updates
+        # live (e.g. making a lens reflective turns it into a mirror).
         widget.valueChanged = (v) =>
             total = 0
             for m in @material
                 total += m.value
-            return if total <= 1
 
-            # Leave this one as-is, rescale all other material sliders.
-            for m in @material
-                continue if m == widget
-                if v == 1
-                    m.setValue(0)
-                else
-                    m.setValue( m.value * (1 - v) / (total - v) )
+            if total > 1
+                # Leave this one as-is, rescale all other material sliders.
+                for m in @material
+                    continue if m == widget
+                    if v == 1
+                        m.setValue(0)
+                    else
+                        m.setValue( m.value * (1 - v) / (total - v) )
+
+            if @activeLens
+                @activeLens.diffuse = @material[0].value
+                @activeLens.reflective = @material[1].value
+                @activeLens.transmissive = @material[2].value
+                @renderer.clear()
+                @renderer.redraw()
 
         return widget
