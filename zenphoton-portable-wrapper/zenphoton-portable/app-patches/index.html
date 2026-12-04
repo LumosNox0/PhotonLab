@@ -173,6 +173,13 @@
             z-index: -1;
         }
 
+        .slider-val {
+            float: right;
+            color: rgba(255, 255, 240, 0.5);
+            font-family: 'Verdana', sans-serif;
+            font-size: 11px;
+        }
+
         .glyph {
             float: left;
             width: 16px;
@@ -239,12 +246,12 @@
                 <div class='ui-box ui-inactive' id='clearButton'><span class='glyph'>×</span>Clear</div>
             </div>
             <div class='sep'>•</div>
-            <div class='ui-box' id='diffuseSlider'><div class='ui-hslider'></div>Diffuse</div>
-            <div class='ui-box' id='reflectiveSlider'><div class='ui-hslider'></div>Reflective</div>
-            <div class='ui-box' id='transmissiveSlider'><div class='ui-hslider'></div>Transmissive</div>
-            <div class='ui-box ui-inactive' id='iorSlider'><span class='glyph'>↕</span>IOR</div>
+            <div class='ui-box' id='diffuseSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Diffuse</div>
+            <div class='ui-box' id='reflectiveSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Reflective</div>
+            <div class='ui-box' id='transmissiveSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Transmissive</div>
+            <div class='ui-box' id='iorSlider'><div class='ui-hslider'></div><span class='slider-val'></span>IOR</div>
             <div class='sep'>•</div>
-            <div class='ui-box ui-inactive' id='exposureSlider'><span class='glyph'>↕</span>Exposure</div>
+            <div class='ui-box' id='exposureSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Exposure</div>
 
             <div id='colophon'>
                 <a target="_blank" href="http://scanlime.org/category/projects/zen-photon-garden/">blog</a>
