@@ -207,6 +207,18 @@ else
         # branch; a value of 1.0 (or a non-transmissive line) means no bending.
         s.ior = s.ior or 1.0
 
+    # Prepare lenses: each lens has its own material (diffuse/reflective/
+    # transmissive) which decides what happens when a ray hits its surface.
+    # A lens with no material fields defaults to fully transmissive (plain
+    # refracting glass), preserving the original lens behavior.
+    for lens in lenses
+        lens.diffuse ?= 0.0
+        lens.reflective ?= 0.0
+        lens.transmissive ?= 1.0
+        lens.d1 = lens.diffuse
+        lens.r2 = lens.d1 + lens.reflective
+        lens.t3 = lens.r2 + lens.transmissive
+
     while numRays--
 
         ################################################################
@@ -394,25 +406,66 @@ else
             # What happens to the ray now?
 
             if isLens
-                # Refract through the lens using a thin-lens model. Light travels
-                # straight through the (uniform) glass, so the internal entry->exit
-                # path drawn above is a straight line. The bending happens at the
-                # surfaces and is modeled as a single transverse kick as the ray
-                # leaves the lens: a ray at height h above the optical axis is
-                # bent toward (convex, f>0) or away from (concave, f<0) the axis.
-                # The strength scales with (ior - 1) and inversely with |f|, so
-                # both the ior slider and the focal length independently control
-                # how strongly light bends. Sign of f sets converge vs diverge.
+                # A lens has its own material (diffuse/reflective/transmissive),
+                # exactly like a line. When a ray hits the lens surface we roll
+                # that material to decide what happens: scatter (diffuse),
+                # mirror (reflective), or transmit through the glass (transmissive).
+                # Only transmissive rays enter the glass; the thin-lens bending
+                # kick is applied as they leave. A fully reflective lens is
+                # therefore a mirror; a fully transmissive lens is plain glass.
                 lens = closestLens
                 if lensIsEntry
-                    # Entering the glass: just update inside-state and advance.
-                    insideLens = lens
-                    rayOriginX = intX
-                    rayOriginY = intY
-                    continue
+                    # Hitting the outer surface. Roll the lens material.
+                    r = random()
+                    if r < lens.d1
+                        # Diffuse: scatter off the surface in a random direction.
+                        t = random() * 6.283185307179586
+                        rayDirX = sin(t)
+                        rayDirY = cos(t)
+                        insideLens = null
+                        rayOriginX = intX
+                        rayOriginY = intY
+                        continue
 
-                # Exiting the lens: apply the thin-lens bending kick. A lens with
-                # f == 0 has no focusing power (flat), so leave the ray straight.
+                    else if r < lens.r2
+                        # Glossy reflection: mirror off the surface normal. The
+                        # normal at a point on the circle is the radial direction
+                        # from the lens center to the hit point.
+                        nx = intX - lens.x
+                        ny = intY - lens.y
+                        nl = sqrt(nx*nx + ny*ny)
+                        if nl > 0
+                            nx /= nl
+                            ny /= nl
+                            d = 2 * (rayDirX*nx + rayDirY*ny)
+                            rayDirX -= d * nx
+                            rayDirY -= d * ny
+                        insideLens = null
+                        rayOriginX = intX
+                        rayOriginY = intY
+                        continue
+
+                    else if r < lens.t3
+                        # Transmissive: enter the glass. Light travels straight
+                        # through the (uniform) glass, so the internal entry->exit
+                        # path is a straight line. The bending is modeled as a
+                        # single transverse kick as the ray leaves the lens.
+                        insideLens = lens
+                        rayOriginX = intX
+                        rayOriginY = intY
+                        continue
+
+                    else
+                        # Absorbed
+                        break
+
+                # Exiting the lens: only transmissive rays get here (they
+                # entered at the surface). Apply the thin-lens bending kick. A
+                # lens with f == 0 has no focusing power (flat), so leave the
+                # ray straight. The strength scales with (ior - 1) and
+                # inversely with |f|, so both the ior slider and the focal
+                # length independently control how strongly light bends. Sign
+                # of f sets converge vs diverge.
                 if lens.f != 0
                     h = intY - lens.y
                     power = (lens.ior - 1.0) / lens.f
