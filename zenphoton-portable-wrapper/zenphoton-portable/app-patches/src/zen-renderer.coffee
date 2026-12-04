@@ -336,11 +336,25 @@ class Renderer
     toDataURL: (mime) ->
         # Return rendered image data
 
+        # Canvas context only exists after resize() has run (deferred until the
+        # UI is visible). If called before that, there is no rendered image to
+        # export; bail out instead of throwing on undefined @ctx.
+        return unless @ctx
+
         @ctx.putImageData(@pixelImage, 0, 0)
         return @canvas.toDataURL(mime)
 
     redraw: ->
         # Image data, as computed by our interactive worker
+
+        # The canvas context and pixel buffer are only created by resize(),
+        # which is deferred until the UI is visible (the columns start
+        # display:none). redraw() is called from mouse/touch handlers and the
+        # worker message loop, all of which require a visible canvas, but guard
+        # here anyway so a call before resize() can never throw on undefined
+        # @ctx or @pixelImage.
+        return unless @ctx
+
         @ctx.putImageData(@pixelImage, 0, 0)
 
         # Draw lines over each segment in our scene

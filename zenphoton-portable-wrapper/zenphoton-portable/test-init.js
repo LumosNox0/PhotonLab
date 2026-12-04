@@ -149,6 +149,14 @@ function buildSandbox(canvas) {
 
     check('no messages posted before walls exist',
         r.interactive.posted.length === 0, 'posted=' + r.interactive.posted.length);
+
+    // redraw() and toDataURL() touch @ctx/@pixelImage, which only exist after
+    // resize() runs. They must be safe no-ops before that, not throw.
+    let redrawThrew = false, toDataURLThrew = false;
+    try { r.redraw(); } catch (e) { redrawThrew = true; }
+    try { r.toDataURL('image/png'); } catch (e) { toDataURLThrew = true; }
+    check('redraw() before resize: safe no-op, does not throw', !redrawThrew);
+    check('toDataURL() before resize: safe no-op, does not throw', !toDataURLThrew);
 })();
 
 // --- Test 2: after resize(), clear() renders and _numPending returns to 0 ---
