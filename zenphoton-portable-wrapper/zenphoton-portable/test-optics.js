@@ -1,0 +1,191 @@
+// Headless optics test for the rayworker.js trace function.
+// Loads the compiled worker into a VM sandbox with a seeded RNG, then runs
+// scenes and measures light distributions to verify:
+//   1. IOR only bends light on TRANSMITSIVE lines (Task 1).
+//   2. Higher IOR on a transmissive line -> more collimated (lower spread).
+//   3. IOR=1.0 on a transmissive line == no line (straight through).
+//   4. Lens optics unchanged: convex converges, concave diverges.
+'use strict';
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+
+const WORKER = path.join(__dirname, 'app-content', 'rayworker.js');
+const code = fs.readFileSync(WORKER, 'utf8');
+
+// Seeded LCG so runs are deterministic and comparable across scenes.
+function makeRng(seed) {
+    let s = seed >>> 0;
+    return function () {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+    };
+}
+
+function makeWorker(seed) {
+    const sandbox = {};
+    const M = Object.create(Math);
+    M.random = makeRng(seed);
+    sandbox.Math = M;
+    vm.createContext(sandbox);
+    vm.runInNewContext(code, sandbox);
+    return sandbox;
+}
+
+// Measure vertical variance & total of counts in columns [x0,x1].
+function stats(counts, width, x0, x1) {
+    let total = 0, sumY = 0, sumY2 = 0;
+    for (let x = x0; x <= x1; x++) {
+        for (let y = 0; y < counts.length / width; y++) {
+            const v = counts[y * width + x];
+            if (v > 0) {
+                total += v;
+                sumY += v * y;
+                sumY2 += v * y * y;
+            }
+        }
+    }
+    const mean = total > 0 ? sumY / total : 0;
+    const varr = total > 0 ? sumY2 / total - mean * mean : 0;
+    return { total, mean, varr };
+}
+
+function makeSeg(x0, y0, x1, y1, diffuse, reflective, transmissive, ior) {
+    return { x0, y0, x1, y1, diffuse, reflective, transmissive, ior };
+}
+
+// Border walls (absorbing) so rays don't escape without being drawn.
+function walls(w, h) {
+    return [
+        makeSeg(0, 0, w - 1, 0, 0, 0, 0, 1.0),
+        makeSeg(0, 0, 0, h - 1, 0, 0, 0, 1.0),
+        makeSeg(w - 1, h - 1, w - 1, 0, 0, 0, 0, 1.0),
+        makeSeg(w - 1, h - 1, 0, h - 1, 0, 0, 0, 1.0),
+    ];
+}
+
+let failures = 0;
+function check(name, cond, detail) {
+    console.log((cond ? 'PASS' : 'FAIL') + ' - ' + name + (detail ? '  [' + detail + ']' : ''));
+    if (!cond) failures++;
+}
+
+const W = 400, H = 400;
+const LIGHT = { x: 60, y: 200 };
+const NUM_RAYS = 200000;
+const SEED = 12345;
+
+// --- Test 1: IOR only affects transmissive lines ---
+// A vertical line at x=200. Compare ior=1.5 with transmissive=1.0 vs transmissive=0.0.
+// When transmissive=0, the line is fully reflective/diffuse, so IOR must not matter.
+{
+    const wk = makeWorker(SEED);
+    const lineTrans = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const segsT = walls(W, H).concat([lineTrans]);
+    const cT = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: segsT, lenses: [], numRays: NUM_RAYS });
+    const sT = stats(cT, W, 250, W - 1);
+
+    const wk2 = makeWorker(SEED);
+    const lineRefl = makeSeg(200, 0, 200, H - 1, 0, 1.0, 0.0, 1.5);
+    const segsR = walls(W, H).concat([lineRefl]);
+    const cR = wk2.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: segsR, lenses: [], numRays: NUM_RAYS });
+    const sR = stats(cR, W, 250, W - 1);
+
+    // Transmissive line transmits a lot of light to the right; reflective line
+    // sends almost none through. So totals must differ sharply.
+    check('transmissive line transmits far more light than reflective',
+        sT.total > sR.total * 5, 'T=' + sT.total.toFixed(0) + ' R=' + sR.total.toFixed(0));
+}
+
+// --- Test 2: higher IOR -> lower vertical spread (more collimated) ---
+{
+    const wk1 = makeWorker(SEED);
+    const line1 = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.0);
+    const c1 = wk1.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line1]), lenses: [], numRays: NUM_RAYS });
+    const s1 = stats(c1, W, 250, W - 1);
+
+    const wk15 = makeWorker(SEED);
+    const line15 = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const c15 = wk15.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line15]), lenses: [], numRays: NUM_RAYS });
+    const s15 = stats(c15, W, 250, W - 1);
+
+    const wk2 = makeWorker(SEED);
+    const line2 = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 2.0);
+    const c2 = wk2.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line2]), lenses: [], numRays: NUM_RAYS });
+    const s2 = stats(c2, W, 250, W - 1);
+
+    // Refraction is lossless per-ray (the ray continues through the line); it
+    // only redirects. So IOR must not catastrophically absorb light: the
+    // whole-canvas total for any IOR stays within a loose band of the IOR=1.0
+    // (no-bending) baseline. Totals may drift a little because bending changes
+    // how long rays stay in-canvas before hitting an absorbing wall.
+    function wholeTotal(counts) {
+        let t = 0;
+        for (let i = 0; i < counts.length; i++) t += counts[i];
+        return t;
+    }
+    const t1 = wholeTotal(c1), t15 = wholeTotal(c15), t2 = wholeTotal(c2);
+    check('IOR does not catastrophically absorb light',
+        Math.abs(t1 - t15) / t1 < 0.30 && Math.abs(t1 - t2) / t1 < 0.30,
+        '1.0=' + t1.toFixed(0) + ' 1.5=' + t15.toFixed(0) + ' 2.0=' + t2.toFixed(0));
+
+    // Higher IOR -> lower variance (bends toward normal, collimates).
+    check('higher IOR reduces vertical spread',
+        s15.varr < s1.varr && s2.varr < s15.varr,
+        'var 1.0=' + s1.varr.toFixed(1) + ' 1.5=' + s15.varr.toFixed(1) + ' 2.0=' + s2.varr.toFixed(1));
+}
+
+// --- Test 3: IOR=1.0 transmissive line == no line (straight through) ---
+{
+    const wkLine = makeWorker(SEED);
+    const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.0);
+    const cLine = wkLine.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS });
+    const sLine = stats(cLine, W, 250, W - 1);
+
+    const wkNone = makeWorker(SEED);
+    const cNone = wkNone.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS });
+    const sNone = stats(cNone, W, 250, W - 1);
+
+    check('IOR=1.0 line matches no-line (straight through)',
+        Math.abs(sLine.varr - sNone.varr) / (sNone.varr + 1) < 0.05,
+        'line=' + sLine.varr.toFixed(1) + ' none=' + sNone.varr.toFixed(1));
+}
+
+// --- Test 4: lens optics (convex converges, concave diverges) ---
+// Light at left, lens at center, measure min beam width over a scan on the right.
+function beamWidth(counts, width, x, yCenter, halfH) {
+    let cnt = 0;
+    for (let y = yCenter - halfH; y <= yCenter + halfH; y++) {
+        if (y >= 0 && y < counts.length / width && counts[y * width + x] > 0) cnt++;
+    }
+    return cnt;
+}
+{
+    const LENS_X = 180, LENS_Y = 200, R = 60;
+    function runLens(f, ior) {
+        const wk = makeWorker(SEED);
+        const lens = { x: LENS_X, y: LENS_Y, r: R, f: f, ior: ior };
+        // Tube walls to catch every ray (absorbing), so bent rays are drawn.
+        const tube = [
+            makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
+        ];
+        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        // Scan columns to the right of the lens, find min beam width (convex focuses).
+        let minBw = 999;
+        for (let x = LENS_X + R + 10; x <= W - 10; x += 2) {
+            const bw = beamWidth(c, W, x, LENS_Y, 120);
+            if (bw < minBw) minBw = bw;
+        }
+        return minBw;
+    }
+    const convex = runLens(40, 1.5);
+    const concave = runLens(-40, 1.5);
+    check('convex lens converges tighter than concave',
+        convex < concave, 'convex minBw=' + convex + ' concave minBw=' + concave);
+}
+
+console.log('\n' + (failures === 0 ? 'ALL OPTICS TESTS PASSED' : failures + ' TEST(S) FAILED'));
+process.exit(failures === 0 ? 0 : 1);

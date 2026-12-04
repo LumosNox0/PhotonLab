@@ -7,7 +7,7 @@
     <meta name="apple-mobile-web-app-title" content="Zen photon">
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="viewport" content="width=1210, height=907, minimum-scale=0.2, user-scalable=yes" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=0.2, user-scalable=yes" />
     <link rel="apple-touch-icon" href="logo-57.png" />
     <link rel="apple-touch-icon" sizes="72x72" href="logo-72.png" />
     <link rel="apple-touch-icon" sizes="114x114" href="logo-114.png" />
@@ -21,6 +21,13 @@
             font-style: normal;
             font-weight: 400;
             src: local('Roboto Regular'), local('Roboto-Regular'), url(roboto.ttf) format('truetype');
+        }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            overflow: hidden;
         }
 
         body {
@@ -37,17 +44,39 @@
             margin: 0;
         }
 
-        #centerColumn {
-            width: 1024px;
-            margin: 0 auto;
+        /* The whole app fills the window and lays out as two panes separated by
+           a single vertical border: a scrollable settings menu on the left and
+           the light-sim screen, fully encompassed, on the right. */
+        #app {
+            display: flex;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        #leftColumn {
+            width: 244px;
+            flex: 0 0 244px;
+            border-right: 1px solid #444;
+            overflow-y: auto;
+            overflow-x: hidden;
+            padding: 10px 8px 10px 10px;
+            background: #0c0c0c;
+            display: none;
+        }
+
+        #rightColumn {
+            flex: 1 1 auto;
+            min-width: 0;
+            position: relative;
+            display: none;
         }
 
         #workspace {
-            width: 1024px;
-            height: 576px;
-            border: 1px solid #444;
+            width: 100%;
+            height: 100%;
             background: black;
             position: relative;
+            overflow: hidden;
         }
 
         #workspace canvas {
@@ -56,28 +85,7 @@
             top: 0;
             width: 100%;
             height: 100%;
-        }
-
-        #leftColumn {
-            position: absolute;
-            left: -92px;
-            top: -1px;
-            width: 88px;
-            display: none;
-        }
-
-        #rightColumn {
-            position: absolute;
-            left: 1028px;
-            top: -1px;
-            width: 86px;
-            display: none;
-        }
-
-        #leftColumn .sep {
             display: block;
-            text-align: center;
-            color: #444;
         }
 
         #help {
@@ -90,6 +98,7 @@
             text-align: center;
             font-size: 48px;
             color: rgba(0, 0, 0, 0.8);
+            pointer-events: none;
         }
 
         #notsupported {
@@ -106,6 +115,22 @@
             font-family: 'Verdana', sans-serif;
             font-size: 20px;
             color: rgba(255, 255, 255, 0.35);
+        }
+
+        /* Fullscreen button: appears on hover over the screen, tucked into the
+           top-right corner so it never intrudes on the composition. */
+        #fullscreenButton {
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            z-index: 5;
+            opacity: 0;
+            transition: opacity 0.2s ease;
+        }
+
+        #rightColumn:hover #fullscreenButton,
+        #fullscreenButton:hover {
+            opacity: 1;
         }
 
         .ui-box {
@@ -155,24 +180,35 @@
             text-align: center;
         }
 
-        .hbox {
-            padding: 0.25em 0;
+        .sep {
+            display: block;
+            text-align: center;
+            color: #444;
+            margin: 6px 0;
         }
 
-        .hbox .label {
-            padding: 0 0.5em 0 0;
+        #stats {
+            font-size: 11px;
+            font-family: 'Verdana', sans-serif;
+            color: rgba(255, 255, 240, 0.3);
+            padding: 6px 2px 0 2px;
+            border-top: 1px solid #222;
+            margin-top: 8px;
+        }
+
+        #stats .label {
             color: rgba(255, 255, 240, 0.2);
         }
 
-        .hbox .sep {
-            padding: 0 0.5em;
+        #stats .sep {
+            display: inline;
+            margin: 0 0.4em;
             color: rgba(255, 200, 200, 0.2);
         }
 
         #colophon {
-            float: right;
-            padding: 4px;
-            font-size: 12px;
+            padding: 4px 2px 0 2px;
+            font-size: 11px;
             font-family: 'Verdana', sans-serif;
         }
 
@@ -189,57 +225,57 @@
     </style>
 </head>
 <body>
-    <div id='centerColumn'>
+    <div id='app'>
 
-        <h1>zen photon garden</h1>
+        <div id='leftColumn'>
+            <h1>zen photon garden</h1>
 
-        <div id='workspace'>
-            <canvas id='histogramImage'></canvas>
-
-            <div id='notsupported'>
-                <h1>Oh no.</h1>
-                <p>Zen photon garden is an interactive raytracer art-toy for HTML5 browsers.</p>
-                <p>But it looks like your browser isn't supported!</p>
-                <p>Try the latest version of Chrome or Firefox.</p>
-                <p>(You'll need JavaScript, Canvas, Web Workers, and Typed Arrays.)</p>
+            <div class='ui-box ui-inactive' id='pngButton'>Save PNG…</div>
+            <div class='ui-box ui-inactive' id='linkButton'>Share link…</div>
+            <div class='sep'>•</div>
+            <div class='show-segments-on-hover'>
+                <div class='ui-box ui-inactive' id='undoButton'><span class='glyph'>↩</span>Undo</div>
+                <div class='ui-box ui-inactive' id='redoButton'><span class='glyph'>↪</span>Redo</div>
+                <div class='ui-box ui-inactive' id='clearButton'><span class='glyph'>×</span>Clear</div>
             </div>
-
-            <div id='help'>
-                Draw on me. Right-drag for a lens.
-            </div>
-
-            <div id='leftColumn'>
-                <div class='ui-box ui-inactive' id='pngButton'>Save PNG…</div>
-                <div class='ui-box ui-inactive' id='linkButton'>Share link…</div>
-                <div class='sep'>•</div>
-                <div class='show-segments-on-hover'>
-                    <div class='ui-box ui-inactive' id='undoButton'><span class='glyph'>↩</span>Undo</div>
-                    <div class='ui-box ui-inactive' id='redoButton'><span class='glyph'>↪</span>Redo</div>
-                    <div class='ui-box ui-inactive' id='clearButton'><span class='glyph'>×</span>Clear</div>
-                </div>
-                <div class='sep'>•</div>
-                <div class='ui-box' id='diffuseSlider'><div class='ui-hslider'></div>Diffuse</div>
-                <div class='ui-box' id='reflectiveSlider'><div class='ui-hslider'></div>Reflective</div>
-                <div class='ui-box' id='transmissiveSlider'><div class='ui-hslider'></div>Transmissive</div>
-                <div class='ui-box' id='iorSlider'><div class='ui-hslider'></div>IOR</div>
-            </div>
-
-            <div id='rightColumn'>
-                <div class='ui-box ui-inactive' id='exposureSlider'><span class='glyph'>↕</span>Exposure</div>
-            </div>
-
-        </div>
-
-        <div class='hbox'>
+            <div class='sep'>•</div>
+            <div class='ui-box' id='diffuseSlider'><div class='ui-hslider'></div>Diffuse</div>
+            <div class='ui-box' id='reflectiveSlider'><div class='ui-hslider'></div>Reflective</div>
+            <div class='ui-box' id='transmissiveSlider'><div class='ui-hslider'></div>Transmissive</div>
+            <div class='ui-box' id='iorSlider'><div class='ui-hslider'></div>IOR</div>
+            <div class='sep'>•</div>
+            <div class='ui-box ui-inactive' id='exposureSlider'><span class='glyph'>↕</span>Exposure</div>
 
             <div id='colophon'>
                 <a target="_blank" href="http://scanlime.org/category/projects/zen-photon-garden/">blog</a>
                 / <a target="_blank" href="https://github.com/scanlime/zenphoton">github</a>
             </div>
 
-            <span class='label'>Rays traced:</span><span id='raysTraced'>0</span>
-            <span class='sep'>•</span>
-            <span class='label'>Speed:</span><span id='raySpeed'>0</span> rays/sec
+            <div id='stats'>
+                <span class='label'>Rays traced:</span><span id='raysTraced'>0</span>
+                <span class='sep'>•</span>
+                <span class='label'>Speed:</span><span id='raySpeed'>0</span> rays/sec
+            </div>
+        </div>
+
+        <div id='rightColumn'>
+            <div id='workspace'>
+                <canvas id='histogramImage'></canvas>
+
+                <div id='notsupported'>
+                    <h1>Oh no.</h1>
+                    <p>Zen photon garden is an interactive raytracer art-toy for HTML5 browsers.</p>
+                    <p>But it looks like your browser isn't supported!</p>
+                    <p>Try the latest version of Chrome or Firefox.</p>
+                    <p>(You'll need JavaScript, Canvas, Web Workers, and Typed Arrays.)</p>
+                </div>
+
+                <div id='help'>
+                    Draw on me. Right-drag for a lens.
+                </div>
+
+                <div class='ui-box ui-inactive' id='fullscreenButton' title='Fullscreen'>⛶</div>
+            </div>
         </div>
 
     </div>
