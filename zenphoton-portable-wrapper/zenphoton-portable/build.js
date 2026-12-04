@@ -32,6 +32,33 @@ try {
 
 const ROOT = path.join(__dirname, 'app-content');
 const SRC = path.join(ROOT, 'src');
+// Patch overlay: app-patches/ holds our modified sources (lenses, IOR
+// refraction, ctrl+drag, materials, dynamic sizing, two-pane UI). It is the
+// source of truth for those files; everything else comes from upstream
+// html/. build.js applies the overlay onto app-content/ before compiling, so
+// both local and CI builds always include the patches. app-patches/ only
+// contains the files we changed, so copying it is a sparse overlay.
+const PATCHES = path.join(__dirname, 'app-patches');
+
+function applyPatches() {
+  if (!fs.existsSync(PATCHES)) {
+    console.warn('[BUILD] No app-patches/ directory; building upstream sources unchanged.');
+    return;
+  }
+  const patchSrc = path.join(PATCHES, 'src');
+  if (fs.existsSync(patchSrc)) {
+    for (const name of fs.readdirSync(patchSrc)) {
+      fs.copyFileSync(path.join(patchSrc, name), path.join(SRC, name));
+      console.log(`[BUILD] applied patch: src/${name}`);
+    }
+  }
+  // Overlay the patched index.html (two-pane UI, IOR slider, lens controls).
+  const patchIndex = path.join(PATCHES, 'index.html');
+  if (fs.existsSync(patchIndex)) {
+    fs.copyFileSync(patchIndex, path.join(ROOT, 'index.html'));
+    console.log('[BUILD] applied patch: index.html');
+  }
+}
 
 function read(name) {
   return fs.readFileSync(path.join(SRC, name), 'utf8');
@@ -58,6 +85,13 @@ function build() {
     console.error('[BUILD] then run `npm run build`.');
     process.exit(1);
   }
+
+  // Apply the patch overlay before compiling, so the sources read below
+  // include our lenses / IOR / ctrl+drag / materials / sizing / UI changes.
+  // This runs after the upstream-content check (which needs app-content/src to
+  // exist) but before any source reads, so the patched files are what gets
+  // compiled.
+  applyPatches();
 
   const header = read('header.js');
 
