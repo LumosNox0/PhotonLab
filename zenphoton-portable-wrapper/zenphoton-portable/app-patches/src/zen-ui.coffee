@@ -69,7 +69,12 @@ class GardenUI
         return unless @renderer.browserSupported()
         $('#notsupported').hide()
         $('#help').show()
-        $('#leftColumn, #rightColumn').fadeIn(1000)
+        # Reveal the two-pane layout, then size the canvas to the now-visible
+        # workspace. The Renderer constructor skipped resize() because the
+        # columns were still display:none (zero dimensions); once fadeIn makes
+        # them visible, run a real resize to set up the canvas and kick off the
+        # initial trace.
+        $('#leftColumn, #rightColumn').fadeIn(1000, () => @renderer.resize())
 
         # Set up our 'exposure' slider
         do (e = @exposureSlider = new VSlider $('#exposureSlider'), $('#workspace')) =>
