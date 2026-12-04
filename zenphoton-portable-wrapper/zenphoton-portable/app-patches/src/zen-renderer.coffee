@@ -187,6 +187,15 @@ class Renderer
         # Set up our canvas
         @width = @canvas.clientWidth
         @height = @canvas.clientHeight
+
+        # The canvas lives inside #rightColumn, which is display:none until the
+        # UI is revealed by the constructor (fadeIn). With a hidden canvas the
+        # client dimensions are 0, and getImageData(0, 0, 0, 0) throws an
+        # IndexSizeError that would abort the Renderer constructor and leave a
+        # blank screen. Defer the real canvas setup until the column is visible;
+        # the UI re-calls resize() right after revealing the columns.
+        return if @width == 0 or @height == 0
+
         @canvas.width = @width
         @canvas.height = @height
         @ctx = @canvas.getContext('2d')
