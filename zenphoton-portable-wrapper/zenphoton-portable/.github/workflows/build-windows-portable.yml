@@ -64,6 +64,17 @@ jobs:
           name: zenphoton-html
           path: zenphoton-portable-wrapper/zenphoton-portable/app-content
 
+      - name: Apply app patches (lens feature)
+        # The wrapper ships app-level modifications (the lens feature: ray
+        # refraction through lenses, the IOR slider, and right-click lens
+        # placement) as patch source files under app-patches/. The upstream
+        # artifact downloaded above is the unmodified app, so overlay the
+        # patched sources onto it before build.js compiles them.
+        shell: bash
+        run: |
+          cd zenphoton-portable-wrapper/zenphoton-portable
+          cp -r app-patches/. app-content/
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:

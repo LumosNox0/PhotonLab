@@ -1,0 +1,362 @@
+#
+#   Zen Photon Garden.
+#
+#   Copyright (c) 2013 Micah Elizabeth Scott <micah@scanlime.org>
+#
+#   Permission is hereby granted, free of charge, to any person
+#   obtaining a copy of this software and associated documentation
+#   files (the "Software"), to deal in the Software without
+#   restriction, including without limitation the rights to use,
+#   copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the
+#   Software is furnished to do so, subject to the following
+#   conditions:
+#
+#   The above copyright notice and this permission notice shall be
+#   included in all copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+#   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+#   OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+#   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+#   HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+#   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+#   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+#   OTHER DEALINGS IN THE SOFTWARE.
+#
+
+
+class UndoTracker
+    constructor: (@renderer) ->
+        @undoQueue = []
+        @redoQueue = []
+
+    checkpoint: ->
+        @undoQueue.push(@checkpointData())
+
+    checkpointData: ->
+        return @renderer.getState()
+
+    restore: (record) ->
+        @renderer.setState(record)
+
+    undo: ->
+        if @undoQueue.length
+            @redoQueue.push(@checkpointData())
+            @restore(@undoQueue.pop())
+
+    redo: ->
+        if @redoQueue.length
+            @checkpoint()
+            @restore(@redoQueue.pop())
+
+
+class GardenUI
+    constructor: (canvasId) ->
+
+        @renderer = new Renderer('histogramImage')
+        @undo = new UndoTracker(@renderer)
+
+        # Lens state: @ior is the index of refraction for the lens being drawn
+        # or tuned; @activeLens is the lens currently being adjusted (faux-drag);
+        # @placingLens is an in-progress right-drag placement (x0,y0 start).
+        @ior = 1.5
+        @activeLens = null
+        @placingLens = null
+
+        # First thing first, check compatibility. If we're good, hide the error message and show the help.
+        # If not, bail out now.
+        return unless @renderer.browserSupported()
+        $('#notsupported').hide()
+        $('#help').show()
+        $('#leftColumn, #rightColumn').fadeIn(1000)
+
+        # Set up our 'exposure' slider
+        do (e = @exposureSlider = new VSlider $('#exposureSlider'), $('#workspace')) =>
+            e.setValue(@renderer.exposure)
+            e.valueChanged = (v) => @renderer.setExposure(v)
+            e.beginChange = () => @undo.checkpoint()
+            e.endChange = () => @updateLink()
+
+        # Set up the 'ior' (index of refraction) slider. The slider range [0,1]
+        # maps to ior [1.0, 2.0]. It sets the ior for the lens being drawn, and
+        # live-updates the lens currently being tuned.
+        do (i = @iorSlider = new VSlider $('#iorSlider'), $('#workspace')) =>
+            i.setValue(@ior - 1.0)
+            i.valueChanged = (v) =>
+                @ior = 1.0 + v
+                if @activeLens
+                    @activeLens.ior = @ior
+                    @renderer.clear()
+                    @renderer.redraw()
+
+        @renderer.callback = () =>
+            $('#raysTraced').text(@renderer.raysTraced)
+            $('#raySpeed').text(@renderer.raysPerSecond()|0)
+
+        $('#histogramImage')
+            .bind 'contextmenu', (e) =>
+                e.preventDefault()
+            .mousedown (e) =>
+                e.preventDefault()
+                return if @handlingTouch
+
+                xy = @mouseXY e
+
+                if e.shiftKey
+                    # Moving light! This is a semi-hidden feature until I design a multi-tool
+                    # UI that seems appropriately Zen. But anyway, how Zen is it to try and move
+                    # the sun anyway? In the mean-time, shift-drag will do it.
+
+                    @undo.checkpoint()
+                    @movingLight = true
+                    @renderer.moveLight xy
+                    @renderer.clear()
+
+                else if e.which == 3
+                    # Right button: lenses. A click on the active lens commits its
+                    # curvature; otherwise start placing a new lens (the drag sets
+                    # the diameter).
+                    if @activeLens
+                        @commitLens()
+                    else
+                        @undo.checkpoint()
+                        @placingLens = {x0: xy[0], y0: xy[1]}
+                        @activeLens = null
+                        @renderer.clear()
+                        @renderer.redraw()
+
+                else
+                    # Left button: commit the active lens, select a lens to tune,
+                    # or start drawing a wall.
+                    if @activeLens
+                        @commitLens()
+                    else
+                        lens = @lensAt xy[0], xy[1]
+                        if lens
+                            @undo.checkpoint()
+                            @activeLens = lens
+                            @renderer.clear()
+                            @renderer.redraw()
+                        else
+                            # Starting to draw a line
+                            @lineToolBegin e
+
+            .bind 'touchstart', (e) =>
+                e.preventDefault()
+                @handlingTouch = true
+                @lineToolBegin e.originalEvent.changedTouches[0]
+
+            .bind 'touchmove', (e) =>
+                return unless @handlingTouch
+                if @drawingSegment
+                    e.preventDefault()
+                    @lineToolMove e.originalEvent.changedTouches[0]
+
+            .bind 'touchend', (e) =>
+                return unless @handlingTouch
+                @handlingTouch = false
+                if @drawingSegment
+                    e.preventDefault()
+                    @lineToolEnd e.originalEvent.changedTouches[0]
+
+        $(window)
+            .mouseup (e) =>
+                return if @handlingTouch
+
+                if @placingLens
+                    @commitPlacement()
+
+                if @drawingSegment
+                    e.preventDefault()
+                    @lineToolEnd e
+
+                if @movingLight
+                    e.preventDefault()
+                    @updateLink()
+                    @movingLight = false
+
+            .mousemove (e) =>
+                return if @handlingTouch
+
+                xy = @mouseXY e
+
+                if @placingLens
+                    # Update the in-progress lens: center is the midpoint of the
+                    # drag, radius is half the drag distance (the drag = diameter).
+                    @placingLens.cx = (@placingLens.x0 + xy[0]) / 2
+                    @placingLens.cy = (@placingLens.y0 + xy[1]) / 2
+                    @placingLens.r = Math.max(8, Math.sqrt((xy[0]-@placingLens.x0)**2 + (xy[1]-@placingLens.y0)**2) / 2)
+                    @renderer.previewLens = {x: @placingLens.cx, y: @placingLens.cy, r: @placingLens.r, f: 0, ior: @ior}
+                    @renderer.clear()
+                    @renderer.redraw()
+
+                else if @activeLens and !e.buttons
+                    # Faux-drag: with no button held, the cursor position sets the
+                    # lens curvature (signed f). Cursor above the lens -> convex
+                    # (f>0); below -> concave (f<0). Only while the cursor is near
+                    # the lens so moving to the UI doesn't scramble it.
+                    dx = xy[0] - @activeLens.x
+                    dy = xy[1] - @activeLens.y
+                    if dx*dx + dy*dy <= (@activeLens.r * 3) * (@activeLens.r * 3)
+                        @activeLens.f = Math.max(-500, Math.min(500, -dy * 1.5))
+                        @renderer.clear()
+                        @renderer.redraw()
+
+                if @drawingSegment
+                    e.preventDefault()
+                    @lineToolMove e
+
+                if @movingLight
+                    @renderer.moveLight xy
+                    @renderer.clear()
+                    e.preventDefault()
+
+        @material = [
+            @initMaterialSlider('#diffuseSlider', 1.0),
+            @initMaterialSlider('#reflectiveSlider', 0.0),
+            @initMaterialSlider('#transmissiveSlider', 0.0),
+        ]
+
+        # Show existing segments when hovering over undo/redo/clear
+        $('.show-segments-on-hover')
+            .mouseenter (e) =>
+                @renderer.showSegments++
+                @renderer.redraw()
+            .mouseleave (e) =>
+                @renderer.showSegments--
+                @renderer.redraw()
+
+        $('#clearButton').button()
+            .click (e) =>
+                return if !@renderer.segments.length and !@renderer.lenses.length and @renderer.isDefaultLightSource()
+                @undo.checkpoint()
+                @renderer.segments = []
+                @renderer.lenses = []
+                @activeLens = null
+                @renderer.setDefaultLightSource()
+                @renderer.clear()
+                @updateLink()
+
+        $('#undoButton').button()
+            .hotkey('ctrl+z')
+            .hotkey('meta+z')
+            .click (e) =>
+                @undo.undo()
+                @exposureSlider.setValue(@renderer.exposure)
+                @updateLink()
+
+        $('#redoButton').button()
+            .hotkey('ctrl+y')
+            .hotkey('meta+shift+z')
+            .click (e) =>
+                @undo.redo()
+                @exposureSlider.setValue(@renderer.exposure)
+                @updateLink()
+
+        $('#pngButton').button()
+            .click () =>
+                document.location.href = @renderer.toDataURL('image/png').replace('image/png', 'image/octet-stream')
+
+        $('#linkButton').button()
+            .click () =>
+                @updateLink()
+                window.prompt("Copy this URL to share your garden.", document.location)
+
+        # Load saved state, if any
+        saved = document.location.hash.replace('#', '')
+        if saved
+            @renderer.setStateBlob(atob(saved))
+            @exposureSlider.setValue(@renderer.exposure)
+        @renderer.clear()
+
+        # If the scene is empty, let our 'first run' help show through.
+        # This fades out when the first segment is drawn.
+        if @renderer.segments.length or @renderer.lenses.length
+            $('#help').hide()
+
+    updateLink: ->
+        document.location.hash = btoa @renderer.getStateBlob()
+
+    mouseXY: (e) ->
+        o = $(@renderer.canvas).offset()
+        return [e.pageX - o.left, e.pageY - o.top]
+
+    lensAt: (x, y) ->
+        # Return the lens under (x,y), or null. Used to select a lens for tuning.
+        for lens in @renderer.lenses
+            dx = x - lens.x; dy = y - lens.y
+            return lens if dx*dx + dy*dy <= lens.r*lens.r
+        return null
+
+    commitPlacement: ->
+        # Finalize a right-drag placement: add the lens to the scene and make it
+        # the active lens so its curvature can be tuned with a faux-drag.
+        @renderer.lenses.push({
+            x: @placingLens.cx,
+            y: @placingLens.cy,
+            r: @placingLens.r,
+            f: 0,
+            ior: @ior
+        })
+        @renderer.previewLens = null
+        @placingLens = null
+        @activeLens = @renderer.lenses[@renderer.lenses.length - 1]
+        @renderer.clear()
+        @updateLink()
+
+    commitLens: ->
+        # Lock in the active lens's curvature and stop tuning it.
+        return unless @activeLens
+        @activeLens = null
+        @renderer.clear()
+        @updateLink()
+
+    lineToolBegin: (e) ->
+        $('#help').fadeOut(2000)
+        @undo.checkpoint()
+
+        [x, y] = @mouseXY e
+        @renderer.segments.push(new Segment(x, y, x, y,
+            @material[0].value, @material[1].value, @material[2].value))
+
+        @drawingSegment = true
+        @renderer.showSegments++
+        @renderer.redraw()
+
+    lineToolMove: (e) ->
+        # Update a line segment previously started with beginLine
+
+        s = @renderer.segments[@renderer.segments.length - 1]
+        [s.x1, s.y1] = @mouseXY e
+
+        @renderer.clear()   # Asynchronously start rendering the new scene
+        @renderer.redraw()  # Immediately draw the updated segments
+
+    lineToolEnd: (e) ->
+        @renderer.trimSegments()
+        @renderer.showSegments--
+        @renderer.redraw()
+        @updateLink()
+        @drawingSegment = false
+
+    initMaterialSlider: (sel, defaultValue) ->
+        widget = new HSlider $(sel)
+        widget.setValue(defaultValue)
+
+        # If the material properties add up to more than 1, rebalance them.
+        widget.valueChanged = (v) =>
+            total = 0
+            for m in @material
+                total += m.value
+            return if total <= 1
+
+            # Leave this one as-is, rescale all other material sliders.
+            for m in @material
+                continue if m == widget
+                if v == 1
+                    m.setValue(0)
+                else
+                    m.setValue( m.value * (1 - v) / (total - v) )
+
+        return widget
