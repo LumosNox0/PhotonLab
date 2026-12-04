@@ -1,7 +1,10 @@
 # Zen Photon Garden – portable Windows x64 wrapper
 
 Wrapper only. The upstream app (https://github.com/billyoc/zenphoton, `html/` directory) is fetched and built
-unmodified in CI; nothing from upstream is stored in this repo.
+in CI; nothing from upstream is stored in this repo. The repo's `app-patches/` directory holds our modifications
+to the upstream sources, and `build.js` applies that overlay onto the freshly-fetched upstream `html/` before
+compiling — so the packaged app includes the patches (lenses, IOR refraction, ctrl+drag placement, materials,
+dynamic sizing, two-pane UI).
 
 ## The "your browser isn't supported" message
 
@@ -43,7 +46,9 @@ npm start            # dev: builds, then launches Electron
 npm run dist         # builds, then produces dist/win-unpacked/
 ```
 
-`npm run build` (`build.js`) reproduces upstream `build.sh` using the `coffee-script` and `jsmin` devDependencies.
+`npm run build` (`build.js`) reproduces upstream `build.sh` using the `coffee-script` and `jsmin`
+devDependencies, then **applies the `app-patches/` overlay** onto `app-content/` before compiling, so the
+generated bundles (`zenphoton.js`, `rayworker.js`, `rayworker-asm.js`) always include the patches.
 
 ## Manual smoke test
 A smoke test (`--smoke-test` flag + `smoke.js`) verifies the app initializes (workers spawn, canvas renders).
