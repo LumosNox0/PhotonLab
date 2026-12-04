@@ -67,6 +67,4 @@ successful end-to-end Windows run is the real test.
 - `build.sh` / `build.js` work with `coffee-script@1.12.7` + `jsmin` and leave output in `app-content/`.
 - Upstream license (no LICENSE file was visible in the repo root listing).
 - Electron is pinned to 33.2.1 for determinism; bump to a currently supported release.
-- `window.prompt()` (used by the app's "Share link…" button) is disabled in Electron renderers. A preload
-  (`preload.js`) overrides it to show a native dialog via the main process, so the share link works.
 - No package-lock.json committed; generate one after the first successful `npm install`.

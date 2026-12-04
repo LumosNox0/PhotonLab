@@ -307,11 +307,6 @@ class GardenUI
             .click () =>
                 @toggleFullscreen()
 
-        $('#linkButton').button()
-            .click () =>
-                @updateLink()
-                window.prompt("Copy this URL to share your garden.", document.location)
-
         # Load saved state, if any
         saved = document.location.hash.replace('#', '')
         if saved
