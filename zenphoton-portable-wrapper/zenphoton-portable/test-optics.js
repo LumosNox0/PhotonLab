@@ -225,5 +225,35 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         'reflective left=' + refl.left.toFixed(0) + ' transmissive left=' + trans.left.toFixed(0));
 }
 
+// --- Test 6: vertical rays hit a horizontal segment --
+// The ray/segment intersection used to divide by rayDirX (via raySlope), so
+// vertical/near-vertical rays produced Infinity/NaN and slipped through a
+// horizontal segment, losing light energy. Place an absorbing bar directly
+// below a light source: the straight-down (vertical) rays must hit it and be
+// absorbed, leaving the column below the bar dark. Compare against the no-bar
+// baseline, where that column is lit.
+{
+    const VB_LIGHT = { x: 200, y: 40 }; // directly above the bar's center
+    const wkBar = makeWorker(SEED);
+    const bar = makeSeg(100, 200, 300, 200, 0, 0, 0, 1.0); // fully absorbing
+    const segsBar = walls(W, H).concat([bar]);
+    const cBar = wkBar.trace({ width: W, height: H, lightX: VB_LIGHT.x, lightY: VB_LIGHT.y, segments: segsBar, lenses: [], numRays: NUM_RAYS });
+    // Column directly below the light, past the bar (y > 200).
+    const belowBar = stats(cBar, W, VB_LIGHT.x - 5, VB_LIGHT.x + 5);
+
+    const wkNone = makeWorker(SEED);
+    const cNone = wkNone.trace({ width: W, height: H, lightX: VB_LIGHT.x, lightY: VB_LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS });
+    const belowNone = stats(cNone, W, VB_LIGHT.x - 5, VB_LIGHT.x + 5);
+
+    // The bar must be intersected by the rays aimed at it -- including the
+    // vertical (straight-down) rays, which the old slope-based math lost to
+    // Infinity/NaN. The bar absorbs them, so the lit column below it drops
+    // below the no-bar baseline. (Vertical rays are only a fraction of the
+    // random-direction rays, so the reduction is modest but deterministic.)
+    check('horizontal segment below the light is intersected (vertical rays absorbed)',
+        belowBar.total < belowNone.total * 0.95,
+        'below bar=' + belowBar.total.toFixed(0) + ' no-bar=' + belowNone.total.toFixed(0));
+}
+
 console.log('\n' + (failures === 0 ? 'ALL OPTICS TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);

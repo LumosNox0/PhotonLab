@@ -32,6 +32,10 @@ class UndoTracker
         @redoQueue = []
 
     checkpoint: ->
+        # A new edit invalidates any redo history: clear the redo queue before
+        # recording this checkpoint, so Redo cannot restore an obsolete state
+        # after the user undoes and then makes a different edit.
+        @redoQueue.length = 0
         @undoQueue.push(@checkpointData())
 
     checkpointData: ->
@@ -47,7 +51,10 @@ class UndoTracker
 
     redo: ->
         if @redoQueue.length
-            @checkpoint()
+            # Push current state onto the undo stack directly (not via
+            # checkpoint(), which would wipe the redo queue we're about to
+            # pop from), then restore the redo entry.
+            @undoQueue.push(@checkpointData())
             @restore(@redoQueue.pop())
 
 
@@ -299,7 +306,20 @@ class GardenUI
 
         $('#pngButton').button()
             .click () =>
-                document.location.href = @renderer.toDataURL('image/png').replace('image/png', 'image/octet-stream')
+                # Export via an <a download> element rather than navigating to a
+                # data: URL. Electron's will-navigate handler blocks any
+                # navigation outside zenphoton://, which silently killed the old
+                # document.location.href = dataURL approach. A programmatic
+                # anchor click triggers a download (will-download) instead of a
+                # navigation, so it works in both browsers and Electron.
+                dataUrl = @renderer.toDataURL('image/png')
+                return unless dataUrl
+                link = document.createElement('a')
+                link.href = dataUrl.replace('image/png', 'image/octet-stream')
+                link.download = 'zen-photon-garden.png'
+                document.body.appendChild(link)
+                link.click()
+                document.body.removeChild(link)
 
         # Fullscreen: toggle the browser fullscreen on the light-sim screen so
         # it fills the whole display. The button itself only appears on hover.
@@ -307,11 +327,17 @@ class GardenUI
             .click () =>
                 @toggleFullscreen()
 
-        # Load saved state, if any
+        # Load saved state, if any. The hash is user-controlled (from a shared
+        # link), so a truncated or malformed value must not crash startup.
+        # Wrap the decode in try/catch and fall back to a fresh scene, clearing
+        # the bad hash so it isn't retried on every load.
         saved = document.location.hash.replace('#', '')
         if saved
-            @renderer.setStateBlob(atob(saved))
-            @setSliderValue(@exposureSlider, @renderer.exposure)
+            try
+                @renderer.setStateBlob(atob(saved))
+                @setSliderValue(@exposureSlider, @renderer.exposure)
+            catch
+                document.location.hash = ''
         @renderer.clear()
 
         # If the scene is empty, let our 'first run' help show through.

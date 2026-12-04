@@ -23,7 +23,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: billyoc/zenphoton
-          ref: master
+          # Pinned to a specific commit (reproducible builds). This workflow
+          # lives under the package directory and is not run by GitHub Actions,
+          # but it is kept consistent with the root workflow.
+          ref: fac9d29f0f075ff347a24dcbc4ee73ccbd16eede
           path: upstream
 
       - name: Install build tools

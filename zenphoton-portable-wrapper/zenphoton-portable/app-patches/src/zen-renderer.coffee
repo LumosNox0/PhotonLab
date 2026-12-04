@@ -436,13 +436,35 @@ class Renderer
         @speedEstimate += (speed - @speedEstimate) * 0.1
 
     getState: ->
+        # Return a deep copy of the scene so undo snapshots are independent of
+        # later mutations. A shallow slice() would leave the Segment/lens
+        # objects shared with the live scene, so editing a lens (curvature,
+        # IOR, materials) after a checkpoint would mutate the snapshot too and
+        # undo could never restore the original values.
         return [
             @exposure,
-            @segments.slice(),
-            @lenses.slice(),
+            (@cloneSegment(s) for s in @segments),
+            (@cloneLens(l) for l in @lenses),
             @lightX,
             @lightY,
         ]
+
+    cloneSegment: (s) ->
+        # Preserve the Segment class (it has the length() method used by
+        # trimSegments), but copy every field so it is independent.
+        return new Segment(s.x0, s.y0, s.x1, s.y1, s.diffuse, s.reflective, s.transmissive, s.ior)
+
+    cloneLens: (lens) ->
+        return {
+            x: lens.x
+            y: lens.y
+            r: lens.r
+            f: lens.f
+            ior: lens.ior
+            diffuse: lens.diffuse
+            reflective: lens.reflective
+            transmissive: lens.transmissive
+        }
 
     setState: (record) ->
         [
@@ -507,7 +529,14 @@ class Renderer
         return bytes.join('')
 
     setStateBlob: (s) ->
+        # Validate input before decoding: a malformed or truncated blob (from a
+        # bad shared-link hash) must not throw during startup. Only a non-empty
+        # string whose first byte is a known format version is decoded; anything
+        # else is rejected silently, leaving the scene empty.
+        return unless typeof s == 'string'
+        return if s.length == 0
         formatVersion = s.charCodeAt(0)
+        return unless formatVersion == 0 or formatVersion == 1 or formatVersion == 2 or formatVersion == 3
         if formatVersion == 0
             @setStateBlobV0(s)
         else if formatVersion == 1
