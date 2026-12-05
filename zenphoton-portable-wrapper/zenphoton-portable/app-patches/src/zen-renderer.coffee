@@ -66,6 +66,15 @@ class Renderer
         # Also react to window-level resizes so the canvas keeps filling the
         # window as it is resized or maximized (dynamic sizing).
         window.addEventListener('resize', (e) => @resize())
+        # Entering/leaving fullscreen can fire the window 'resize' event before
+        # the layout has settled, leaving the canvas backing store at stale
+        # dimensions and stretching the rendered scene. Re-run resize() on
+        # fullscreen transitions (and once more after layout, via rAF) so the
+        # canvas always matches the workspace size.
+        fullscreenChange = ->
+            requestAnimationFrame => @resize()
+        document.addEventListener('fullscreenchange', fullscreenChange)
+        document.addEventListener('webkitfullscreenchange', fullscreenChange)
 
         # We create one 'interactive' worker (where we do accumulation and merges).
         # All other workers are 'batch' workers, which perform bulk background rendering.
@@ -393,9 +402,18 @@ class Renderer
             @ctx.stroke()
 
     drawLensBody: (lens) ->
-        # Fill a lens body with a faint neutral glass tint and no stroke.
-        # Convex (f>=0): a solid circle (thick middle). Concave (f<0): a ring
-        # (hollow middle), so the curvature is visually distinguishable.
+        # Draw the lens as a clear-glass body with no border and no material
+        # color (the material is shown by the light, not by color). The shape
+        # encodes the curvature / focal length so it is readable at a glance:
+        #
+        #   Convex (f >= 0): a solid biconvex lens with NO aperture -- the two
+        #     arcs meet at the top and bottom points and bulge outward. The
+        #     bulge depth grows with |f|.
+        #   Concave (f < 0): a biconcave lens that curves inward, with a flat
+        #     aperture edge at the top and bottom. The aperture length grows
+        #     with |f| (the negative magnitude of the curvature), and the
+        #     inward curve deepens with it -- so the aperture reads as the
+        #     lens's 'length'.
         ctx = @ctx
         return unless ctx
         x = lens.x
@@ -403,19 +421,92 @@ class Renderer
         r = lens.r
         return if r <= 0
 
+        # Normalize the curvature magnitude to [0,1] over the focal-length
+        # range (the UI clamps f to [-500, 500]). t=0 is flat; t=1 strongest.
+        f = lens.f or 0
+        t = Math.min(1.0, Math.abs(f) / 500.0)
+
         ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'
         ctx.beginPath()
-        if lens.f < 0
-            # Concave: fill the annulus between the outer radius and an inner
-            # radius, leaving the middle hollow (caved-in).
-            rInner = r * 0.6
-            ctx.arc(x, y, r, 0, 6.283185307179586)
-            ctx.arc(x, y, rInner, 0, 6.283185307179586)
-            ctx.fill('evenodd')
+        if f >= 0
+            # Convex: bulge grows with |f|; no aperture. f~0 (flat lens) is a
+            # solid disc of radius r.
+            s = t * (r * 0.6)
+            if s <= 0.5
+                ctx.arc(x, y, r, 0, 6.283185307179586)
+            else
+                @_drawConvexLens ctx, x, y, r, s
         else
-            # Convex: solid filled circle (thick middle).
-            ctx.arc(x, y, r, 0, 6.283185307179586)
-            ctx.fill()
+            # Concave: aperture half-length grows with |f|; inward sagitta is
+            # half the aperture so the surfaces never cross (s < a). Weak
+            # concavity (a < 1px) degenerates to a solid disc.
+            a = t * r
+            s = a * 0.5
+            if a <= 1
+                ctx.arc(x, y, r, 0, 6.283185307179586)
+            else
+                @_drawConcaveLens ctx, x, y, r, a, s
+        ctx.fill()
+
+    # Given a circle (cx,cy,R) and three points on it (start, end, mid),
+    # return [startAngle, endAngle, anticlockwise] so that ctx.arc draws the
+    # arc from start to end passing through mid. Picks the sweep direction by
+    # which way around the circle reaches mid first, avoiding angle-wrap bugs.
+    _arcParams: (cx, cy, R, pStart, pEnd, pMid) ->
+        s = Math.atan2(pStart[1] - cy, pStart[0] - cx)
+        e = Math.atan2(pEnd[1] - cy, pEnd[0] - cx)
+        m = Math.atan2(pMid[1] - cy, pMid[0] - cx)
+        n2 = 2 * Math.PI
+        s = ((s % n2) + n2) % n2
+        e = ((e % n2) + n2) % n2
+        m = ((m % n2) + n2) % n2
+        # Clockwise distances from start; if mid is reached before end going
+        # clockwise, use clockwise (anticlockwise=false), else anticlockwise.
+        dMid = (m - s + n2) % n2
+        dEnd = (e - s + n2) % n2
+        ac = dMid > dEnd
+        return [s, e, ac]
+
+    _drawConvexLens: (ctx, x, y, r, s) ->
+        # Biconvex: left arc bulges left, right arc bulges right; both meet at
+        # the top (x, y-r) and bottom (x, y+r) points. No aperture.
+        return if s <= 0.5
+        u = (s * s - r * r) / (2 * s)      # < 0 (bulge < radius)
+        R = (r * r + s * s) / (2 * s)
+        cxL = x - u                        # left-arc center (right of x)
+        cxR = x + u                        # right-arc center (left of x)
+        T = [x, y - r]
+        B = [x, y + r]
+        mL = [x - s, y]
+        mR = [x + s, y]
+        p = @_arcParams(cxL, y, R, T, B, mL)
+        ctx.arc(cxL, y, R, p[0], p[1], p[2])
+        p = @_arcParams(cxR, y, R, B, T, mR)
+        ctx.arc(cxR, y, R, p[0], p[1], p[2])
+        ctx.closePath()
+
+    _drawConcaveLens: (ctx, x, y, r, a, s) ->
+        # Biconcave: left arc curves inward (right), right arc inward (left),
+        # with flat aperture caps at the top and bottom. s < a keeps the
+        # surfaces from crossing, leaving a thin-but-connected middle.
+        return if s <= 0.5 or a <= 0.5
+        u = (r * r - s * s) / (2 * s)      # > 0 (r > s)
+        R = (r * r + s * s) / (2 * s)
+        cxL = (x - a) - u                  # left-arc center (left of x-a)
+        cxR = (x + a) + u                  # right-arc center (right of x+a)
+        T = [x - a, y - r]
+        B = [x - a, y + r]
+        mL = [x - a + s, y]
+        p = @_arcParams(cxL, y, R, T, B, mL)
+        ctx.arc(cxL, y, R, p[0], p[1], p[2])
+        ctx.lineTo(x + a, y + r)           # bottom aperture cap
+        B2 = [x + a, y + r]
+        T2 = [x + a, y - r]
+        mR = [x + a - s, y]
+        p = @_arcParams(cxR, y, R, B2, T2, mR)
+        ctx.arc(cxR, y, R, p[0], p[1], p[2])
+        ctx.lineTo(x - a, y - r)           # top aperture cap
+        ctx.closePath()
 
     elapsedSeconds: ->
         t = new Date()
