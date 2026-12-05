@@ -147,16 +147,25 @@ class GardenUI
                     @renderer.clear()
 
                 else if e.ctrlKey
-                    # Ctrl+drag: lenses. A click on the active lens commits its
-                    # curvature; otherwise start placing a new lens (the drag
-                    # sets the diameter). Ctrl+drag is used instead of a
-                    # right-click because button identity is unreliable across
-                    # platforms/wrappers, so a modifier key is a robust trigger.
+                    # Ctrl+drag: lenses, created exactly like lines -- the lens
+                    # starts where the drag begins and ends where it ends, and
+                    # its axis is the drag direction (so its rotation follows the
+                    # drag). A click on the active lens commits its curvature;
+                    # otherwise start placing a new lens. Ctrl+drag is used
+                    # instead of a right-click because button identity is
+                    # unreliable across platforms/wrappers, so a modifier key is
+                    # a robust trigger.
                     if @activeLens
                         @commitLens()
                     else
                         @undo.checkpoint()
-                        @placingLens = {x0: xy[0], y0: xy[1], cx: xy[0], cy: xy[1], r: 8}
+                        @placingLens = {
+                            x0: xy[0], y0: xy[1], x1: xy[0], y1: xy[1],
+                            r: 12, f: 0, ior: @ior,
+                            diffuse: @material[0].value,
+                            reflective: @material[1].value,
+                            transmissive: @material[2].value
+                        }
                         @activeLens = null
                         @renderer.clear()
                         @renderer.redraw()
@@ -224,34 +233,42 @@ class GardenUI
                 xy = @mouseXY e
 
                 if @placingLens
-                    # Update the in-progress lens: center is the midpoint of the
-                    # drag, radius is half the drag distance (the drag = diameter).
-                    @placingLens.cx = (@placingLens.x0 + xy[0]) / 2
-                    @placingLens.cy = (@placingLens.y0 + xy[1]) / 2
-                    @placingLens.r = Math.max(8, Math.sqrt((xy[0]-@placingLens.x0)**2 + (xy[1]-@placingLens.y0)**2) / 2)
-                    @renderer.previewLens = {
-                        x: @placingLens.cx, y: @placingLens.cy, r: @placingLens.r,
-                        f: 0, ior: @ior,
-                        diffuse: @material[0].value,
-                        reflective: @material[1].value,
-                        transmissive: @material[2].value
-                    }
+                    # Update the in-progress lens: the drag defines the lens's
+                    # extent and rotation exactly like a line -- the lens starts
+                    # at the drag start (x0,y0) and ends at the current cursor
+                    # (x1,y1), so its axis (and therefore its rotation) follows
+                    # the drag direction. The half-thickness r stays fixed.
+                    @placingLens.x1 = xy[0]
+                    @placingLens.y1 = xy[1]
+                    @renderer.previewLens = @placingLens
                     @renderer.clear()
                     @renderer.redraw()
 
                 else if @activeLens and !e.buttons and !e.ctrlKey
                     # Faux-drag: with no button (and no ctrl) held, the cursor
-                    # position sets the lens curvature (signed f). Cursor above
-                    # the lens -> convex (f>0); below -> concave (f<0). Only while
+                    # position sets the lens curvature (signed f). The cursor's
+                    # signed distance from the lens axis (perpendicular to the
+                    # drag direction) sets convex (f>0) vs concave (f<0), so
+                    # tuning works no matter how the lens is rotated. Only while
                     # the cursor is near the lens so moving to the UI doesn't
                     # scramble it. Ctrl is excluded so ctrl+drag places lenses
                     # rather than tuning the active one.
-                    dx = xy[0] - @activeLens.x
-                    dy = xy[1] - @activeLens.y
-                    if dx*dx + dy*dy <= (@activeLens.r * 3) * (@activeLens.r * 3)
-                        @activeLens.f = Math.max(-500, Math.min(500, -dy * 1.5))
-                        @renderer.clear()
-                        @renderer.redraw()
+                    dx = @activeLens.x1 - @activeLens.x0
+                    dy = @activeLens.y1 - @activeLens.y0
+                    L = Math.sqrt(dx*dx + dy*dy)
+                    if L > 0
+                        cx = (@activeLens.x0 + @activeLens.x1) / 2
+                        cy = (@activeLens.y0 + @activeLens.y1) / 2
+                        cos = dx / L; sin = dy / L
+                        # Cursor relative to the lens centre, in lens-local coords.
+                        lx = (xy[0] - cx)*cos + (xy[1] - cy)*sin
+                        ly = -(xy[0] - cx)*sin + (xy[1] - cy)*cos
+                        h = L / 2
+                        r = @activeLens.r or 0
+                        if Math.abs(lx) <= h + r*3 and Math.abs(ly) <= r*3
+                            @activeLens.f = Math.max(-500, Math.min(500, -ly * 1.5))
+                            @renderer.clear()
+                            @renderer.redraw()
 
                 if @drawingSegment
                     e.preventDefault()
@@ -368,10 +385,31 @@ class GardenUI
         return [e.pageX - o.left, e.pageY - o.top]
 
     lensAt: (x, y) ->
-        # Return the lens under (x,y), or null. Used to select a lens for tuning.
+        # Return the lens under (x,y), or null. Used to select a lens for
+        # tuning. Hit-tests the real (rotated) lens body: transform the point
+        # into the lens's local frame and check it falls within the body.
         for lens in @renderer.lenses
-            dx = x - lens.x; dy = y - lens.y
-            return lens if dx*dx + dy*dy <= lens.r*lens.r
+            dx = lens.x1 - lens.x0
+            dy = lens.y1 - lens.y0
+            L = Math.sqrt(dx*dx + dy*dy)
+            continue if L <= 0
+            cx = (lens.x0 + lens.x1) * 0.5
+            cy = (lens.y0 + lens.y1) * 0.5
+            cos = dx / L; sin = dy / L
+            lx = (x - cx)*cos + (y - cy)*sin
+            ly = -(x - cx)*sin + (y - cy)*cos
+            h = L * 0.5
+            r = lens.r or 0
+            f = lens.f or 0
+            t = Math.min(1.0, Math.abs(f) / 500.0)
+            if f >= 0
+                tt = Math.max(r*t, 0.5)
+                if Math.abs(lx) <= h + r and Math.abs(ly) <= tt + r
+                    return lens
+            else
+                a = Math.max(r*t, 1.0)
+                if Math.abs(lx) <= h + r and Math.abs(ly) <= a + r
+                    return lens
         return null
 
     commitPlacement: ->
@@ -380,14 +418,16 @@ class GardenUI
         # lens inherits the current material (diffuse/reflective/transmissive)
         # from the material sliders, so a reflective lens doubles as a mirror.
         @renderer.lenses.push({
-            x: @placingLens.cx,
-            y: @placingLens.cy,
+            x0: @placingLens.x0,
+            y0: @placingLens.y0,
+            x1: @placingLens.x1,
+            y1: @placingLens.y1,
             r: @placingLens.r,
-            f: 0,
-            ior: @ior,
-            diffuse: @material[0].value,
-            reflective: @material[1].value,
-            transmissive: @material[2].value
+            f: @placingLens.f,
+            ior: @placingLens.ior,
+            diffuse: @placingLens.diffuse,
+            reflective: @placingLens.reflective,
+            transmissive: @placingLens.transmissive
         })
         @renderer.previewLens = null
         @placingLens = null
