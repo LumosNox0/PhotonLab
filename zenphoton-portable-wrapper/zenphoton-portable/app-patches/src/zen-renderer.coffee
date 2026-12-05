@@ -390,34 +390,40 @@ class Renderer
         for lens in @lenses
             @drawLensBody lens
 
-        # In-progress placement preview (drawn while ctrl-dragging to size a
-        # new lens, before it is committed to the scene). This is a transient
+        # In-progress placement preview (drawn while dragging to create a new
+        # lens, before it is committed to the scene). This is a transient
         # placement aid, not a committed lens, so it keeps a subtle stroke.
         if @previewLens
-            @ctx.strokeStyle = '#fc8'
-            @ctx.lineWidth = 1.5
-            @ctx.setLineDash([])
-            @ctx.beginPath()
-            @ctx.arc(@previewLens.x, @previewLens.y, @previewLens.r, 0, 6.283185307179586)
-            @ctx.stroke()
+            @drawLensBody @previewLens, stroke: true
 
-    drawLensBody: (lens) ->
+    drawLensBody: (lens, opts = {}) ->
         # Draw the lens as a clear-glass body with no border and no material
         # color (the material is shown by the light, not by color). The shape
         # encodes the curvature / focal length so it is readable at a glance:
         #
         #   Convex (f >= 0): a solid biconvex lens with NO aperture -- the two
-        #     arcs meet at the top and bottom points and bulge outward. The
-        #     bulge depth grows with |f|.
-        #   Concave (f < 0): a biconcave lens that curves inward, with a flat
-        #     aperture edge at the top and bottom. The aperture length grows
+        #     arcs meet at the drag endpoints and bulge outward (perpendicular
+        #     to the drag axis). The bulge depth grows with |f|.
+        #   Concave (f < 0): a biconcave lens that curves inward, with flat
+        #     aperture caps at the drag endpoints. The aperture length grows
         #     with |f| (the negative magnitude of the curvature), and the
         #     inward curve deepens with it -- so the aperture reads as the
         #     lens's 'length'.
+        #
+        # The lens is oriented along its drag axis (x0,y0)->(x1,y1); the
+        # geometry is built in a local frame (x along the drag, y across) and
+        # the whole body is rotated by the drag angle. The same local-frame
+        # geometry is what the ray tracer intersects, so the visible shape and
+        # the light interaction always agree.
         ctx = @ctx
         return unless ctx
-        x = lens.x
-        y = lens.y
+        dx = lens.x1 - lens.x0
+        dy = lens.y1 - lens.y0
+        L = Math.sqrt(dx*dx + dy*dy)
+        return if L <= 0
+        cx = (lens.x0 + lens.x1) * 0.5
+        cy = (lens.y0 + lens.y1) * 0.5
+        angle = Math.atan2(dy, dx)
         r = lens.r
         return if r <= 0
 
@@ -426,27 +432,42 @@ class Renderer
         f = lens.f or 0
         t = Math.min(1.0, Math.abs(f) / 500.0)
 
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'
+        h = L * 0.5
+        ctx.save()
+        ctx.translate(cx, cy)
+        ctx.rotate(angle)
+        if opts.stroke
+            ctx.strokeStyle = '#fc8'
+            ctx.lineWidth = 1.5
+            ctx.setLineDash([])
+        else
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'
         ctx.beginPath()
         if f >= 0
-            # Convex: bulge grows with |f|; no aperture. f~0 (flat lens) is a
-            # solid disc of radius r.
-            s = t * (r * 0.6)
-            if s <= 0.5
-                ctx.arc(x, y, r, 0, 6.283185307179586)
+            # Convex: bulge grows with |f|; no aperture. Matches the tracer's
+            # geometry (tt = max(r*t, 0.5)) so the visible shape and the light
+            # interaction agree. f~0 (flat lens) degenerates to a solid ellipse.
+            tt = Math.max(r * t, 0.5)
+            if tt <= 0.5
+                ctx.ellipse(0, 0, h, r, 0, 0, 6.283185307179586)
             else
-                @_drawConvexLens ctx, x, y, r, s
+                @_drawConvexLens ctx, h, tt
         else
             # Concave: aperture half-length grows with |f|; inward sagitta is
-            # half the aperture so the surfaces never cross (s < a). Weak
-            # concavity (a < 1px) degenerates to a solid disc.
-            a = t * r
+            # half the aperture so the surfaces never cross (s < a). Matches
+            # the tracer (a = max(r*t, 1)). Weak concavity degenerates to a
+            # solid ellipse.
+            a = Math.max(r * t, 1.0)
             s = a * 0.5
             if a <= 1
-                ctx.arc(x, y, r, 0, 6.283185307179586)
+                ctx.ellipse(0, 0, h, r, 0, 0, 6.283185307179586)
             else
-                @_drawConcaveLens ctx, x, y, r, a, s
-        ctx.fill()
+                @_drawConcaveLens ctx, h, a, s
+        if opts.stroke
+            ctx.stroke()
+        else
+            ctx.fill()
+        ctx.restore()
 
     # Given a circle (cx,cy,R) and three points on it (start, end, mid),
     # return [startAngle, endAngle, anticlockwise] so that ctx.arc draws the
@@ -467,45 +488,39 @@ class Renderer
         ac = dMid > dEnd
         return [s, e, ac]
 
-    _drawConvexLens: (ctx, x, y, r, s) ->
-        # Biconvex: left arc bulges left, right arc bulges right; both meet at
-        # the top (x, y-r) and bottom (x, y+r) points. No aperture.
-        return if s <= 0.5
-        u = (s * s - r * r) / (2 * s)      # < 0 (bulge < radius)
-        R = (r * r + s * s) / (2 * s)
-        cxL = x - u                        # left-arc center (right of x)
-        cxR = x + u                        # right-arc center (left of x)
-        T = [x, y - r]
-        B = [x, y + r]
-        mL = [x - s, y]
-        mR = [x + s, y]
-        p = @_arcParams(cxL, y, R, T, B, mL)
-        ctx.arc(cxL, y, R, p[0], p[1], p[2])
-        p = @_arcParams(cxR, y, R, B, T, mR)
-        ctx.arc(cxR, y, R, p[0], p[1], p[2])
+    _drawConvexLens: (ctx, h, tt) ->
+        # Biconvex in local frame: rims at (-h,0),(h,0); the upper arc bulges
+        # out to (0,tt) and the lower arc to (0,-tt). No aperture.
+        return if tt <= 0.5
+        c = (tt*tt - h*h) / (2.0 * tt)     # < 0 (centre below the rim line)
+        R = (tt*tt + h*h) / (2.0 * tt)
+        # Upper arc: centre (0,c), through (-h,0),(h,0),(0,tt).
+        p = @_arcParams(0, c, R, [-h,0], [h,0], [0,tt])
+        ctx.arc(0, c, R, p[0], p[1], p[2])
+        # Lower arc: centre (0,-c), through (h,0),(-h,0),(0,-tt).
+        p = @_arcParams(0, -c, R, [h,0], [-h,0], [0,-tt])
+        ctx.arc(0, -c, R, p[0], p[1], p[2])
         ctx.closePath()
 
-    _drawConcaveLens: (ctx, x, y, r, a, s) ->
-        # Biconcave: left arc curves inward (right), right arc inward (left),
-        # with flat aperture caps at the top and bottom. s < a keeps the
-        # surfaces from crossing, leaving a thin-but-connected middle.
+    _drawConcaveLens: (ctx, h, a, s) ->
+        # Biconcave in local frame: cap corners at (±h,±a); the upper arc
+        # curves inward to (0,a-s), the lower arc to (0,-(a-s)). The aperture
+        # caps are the flat edges at x=±h. s < a keeps the surfaces from
+        # crossing, leaving a thin-but-connected middle.
         return if s <= 0.5 or a <= 0.5
-        u = (r * r - s * s) / (2 * s)      # > 0 (r > s)
-        R = (r * r + s * s) / (2 * s)
-        cxL = (x - a) - u                  # left-arc center (left of x-a)
-        cxR = (x + a) + u                  # right-arc center (right of x+a)
-        T = [x - a, y - r]
-        B = [x - a, y + r]
-        mL = [x - a + s, y]
-        p = @_arcParams(cxL, y, R, T, B, mL)
-        ctx.arc(cxL, y, R, p[0], p[1], p[2])
-        ctx.lineTo(x + a, y + r)           # bottom aperture cap
-        B2 = [x + a, y + r]
-        T2 = [x + a, y - r]
-        mR = [x + a - s, y]
-        p = @_arcParams(cxR, y, R, B2, T2, mR)
-        ctx.arc(cxR, y, R, p[0], p[1], p[2])
-        ctx.lineTo(x - a, y - r)           # top aperture cap
+        d = (s*s - h*h) / (2.0 * s)
+        R = (s*s + h*h) / (2.0 * s)
+        c = a - d
+        # Upper arc: centre (0,c), through (-h,a),(h,a),(0,a-s).
+        p = @_arcParams(0, c, R, [-h,a], [h,a], [0,a-s])
+        ctx.arc(0, c, R, p[0], p[1], p[2])
+        # Right aperture cap: (h,a) -> (h,-a).
+        ctx.lineTo(h, -a)
+        # Lower arc: centre (0,-c), through (h,-a),(-h,-a),(0,-(a-s)).
+        p = @_arcParams(0, -c, R, [h,-a], [-h,-a], [0, s-a])
+        ctx.arc(0, -c, R, p[0], p[1], p[2])
+        # Left aperture cap: (-h,-a) -> (-h,a).
+        ctx.lineTo(-h, a)
         ctx.closePath()
 
     elapsedSeconds: ->
@@ -546,8 +561,10 @@ class Renderer
 
     cloneLens: (lens) ->
         return {
-            x: lens.x
-            y: lens.y
+            x0: lens.x0
+            y0: lens.y0
+            x1: lens.x1
+            y1: lens.y1
             r: lens.r
             f: lens.f
             ior: lens.ior
@@ -602,13 +619,16 @@ class Renderer
             push8F(s.transmissive)
             push8F(s.ior - 1.0)
 
-        # Lenses: center, radius (unsigned), signed focal length f, ior
-        # (encoded as ior-1 so it fits the 8-bit [0,1] float), and the lens's
-        # own material (diffuse/reflective/transmissive).
+        # Lenses: drag endpoints (x0,y0,x1,y1), radius (half-thickness,
+        # unsigned), signed focal length f, ior (encoded as ior-1 so it fits
+        # the 8-bit [0,1] float), and the lens's own material
+        # (diffuse/reflective/transmissive). 16 bytes per lens.
         push16(@lenses.length)
         for lens in @lenses
-            push16(lens.x)
-            push16(lens.y)
+            push16(lens.x0)
+            push16(lens.y0)
+            push16(lens.x1)
+            push16(lens.y1)
             push16(lens.r)
             push16(lens.f)
             push8F(lens.ior - 1.0)
@@ -713,10 +733,14 @@ class Renderer
 
             o += 10
             # v1/v2 lenses have no material fields; default to fully
-            # transmissive (plain refracting glass).
+            # transmissive (plain refracting glass). Old lenses are stored as
+            # a centre + radius; synthesize a horizontal drag-axis body of
+            # length 2r so the new endpoint-based model (and the tracer) works.
             @lenses.push({
-                x: cx
-                y: cy
+                x0: cx - r
+                y0: cy
+                x1: cx + r
+                y1: cy
                 r: r
                 f: f
                 ior: ior
@@ -766,9 +790,13 @@ class Renderer
 
             o += 10
             # v2 lenses have no material fields; default to fully transmissive.
+            # Old centre+radius lenses are synthesized into a horizontal
+            # drag-axis body of length 2r for the endpoint-based model.
             @lenses.push({
-                x: cx
-                y: cy
+                x0: cx - r
+                y0: cy
+                x1: cx + r
+                y1: cy
                 r: r
                 f: f
                 ior: ior
@@ -778,7 +806,8 @@ class Renderer
             })
 
     setStateBlobV3: (s) ->
-        # v3 is v2 plus per-lens material fields (13 bytes per lens).
+        # v3 stores lenses as drag endpoints + radius + focal length + ior +
+        # material (16 bytes per lens); segments use the v2 12-byte layout.
         @width = @decode16 s, 1
         @height = @decode16 s, 3
         @lightX = @decode16 s, 5
@@ -810,19 +839,23 @@ class Renderer
         while numLenses > 0
             numLenses--
 
-            cx = @decode16 s, o+0
-            cy = @decode16 s, o+2
-            r = @decode16 s, o+4
-            f = @decode16 s, o+6
-            ior = 1.0 + @decode8F s, o+8
-            ld = @decode8F s, o+9
-            lr = @decode8F s, o+10
-            lt = @decode8F s, o+11
+            x0 = @decode16 s, o+0
+            y0 = @decode16 s, o+2
+            x1 = @decode16 s, o+4
+            y1 = @decode16 s, o+6
+            r = @decode16 s, o+8
+            f = @decode16 s, o+10
+            ior = 1.0 + @decode8F s, o+12
+            ld = @decode8F s, o+13
+            lr = @decode8F s, o+14
+            lt = @decode8F s, o+15
 
-            o += 12
+            o += 16
             @lenses.push({
-                x: cx
-                y: cy
+                x0: x0
+                y0: y0
+                x1: x1
+                y1: y1
                 r: r
                 f: f
                 ior: ior

@@ -50,7 +50,7 @@ const segs = [
     new Segment(10, 20, 100, 200, 0.2, 0.3, 0.5, 1.7),
     new Segment(5, 5, 50, 50, 1.0, 0.0, 0.0, 1.5),
 ];
-const lenses = [{ x: 100, y: 100, r: 40, f: 30, ior: 1.5,
+const lenses = [{ x0: 60, y0: 100, x1: 140, y1: 100, r: 40, f: 30, ior: 1.5,
     diffuse: 0.1, reflective: 0.7, transmissive: 0.2 }];
 const r = makeRenderer(segs, lenses, 300, 200, 150, 100, 0.5);
 
@@ -67,6 +67,11 @@ check('v3 round-trip: seg1 ior (default 1.5)', Math.abs(r2.segments[1].ior - 1.5
 check('v3 round-trip: lens count', r2.lenses.length === 1, 'got ' + r2.lenses.length);
 check('v3 round-trip: lens ior', Math.abs(r2.lenses[0].ior - 1.5) < 0.01, 'got ' + r2.lenses[0].ior);
 check('v3 round-trip: lens f', r2.lenses[0].f === 30, 'got ' + r2.lenses[0].f);
+check('v3 round-trip: lens x0', r2.lenses[0].x0 === 60, 'got ' + r2.lenses[0].x0);
+check('v3 round-trip: lens y0', r2.lenses[0].y0 === 100, 'got ' + r2.lenses[0].y0);
+check('v3 round-trip: lens x1', r2.lenses[0].x1 === 140, 'got ' + r2.lenses[0].x1);
+check('v3 round-trip: lens y1', r2.lenses[0].y1 === 100, 'got ' + r2.lenses[0].y1);
+check('v3 round-trip: lens r', r2.lenses[0].r === 40, 'got ' + r2.lenses[0].r);
 check('v3 round-trip: lens diffuse', Math.abs(r2.lenses[0].diffuse - 0.1) < 0.01, 'got ' + r2.lenses[0].diffuse);
 check('v3 round-trip: lens reflective', Math.abs(r2.lenses[0].reflective - 0.7) < 0.01, 'got ' + r2.lenses[0].reflective);
 check('v3 round-trip: lens transmissive', Math.abs(r2.lenses[0].transmissive - 0.2) < 0.01, 'got ' + r2.lenses[0].transmissive);
@@ -108,6 +113,9 @@ check('v2 decode: lens ior preserved', Math.abs(r3.lenses[0].ior - 1.5) < 0.01, 
 check('v2 decode: lens material defaults to transmissive',
     Math.abs(r3.lenses[0].transmissive - 1.0) < 0.01 && Math.abs(r3.lenses[0].reflective) < 0.01,
     'trans=' + r3.lenses[0].transmissive + ' refl=' + r3.lenses[0].reflective);
+check('v2 decode: old centre+radius lens synthesizes drag endpoints',
+    r3.lenses[0].x0 === 60 && r3.lenses[0].y0 === 100 && r3.lenses[0].x1 === 140 && r3.lenses[0].y1 === 100,
+    'x0=' + r3.lenses[0].x0 + ' y0=' + r3.lenses[0].y0 + ' x1=' + r3.lenses[0].x1 + ' y1=' + r3.lenses[0].y1);
 
 // --- v1 backward compat: encode a v1-style blob (no segment ior) and decode ---
 // v1 layout: version=1, then segments (11 bytes each, no ior), then lenses.
@@ -129,7 +137,7 @@ function encodeV1(segments, lenses, w, h, lightX, lightY, exposure) {
     }
     return bytes.join('');
 }
-const v1Blob = encodeV1(segs, lenses, 300, 200, 150, 100, 0.5);
+const v1Blob = encodeV1(segs, [{ x: 100, y: 100, r: 40, f: 30, ior: 1.5 }], 300, 200, 150, 100, 0.5);
 const r4 = makeRenderer([], [], 0, 0, 0, 0, 0);
 r4.setStateBlob(v1Blob);
 check('v1 blob decodes (version dispatch)', r4.segments.length === 2 && r4.lenses.length === 1,
@@ -138,6 +146,9 @@ check('v1 decode: seg0 ior defaults to 1.5', Math.abs(r4.segments[0].ior - 1.5) 
 check('v1 decode: lens ior preserved', Math.abs(r4.lenses[0].ior - 1.5) < 0.01, 'got ' + r4.lenses[0].ior);
 check('v1 decode: lens material defaults to transmissive',
     Math.abs(r4.lenses[0].transmissive - 1.0) < 0.01, 'got ' + r4.lenses[0].transmissive);
+check('v1 decode: old centre+radius lens synthesizes drag endpoints',
+    r4.lenses[0].x0 === 60 && r4.lenses[0].y0 === 100 && r4.lenses[0].x1 === 140 && r4.lenses[0].y1 === 100,
+    'x0=' + r4.lenses[0].x0 + ' y0=' + r4.lenses[0].y0 + ' x1=' + r4.lenses[0].x1 + ' y1=' + r4.lenses[0].y1);
 
 console.log('\n' + (failures === 0 ? 'ALL SERIALIZATION TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);

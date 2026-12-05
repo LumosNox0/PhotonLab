@@ -164,7 +164,10 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     const LENS_X = 180, LENS_Y = 200, R = 60;
     function runLens(f, ior) {
         const wk = makeWorker(SEED);
-        const lens = { x: LENS_X, y: LENS_Y, r: R, f: f, ior: ior };
+        // Vertical drag: the lens's optical axis is horizontal (perpendicular to
+        // the drag), so the horizontal light beam passes through the curved
+        // surfaces and is bent vertically -- convex converges, concave diverges.
+        const lens = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: f, ior: ior };
         // Tube walls to catch every ray (absorbing), so bent rays are drawn.
         const tube = [
             makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
@@ -196,7 +199,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     function runLensMat(diffuse, reflective, transmissive) {
         const wk = makeWorker(SEED);
         const lens = {
-            x: LENS_X, y: LENS_Y, r: R, f: 40, ior: 1.5,
+            x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 40, ior: 1.5,
             diffuse: diffuse, reflective: reflective, transmissive: transmissive
         };
         const tube = [
