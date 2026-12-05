@@ -367,56 +367,55 @@ class Renderer
                 @ctx.lineTo(s.x1, s.y1)
                 @ctx.stroke()
 
-        # Draw lens outlines so they're part of the composition. Convex (f>0)
-        # is a solid circle; concave (f<0) is dashed, so the type is visible
-        # at a glance. The light bending through each lens is already drawn
-        # in the histogram (entry/exit segments), making the internal path
-        # and its curvature visible.
+        # Draw lens bodies as clear glass: no border, no material color. The
+        # lens is visible only through its faint neutral glass tint, and the
+        # material is conveyed by the light (reflection/scatter/transmission),
+        # not by color.
         #
-        # The outline color reflects the lens's material: the lens color shows
-        # through at opacity = transmissive; reflective overlays a dark gray;
-        # diffuse overlays a mid gray. So a reflective lens reads as a dark
-        # mirror, a diffuse lens as mid gray, and a transmissive lens as the
-        # full lens color.
-        @ctx.lineWidth = 2
+        # Curvature is shown by the body shape, since a plain circle cannot
+        # distinguish a converging lens from a diverging one: a convex lens
+        # (f>0) is a solid filled circle (thick middle), a concave lens (f<0)
+        # is a ring (hollow, caved-in middle). The light bending through each
+        # lens is already drawn in the histogram (entry/exit segments), so the
+        # optical curvature is visible alongside the shape.
         for lens in @lenses
-            @drawLensOutline lens
+            @drawLensBody lens
 
         # In-progress placement preview (drawn while ctrl-dragging to size a
-        # new lens, before it is committed to the scene).
+        # new lens, before it is committed to the scene). This is a transient
+        # placement aid, not a committed lens, so it keeps a subtle stroke.
         if @previewLens
             @ctx.strokeStyle = '#fc8'
+            @ctx.lineWidth = 1.5
             @ctx.setLineDash([])
             @ctx.beginPath()
             @ctx.arc(@previewLens.x, @previewLens.y, @previewLens.r, 0, 6.283185307179586)
             @ctx.stroke()
 
-    drawLensOutline: (lens) ->
-        # Stroke a lens circle with material-driven layered colors. The lens
-        # color (#8cf) is drawn at opacity = transmissive; a dark gray is
-        # overlaid at opacity = reflective; a mid gray at opacity = diffuse.
-        @ctx.setLineDash([6, 4]) if lens.f < 0
-        @ctx.setLineDash([]) if lens.f >= 0
-        @ctx.beginPath()
-        @ctx.arc(lens.x, lens.y, lens.r, 0, 6.283185307179586)
+    drawLensBody: (lens) ->
+        # Fill a lens body with a faint neutral glass tint and no stroke.
+        # Convex (f>=0): a solid circle (thick middle). Concave (f<0): a ring
+        # (hollow middle), so the curvature is visually distinguishable.
+        ctx = @ctx
+        return unless ctx
+        x = lens.x
+        y = lens.y
+        r = lens.r
+        return if r <= 0
 
-        t = lens.transmissive or 0
-        r = lens.reflective or 0
-        d = lens.diffuse or 0
-
-        @ctx.strokeStyle = '#8cf'
-        @ctx.globalAlpha = t
-        @ctx.stroke()
-
-        @ctx.strokeStyle = '#2a2a2a'
-        @ctx.globalAlpha = r
-        @ctx.stroke()
-
-        @ctx.strokeStyle = '#6e6e6e'
-        @ctx.globalAlpha = d
-        @ctx.stroke()
-
-        @ctx.globalAlpha = 1
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'
+        ctx.beginPath()
+        if lens.f < 0
+            # Concave: fill the annulus between the outer radius and an inner
+            # radius, leaving the middle hollow (caved-in).
+            rInner = r * 0.6
+            ctx.arc(x, y, r, 0, 6.283185307179586)
+            ctx.arc(x, y, rInner, 0, 6.283185307179586)
+            ctx.fill('evenodd')
+        else
+            # Convex: solid filled circle (thick middle).
+            ctx.arc(x, y, r, 0, 6.283185307179586)
+            ctx.fill()
 
     elapsedSeconds: ->
         t = new Date()
