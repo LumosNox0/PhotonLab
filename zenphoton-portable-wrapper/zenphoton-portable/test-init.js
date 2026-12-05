@@ -110,8 +110,10 @@ function buildSandbox(canvas) {
         document: {
             getElementById: function () { return canvas; },
             createElement: function () { return { style: {} }; },
+            addEventListener: function () {},
         },
         window: { addEventListener: function () {} },
+        requestAnimationFrame: function (fn) { return setTimeout(fn, 0); },
         $: $,
         jQuery: $,
         Worker: function () { return makeWorker(); },
