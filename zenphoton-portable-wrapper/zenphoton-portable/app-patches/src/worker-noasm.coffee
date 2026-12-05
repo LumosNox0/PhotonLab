@@ -240,8 +240,6 @@ else
             closestDist = 1e38
             closestSeg = null
 
-            raySlope = rayDirY / rayDirX
-
             for s in segments
                 if s == lastSeg
                     continue
@@ -253,35 +251,38 @@ else
                 # Segment equation: [p1 + (p2-p1) * N], 0 <= N <= 1
                 # Returns true with dist=M if we find an intersection.
                 #
-                #  M = (seg1.x + segD.x * N - rayOrigin.x) / rayDirection.x
-                #  M = (seg1.y + segD.y * N - rayOrigin.y) / rayDirection.y
+                # Solving O + t*D = A + u*(B-A) as a 2x2 linear system via
+                # Cramer's rule (rather than dividing by a single ray component)
+                # keeps the math well-defined for vertical/near-vertical rays:
+                # rayDirX == 0 made the old slope-based form produce Infinity/NaN,
+                # so valid intersections were missed and light energy vanished.
 
                 s1x = s.x0
                 s1y = s.y0
                 sDx = s.x1 - s1x
                 sDy = s.y1 - s1y
 
-                # First solving for N, to see if there's an intersection at all:
-                #
-                #  M = (seg1.x + segD.x * N - rayOrigin.x) / rayDirection.x
-                #  N = (M * rayDirection.y + rayOrigin.y - seg1.y) / segD.y
-                #
-                #  N = (((seg1.x + segD.x * N - rayOrigin.x) / rayDirection.x) *
-                #     rayDirection.y + rayOrigin.y - seg1.y) / segD.y
-
-                n = ((s1x - rayOriginX)*raySlope + (rayOriginY - s1y)) / (sDy - sDx*raySlope)
-                if n < 0 or n > 1
+                # Determinant of the system (cross product of the ray direction
+                # and the segment direction). Near zero => parallel, no hit.
+                det = sDx * rayDirY - sDy * rayDirX
+                if Math.abs(det) < 1e-12
                     continue
 
-                # Now solve for M, the ray/segment distance
+                # Cramer's rule: t is the ray distance (M), u the segment
+                # parameter (N).
+                cox = s1x - rayOriginX
+                coy = s1y - rayOriginY
+                t = (sDx * coy - sDy * cox) / det
+                u = (rayDirX * coy - cox * rayDirY) / det
 
-                m = (s1x + sDx * n - rayOriginX) / rayDirX
-                if m < 0
+                if u < 0 or u > 1
+                    continue
+                if t < 0
                     continue
 
                 # It's an intersection! Store it, and keep track of the closest one.
-                if m < closestDist
-                    closestDist = m
+                if t < closestDist
+                    closestDist = t
                     closestSeg = s
 
             # Find the closest lens intersection. When the ray is outside a

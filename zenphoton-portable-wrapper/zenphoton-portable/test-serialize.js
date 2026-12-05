@@ -2,9 +2,17 @@
 // and stays backward-compatible with v1 (lenses, no segment IOR) and v0.
 'use strict';
 const fs = require('fs');
+const path = require('path');
 const vm = require('vm');
 
-const js = fs.readFileSync('/tmp/zen-renderer-compiled.js', 'utf8');
+// Compile the renderer source directly so this test is self-contained and
+// passes from a clean checkout -- it previously read a fixture from /tmp that
+// no repository script created, so it failed until the fixture was made by hand.
+const coffee = require(path.join(__dirname, 'node_modules', 'coffee-script'));
+const js = coffee.compile(
+    fs.readFileSync(path.join(__dirname, 'app-patches', 'src', 'zen-renderer.coffee'), 'utf8'),
+    { bare: true }
+);
 
 // Minimal stubs so the module loads without a real DOM/Worker.
 const sandbox = {
