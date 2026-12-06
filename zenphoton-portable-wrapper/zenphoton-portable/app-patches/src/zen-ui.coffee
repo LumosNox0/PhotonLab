@@ -65,10 +65,10 @@ class GardenUI
         @undo = new UndoTracker(@renderer)
 
         # Lens state: @ior is the index of refraction for the lens being drawn
-        # or tuned; @activeLens is the lens currently selected for tuning;
-        # @placingLens is an in-progress right-drag placement (x0,y0 start).
+        # or placed; @placingLens is an in-progress ctrl-drag placement
+        # (x0,y0 start). A placed lens is immutable -- it is never selected or
+        # tuned after placement.
         @ior = 1.5
-        @activeLens = null
         @placingLens = null
 
         # First thing first, check compatibility. If we're good, hide the error message and show the help.
@@ -113,9 +113,10 @@ class GardenUI
                 @showSliderValue(i, @ior.toFixed(2))
             i.beginChange = () => @undo.checkpoint()
             i.endChange = () =>
-                if @activeLens
-                    @activeLens.ior = @ior
+                if @placingLens
+                    @placingLens.ior = @ior
                     @renderer.clear()
+                    @renderer.redraw()
                 else if @drawingSegment
                     s = @renderer.segments[@renderer.segments.length - 1]
                     if s
@@ -146,10 +147,7 @@ class GardenUI
                 @showSliderValue(c, @curvature.toFixed(0))
             c.beginChange = () => @undo.checkpoint()
             c.endChange = () =>
-                if @activeLens
-                    @activeLens.f = @curvature
-                    @renderer.clear()
-                else if @placingLens
+                if @placingLens
                     @placingLens.f = @curvature
                     @renderer.clear()
                     @renderer.redraw()
@@ -187,52 +185,32 @@ class GardenUI
                     @renderer.clear()
 
                 else if e.ctrlKey
-                    # Ctrl+drag: lenses, created exactly like lines -- the lens
-                    # starts where the drag begins and ends where it ends, and
-                    # its axis is the drag direction (so its rotation follows the
-                    # drag). A click on the active lens commits its curvature;
-                    # otherwise start placing a new lens. Ctrl+drag is used
-                    # instead of a right-click because button identity is
-                    # unreliable across platforms/wrappers, so a modifier key is
-                    # a robust trigger.
-                    if @activeLens
-                        @commitLens()
-                    else
-                        @undo.checkpoint()
-                        @placingLens = {
-                            x0: xy[0], y0: xy[1], x1: xy[0], y1: xy[1],
-                            r: 12, f: @curvature, ior: @ior,
-                            diffuse: @material[0].value,
-                            reflective: @material[1].value,
-                            transmissive: @material[2].value
-                        }
-                        @activeLens = null
-                        @renderer.clear()
-                        @renderer.redraw()
+                    # Ctrl+drag: place a lens, created exactly like a line -- the
+                    # lens starts where the drag begins and ends where it ends,
+                    # and its axis is the drag direction (so its rotation follows
+                    # the drag). Ctrl+drag is used instead of a right-click
+                    # because button identity is unreliable across
+                    # platforms/wrappers, so a modifier key is a robust trigger.
+                    @undo.checkpoint()
+                    @placingLens = {
+                        x0: xy[0], y0: xy[1], x1: xy[0], y1: xy[1],
+                        r: 12, f: @curvature, ior: @ior,
+                        diffuse: @material[0].value,
+                        reflective: @material[1].value,
+                        transmissive: @material[2].value
+                    }
+                    @renderer.clear()
+                    @renderer.redraw()
 
                 else
-                    # Left button: commit the active lens, select a lens to tune,
-                    # or start drawing a wall.
-                    if @activeLens
-                        @commitLens()
-                    else
-                        lens = @lensAt xy[0], xy[1]
-                        if lens
-                            @undo.checkpoint()
-                            @activeLens = lens
-                            # Reflect the lens's material and ior in the sliders so
-                            # the user sees and can adjust what they're tuning.
-                            @setSliderValue(@material[0], lens.diffuse or 0)
-                            @setSliderValue(@material[1], lens.reflective or 0)
-                            @setSliderValue(@material[2], lens.transmissive or 1)
-                            @ior = lens.ior or 1.5
-                            @setSliderValue(@iorSlider, @ior - 1.0, @ior.toFixed(2))
-                            @syncCurvatureSlider(lens)
-                            @renderer.clear()
-                            @renderer.redraw()
-                        else
-                            # Starting to draw a line
-                            @lineToolBegin e
+                    # Left button: start drawing a wall. A placed lens is
+                    # immutable -- its curvature, material and ior are fixed at
+                    # placement time -- so clicking on a lens does nothing (it
+                    # does not select the lens for tuning and does not start a
+                    # line through it). Only empty space starts a line.
+                    lens = @lensAt xy[0], xy[1]
+                    if not lens
+                        @lineToolBegin e
 
             .bind 'touchstart', (e) =>
                 e.preventDefault()
@@ -295,10 +273,16 @@ class GardenUI
                     @renderer.clear()
                     e.preventDefault()
 
+        # Material sliders default to a fully transmissive lens (diffuse=0,
+        # reflective=0, transmissive=1): a lens is meant to transmit light and
+        # bend it, not scatter it. A diffuse=1 default made every placed lens a
+        # diffuse scatterer (the material roll always hit the diffuse branch),
+        # so lenses never transmitted or reflected. Raise reflective to make a
+        # mirror lens, or diffuse to make a scatterer, before drawing.
         @material = [
-            @initMaterialSlider('#diffuseSlider', 1.0),
+            @initMaterialSlider('#diffuseSlider', 0.0),
             @initMaterialSlider('#reflectiveSlider', 0.0),
-            @initMaterialSlider('#transmissiveSlider', 0.0),
+            @initMaterialSlider('#transmissiveSlider', 1.0),
         ]
 
         # Show existing segments when hovering over undo/redo/clear
@@ -316,7 +300,6 @@ class GardenUI
                 @undo.checkpoint()
                 @renderer.segments = []
                 @renderer.lenses = []
-                @activeLens = null
                 @renderer.setDefaultLightSource()
                 @renderer.clear()
                 @updateLink()
@@ -327,8 +310,6 @@ class GardenUI
             .click (e) =>
                 @undo.undo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
-                if @activeLens and @renderer.lenses.indexOf(@activeLens) >= 0
-                    @syncCurvatureSlider(@activeLens)
                 @updateLink()
 
         $('#redoButton').button()
@@ -337,8 +318,6 @@ class GardenUI
             .click (e) =>
                 @undo.redo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
-                if @activeLens and @renderer.lenses.indexOf(@activeLens) >= 0
-                    @syncCurvatureSlider(@activeLens)
                 @updateLink()
 
         $('#pngButton').button()
@@ -435,11 +414,11 @@ class GardenUI
         return null
 
     commitPlacement: ->
-        # Finalize a ctrl-drag placement: add the lens to the scene and make it
-        # the active lens so its curvature/ior/material can be tuned via the
-        # sliders. The
-        # lens inherits the current material (diffuse/reflective/transmissive)
-        # from the material sliders, so a reflective lens doubles as a mirror.
+        # Finalize a ctrl-drag placement: add the lens to the scene. A placed
+        # lens is immutable -- its curvature, material and ior are fixed at
+        # placement time and cannot be tuned afterward. The lens inherits the
+        # current material (diffuse/reflective/transmissive) from the material
+        # sliders, so a reflective lens doubles as a mirror.
         @renderer.lenses.push({
             x0: @placingLens.x0,
             y0: @placingLens.y0,
@@ -454,14 +433,6 @@ class GardenUI
         })
         @renderer.previewLens = null
         @placingLens = null
-        @activeLens = @renderer.lenses[@renderer.lenses.length - 1]
-        @renderer.clear()
-        @updateLink()
-
-    commitLens: ->
-        # Lock in the active lens's curvature and stop tuning it.
-        return unless @activeLens
-        @activeLens = null
         @renderer.clear()
         @updateLink()
 
@@ -538,11 +509,12 @@ class GardenUI
 
         widget.beginChange = () => @undo.checkpoint()
         widget.endChange = () =>
-            if @activeLens
-                @activeLens.diffuse = @material[0].value
-                @activeLens.reflective = @material[1].value
-                @activeLens.transmissive = @material[2].value
+            if @placingLens
+                @placingLens.diffuse = @material[0].value
+                @placingLens.reflective = @material[1].value
+                @placingLens.transmissive = @material[2].value
                 @renderer.clear()
+                @renderer.redraw()
                 @updateLink()
 
         return widget
