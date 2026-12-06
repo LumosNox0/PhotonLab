@@ -164,10 +164,12 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     const LENS_X = 180, LENS_Y = 200, R = 60;
     function runLens(f, ior) {
         const wk = makeWorker(SEED);
-        // Vertical drag: the lens's optical axis is horizontal (perpendicular to
-        // the drag), so the horizontal light beam passes through the curved
-        // surfaces and is bent vertically -- convex converges, concave diverges.
-        const lens = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: f, ior: ior };
+        // Horizontal drag: the lens's optical axis is horizontal (along the
+        // drag), and the thin-lens kick deflects light PERPENDICULAR to the
+        // axis -- i.e. vertically -- by the ray's height from the axis. The
+        // horizontal light beam from the left is thus bent vertically: convex
+        // converges (tighter vertical beam), concave diverges (wider).
+        const lens = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: f, ior: ior };
         // Tube walls to catch every ray (absorbing), so bent rays are drawn.
         const tube = [
             makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
@@ -261,8 +263,10 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 // --- Test 7: curvature is NOT clamped -- stronger |f| bends more ---
 // The f clamp was raised from [-500, 500] to [-2500, 2500] (5x) and the
 // geometry t-cap raised from 1 to 5, so a larger |f| must produce a stronger
-// curve: convex converges more, concave diverges more. Same vertical-drag
-// lens as Test 4 (optical axis horizontal) so horizontal light bends vertically.
+// curve: convex converges more, concave diverges more. A vertical-drag lens
+// has a vertical optical axis; the thin-lens kick deflects light perpendicular
+// to the axis (horizontally) by the ray's height from the axis, so the
+// horizontal light beam from the left is bent.
 //
 // A point light already fills the canvas in 360 degrees, so beam WIDTH can only
 // show convergence (narrower) and saturates at full canvas for divergence. So
