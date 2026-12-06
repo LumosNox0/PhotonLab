@@ -266,7 +266,7 @@ class GardenUI
                         h = L / 2
                         r = @activeLens.r or 0
                         if Math.abs(lx) <= h + r*3 and Math.abs(ly) <= r*3
-                            @activeLens.f = Math.max(-500, Math.min(500, -ly * 1.5))
+                            @activeLens.f = Math.max(-2500, Math.min(2500, -ly * 6))
                             @renderer.clear()
                             @renderer.redraw()
 
@@ -401,13 +401,13 @@ class GardenUI
             h = L * 0.5
             r = lens.r or 0
             f = lens.f or 0
-            t = Math.min(1.0, Math.abs(f) / 500.0)
+            t = Math.min(5.0, Math.abs(f) / 500.0)
             if f >= 0
-                tt = Math.max(r*t, 0.5)
+                tt = Math.min(Math.max(r*t, 0.5), h)
                 if Math.abs(lx) <= h + r and Math.abs(ly) <= tt + r
                     return lens
             else
-                a = Math.max(r*t, 1.0)
+                a = Math.min(Math.max(r*t, 1.0), h)
                 if Math.abs(lx) <= h + r and Math.abs(ly) <= a + r
                     return lens
         return null

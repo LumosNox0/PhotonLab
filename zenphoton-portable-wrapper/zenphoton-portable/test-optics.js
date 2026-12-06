@@ -258,5 +258,52 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         'below bar=' + belowBar.total.toFixed(0) + ' no-bar=' + belowNone.total.toFixed(0));
 }
 
+// --- Test 7: curvature is NOT clamped -- stronger |f| bends more ---
+// The f clamp was raised from [-500, 500] to [-2500, 2500] (5x) and the
+// geometry t-cap raised from 1 to 5, so a larger |f| must produce a stronger
+// curve: convex converges more, concave diverges more. Same vertical-drag
+// lens as Test 4 (optical axis horizontal) so horizontal light bends vertically.
+//
+// A point light already fills the canvas in 360 degrees, so beam WIDTH can only
+// show convergence (narrower) and saturates at full canvas for divergence. So
+// we measure ON-AXIS intensity at a column past the lens on a tall canvas:
+//   - convex focuses light onto the optical axis -> on-axis intensity RISES
+//     with |f| (strong converges tighter than weak).
+//   - concave diverges light away from the axis -> on-axis intensity FALLS
+//     with |f| (strong diverges wider than weak).
+{
+    const LENS_X = 180, LENS_Y = 400, R = 100;
+    const TW = 400, TH = 800;
+    function runLens(f, ior) {
+        const wk = makeWorker(SEED);
+        const lens = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: f, ior: ior };
+        const tube = [
+            makeSeg(0, 0, TW - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(0, 0, 0, TH - 1, 0, 0, 0, 1.0),
+            makeSeg(TW - 1, TH - 1, TW - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(TW - 1, TH - 1, 0, TH - 1, 0, 0, 0, 1.0),
+        ];
+        const c = wk.trace({ width: TW, height: TH, lightX: LIGHT.x, lightY: LENS_Y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        // Sum intensity in a band around the optical axis (LENS_Y) at a column
+        // well past the lens, where the lens's focusing/diverging is expressed.
+        const x = 350, half = 20;
+        let onAxis = 0;
+        for (let y = LENS_Y - half; y <= LENS_Y + half; y++) {
+            if (y >= 0 && y < TH) onAxis += c[y * TW + x];
+        }
+        return onAxis;
+    }
+    const convexWeak = runLens(40, 1.5);
+    const convexStrong = runLens(2500, 1.5);
+    const concaveWeak = runLens(-40, 1.5);
+    const concaveStrong = runLens(-2500, 1.5);
+    check('convex: stronger f converges tighter than weak f (unclamped)',
+        convexStrong > convexWeak,
+        'strong onAxis=' + convexStrong + ' weak onAxis=' + convexWeak);
+    check('concave: stronger |f| diverges wider than weak |f| (unclamped)',
+        concaveStrong < concaveWeak,
+        'strong onAxis=' + concaveStrong + ' weak onAxis=' + concaveWeak);
+}
+
 console.log('\n' + (failures === 0 ? 'ALL OPTICS TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);
