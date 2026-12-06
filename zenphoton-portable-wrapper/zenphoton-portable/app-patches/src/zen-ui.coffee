@@ -123,6 +123,46 @@ class GardenUI
                         @renderer.clear()
                 @updateLink()
 
+        # Set up the 'curvature' slider. The slider range [0,1] maps to a signed
+        # lens curvature f in [-2500, +2500]: the midpoint (0.5) is flat, the
+        # right half is convex (f>0, converging), the left half is concave
+        # (f<0, diverging). It sets the curvature for whatever lens is being
+        # tuned or placed. Curvature is what actually bends light -- a flat lens
+        # (f=0) has zero optical power and lets light pass straight through --
+        # so this slider is the primary, direct way to make a lens affect light.
+        # (The faux-drag cursor distance is a secondary tuning method.)
+        #
+        # As with the ior slider, valueChanged fires on every mousemove and only
+        # updates the target curvature -- the scene is re-traced on endChange.
+        fMin = -2500.0
+        fMax = 2500.0
+        fToSlider = (f) -> 0.5 + (f - 0.0) / (fMax - fMin) * 0.5
+        sliderToF = (v) -> (v - 0.5) * (fMax - fMin)
+        do (c = @curvatureSlider = new HSlider $('#curvatureSlider')) =>
+            @curvature = 800.0   # default convex curvature so a placed lens bends light
+            @setSliderValue(c, fToSlider(@curvature), @curvature.toFixed(0))
+            c.valueChanged = (v) =>
+                @curvature = sliderToF(v)
+                @showSliderValue(c, @curvature.toFixed(0))
+            c.beginChange = () => @undo.checkpoint()
+            c.endChange = () =>
+                if @activeLens
+                    @activeLens.f = @curvature
+                    @renderer.clear()
+                else if @placingLens
+                    @placingLens.f = @curvature
+                    @renderer.clear()
+                    @renderer.redraw()
+                @updateLink()
+
+        # Reflect a lens's curvature in the curvature slider (used when a lens
+        # is selected for tuning, and after a faux-drag adjusts it).
+        @syncCurvatureSlider = (lens) =>
+            if lens
+                f = lens.f or 0
+                @curvature = f
+                @setSliderValue(@curvatureSlider, fToSlider(f), f.toFixed(0))
+
         @renderer.callback = () =>
             $('#raysTraced').text(@renderer.raysTraced)
             $('#raySpeed').text(@renderer.raysPerSecond()|0)
@@ -161,7 +201,7 @@ class GardenUI
                         @undo.checkpoint()
                         @placingLens = {
                             x0: xy[0], y0: xy[1], x1: xy[0], y1: xy[1],
-                            r: 12, f: 0, ior: @ior,
+                            r: 12, f: @curvature, ior: @ior,
                             diffuse: @material[0].value,
                             reflective: @material[1].value,
                             transmissive: @material[2].value
@@ -187,6 +227,7 @@ class GardenUI
                             @setSliderValue(@material[2], lens.transmissive or 1)
                             @ior = lens.ior or 1.5
                             @setSliderValue(@iorSlider, @ior - 1.0, @ior.toFixed(2))
+                            @syncCurvatureSlider(lens)
                             @renderer.clear()
                             @renderer.redraw()
                         else
@@ -267,6 +308,7 @@ class GardenUI
                         r = @activeLens.r or 0
                         if Math.abs(lx) <= h + r*3 and Math.abs(ly) <= r*3
                             @activeLens.f = Math.max(-2500, Math.min(2500, -ly * 6))
+                            @syncCurvatureSlider(@activeLens)
                             @renderer.clear()
                             @renderer.redraw()
 
@@ -311,6 +353,8 @@ class GardenUI
             .click (e) =>
                 @undo.undo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
+                if @activeLens and @renderer.lenses.indexOf(@activeLens) >= 0
+                    @syncCurvatureSlider(@activeLens)
                 @updateLink()
 
         $('#redoButton').button()
@@ -319,6 +363,8 @@ class GardenUI
             .click (e) =>
                 @undo.redo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
+                if @activeLens and @renderer.lenses.indexOf(@activeLens) >= 0
+                    @syncCurvatureSlider(@activeLens)
                 @updateLink()
 
         $('#pngButton').button()
@@ -353,6 +399,8 @@ class GardenUI
             try
                 @renderer.setStateBlob(atob(saved))
                 @setSliderValue(@exposureSlider, @renderer.exposure)
+                if @renderer.lenses.length
+                    @syncCurvatureSlider(@renderer.lenses[0])
             catch
                 document.location.hash = ''
         @renderer.clear()
