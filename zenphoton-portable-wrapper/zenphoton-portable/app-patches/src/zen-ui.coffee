@@ -65,7 +65,7 @@ class GardenUI
         @undo = new UndoTracker(@renderer)
 
         # Lens state: @ior is the index of refraction for the lens being drawn
-        # or tuned; @activeLens is the lens currently being adjusted (faux-drag);
+        # or tuned; @activeLens is the lens currently selected for tuning;
         # @placingLens is an in-progress right-drag placement (x0,y0 start).
         @ior = 1.5
         @activeLens = null
@@ -130,7 +130,7 @@ class GardenUI
         # tuned or placed. Curvature is what actually bends light -- a flat lens
         # (f=0) has zero optical power and lets light pass straight through --
         # so this slider is the primary, direct way to make a lens affect light.
-        # (The faux-drag cursor distance is a secondary tuning method.)
+        # (Curvature is set only by this slider; there is no cursor-based tuning.)
         #
         # As with the ior slider, valueChanged fires on every mousemove and only
         # updates the target curvature -- the scene is re-traced on endChange.
@@ -156,7 +156,7 @@ class GardenUI
                 @updateLink()
 
         # Reflect a lens's curvature in the curvature slider (used when a lens
-        # is selected for tuning, and after a faux-drag adjusts it).
+        # is selected for tuning.)
         @syncCurvatureSlider = (lens) =>
             if lens
                 f = lens.f or 0
@@ -278,39 +278,13 @@ class GardenUI
                     # extent and rotation exactly like a line -- the lens starts
                     # at the drag start (x0,y0) and ends at the current cursor
                     # (x1,y1), so its axis (and therefore its rotation) follows
-                    # the drag direction. The half-thickness r stays fixed.
+                    # the drag direction. The half-thickness r stays fixed. The
+                    # curvature is set by the curvature slider, not by the cursor.
                     @placingLens.x1 = xy[0]
                     @placingLens.y1 = xy[1]
                     @renderer.previewLens = @placingLens
                     @renderer.clear()
                     @renderer.redraw()
-
-                else if @activeLens and !e.buttons and !e.ctrlKey
-                    # Faux-drag: with no button (and no ctrl) held, the cursor
-                    # position sets the lens curvature (signed f). The cursor's
-                    # signed distance from the lens axis (perpendicular to the
-                    # drag direction) sets convex (f>0) vs concave (f<0), so
-                    # tuning works no matter how the lens is rotated. Only while
-                    # the cursor is near the lens so moving to the UI doesn't
-                    # scramble it. Ctrl is excluded so ctrl+drag places lenses
-                    # rather than tuning the active one.
-                    dx = @activeLens.x1 - @activeLens.x0
-                    dy = @activeLens.y1 - @activeLens.y0
-                    L = Math.sqrt(dx*dx + dy*dy)
-                    if L > 0
-                        cx = (@activeLens.x0 + @activeLens.x1) / 2
-                        cy = (@activeLens.y0 + @activeLens.y1) / 2
-                        cos = dx / L; sin = dy / L
-                        # Cursor relative to the lens centre, in lens-local coords.
-                        lx = (xy[0] - cx)*cos + (xy[1] - cy)*sin
-                        ly = -(xy[0] - cx)*sin + (xy[1] - cy)*cos
-                        h = L / 2
-                        r = @activeLens.r or 0
-                        if Math.abs(lx) <= h + r*3 and Math.abs(ly) <= r*3
-                            @activeLens.f = Math.max(-2500, Math.min(2500, -ly * 6))
-                            @syncCurvatureSlider(@activeLens)
-                            @renderer.clear()
-                            @renderer.redraw()
 
                 if @drawingSegment
                     e.preventDefault()
@@ -462,7 +436,8 @@ class GardenUI
 
     commitPlacement: ->
         # Finalize a ctrl-drag placement: add the lens to the scene and make it
-        # the active lens so its curvature can be tuned with a faux-drag. The
+        # the active lens so its curvature/ior/material can be tuned via the
+        # sliders. The
         # lens inherits the current material (diffuse/reflective/transmissive)
         # from the material sliders, so a reflective lens doubles as a mirror.
         @renderer.lenses.push({
