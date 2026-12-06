@@ -257,50 +257,77 @@ else
         lens._cos = dx / lens._L
         lens._sin = dy / lens._L
 
-        # Half-width r is the lens's extent perpendicular to the axis (the
-        # half-thickness for convex, the half-aperture for concave). Curvature
-        # f scales the shape: t grows with |f| (capped at 5 so very strong
-        # curvature stays well-defined instead of collapsing the arcs).
+        # Lens geometry: a biconvex/biconcave body with front and back
+        # spherical surfaces ALONG the optical axis (the drag direction). The
+        # aperture (diameter) is PERPENDICULAR to the axis; the thickness is
+        # along the axis. Light traveling along the axis hits the front surface
+        # (entry), refracts into the glass via Snell's law, and exits through the
+        # back surface. The shape + IOR determine the focal length; there is NO
+        # separate lens physics -- the curved surfaces and Snell's law do the
+        # focusing.
+        #
+        # Aperture half-width a: the lens is ~L wide (perpendicular to the
+        # axis), so the drag length is the lens's diameter (r is a minimum
+        # fallback so a tiny drag still gives a visible lens). Sag tt
+        # (half-thickness along the axis) grows with |f|, capped at a (a
+        # hemisphere) so the lens stays well-formed. f=0 -> tt=0 -> flat lens
+        # (flat surfaces, no optical power, light passes straight through).
         r = lens.r or 12
         f = lens.f or 0
-        t = Math.min(5.0, Math.abs(f) / 500.0)
-        lens._curv = t
         lens._convex = f >= 0
+        a = Math.max(lens._L * 0.5, r)
+        lens._a = a
+        tt = a * Math.min(1.0, Math.abs(f) / 2500.0)
+        if tt > a
+            tt = a
+        lens._tt = tt
 
-        if lens._convex
-            # Biconvex: half-thickness (bulge) grows with |f|. A minimum
-            # thickness keeps the arcs well-defined even at f~0 (flat lens).
-            # The bulge is capped at the half-drag-length h so a very strong
-            # curve stays a well-formed lens instead of growing past the drag
-            # extent (which would encompass the light source).
-            h = lens._L / 2.0
-            lens._h = h
-            tt = Math.min(r * t, h)
-            if tt < 0.5
-                tt = 0.5
-            lens._t = tt
-            # Circle through (-h,0), (h,0), (0,tt): center (0,c), radius R.
-            lens._c = (tt*tt - h*h) / (2.0 * tt)
-            lens._R = (tt*tt + h*h) / (2.0 * tt)
-            lens._flat = false
+        # Spherical surfaces along the optical axis. Each surface is a
+        # circular arc; the two surfaces are the entry (front) and exit (back)
+        # boundaries of the glass.
+        #
+        # Convex: the two surfaces meet at the rim (x=0, y=±a) and bulge
+        # outward -- thick in the middle. Front surface is the LEFT arc
+        # (sag at (-tt,0)), back the RIGHT arc (sag at (+tt,0)). Circle
+        # through (0,±a) and (±tt,0): centre (±c0,0), R = (a^2+tt^2)/(2tt),
+        # c0 = (a^2-tt^2)/(2tt). Front centre is at +c0 (inside the glass);
+        # the front arc is the part with x <= 0.
+        #
+        # Concave: the surfaces curve inward -- thin in the middle, with an
+        # edge thickness et = 2*tt + ct (ct a small min centre thickness).
+        # Front surface passes through rim (-et/2, ±a) and centre (-ct/2, 0);
+        # its circle centre is in the air (cxF < 0). Back is the mirror.
+        # Front arc is the part with x >= -et/2.
+        #
+        # A minimum sag ttFloor keeps the circle math well-defined even at
+        # f~0 (flat lens): R and c0 grow very large, so the arc is essentially
+        # a flat plane -- axis-parallel light passes straight through (no
+        # optical power), the flat-window behaviour.
+        ttFloor = 0.5
+        if tt < ttFloor
+            ttEff = ttFloor
         else
-            # Biconcave: aperture half-width grows with |f|; inward sagitta is
-            # half the aperture so the surfaces never cross. The aperture is
-            # capped at the half-drag-length h so a very strong curve stays a
-            # well-formed lens.
-            h = lens._L / 2.0
-            lens._h = h
-            a = Math.min(r * t, h)
-            if a < 1.0
-                a = 1.0
-            s = a * 0.5
-            lens._a = a
-            lens._s = s
-            # Circle through (-h,a), (h,a), (0,a-s): center (0,c), radius R.
-            d = (s*s - h*h) / (2.0 * s)
-            lens._R = (s*s + h*h) / (2.0 * s)
-            lens._c = a - d
-            lens._flat = false
+            ttEff = tt
+        if lens._convex
+            R = (a*a + ttEff*ttEff) / (2.0 * ttEff)
+            c0 = (a*a - ttEff*ttEff) / (2.0 * ttEff)
+            lens._R = R
+            lens._frontCx = c0
+            lens._backCx = -c0
+            lens._rimX = 0
+        else
+            ct = Math.max(1.0, a * 0.05)
+            et = 2.0 * ttEff + ct
+            lens._edgeT = et
+            # Front surface circle through (-et/2, a), (-et/2, -a), (-ct/2, 0).
+            # Centre (cxF, 0): (cxF+ct/2)^2 = (cxF+et/2)^2 + a^2.
+            #   cxF*(ct-et) = (et^2-ct^2)/4 + a^2  =>  cxF = [a^2 + (et^2-ct^2)/4] / (ct-et)
+            cxF = (a*a + (et*et - ct*ct) / 4.0) / (ct - et)
+            R = Math.abs(cxF + ct / 2.0)
+            lens._R = R
+            lens._frontCx = cxF
+            lens._backCx = -cxF
+            lens._rimX = et / 2.0
 
     while numRays--
 
@@ -394,20 +421,19 @@ else
                 dx = rayDirX*lens._cos + rayDirY*lens._sin
                 dy = -rayDirX*lens._sin + rayDirY*lens._cos
 
-                # Surface A is the "upper" arc, surface B the "lower" arc. Both are
-                # circles of radius _R; their centres sit on the lens's y axis.
-                #   Convex:  centres at (0, +_c) and (0, -_c); arcs bulge outward.
-                #   Concave: centres at (0, +_c) and (0, -_c); arcs bulge inward
-                #            (the glass lies outside the circles, on the far side
-                #            from each centre, so the outward normal is -radial).
-                cAx = 0; cAy = lens._c; cAR = lens._R
-                cBx = 0; cBy = -lens._c; cBR = lens._R
-
-                for surf in ['A', 'B']
-                    if surf == 'A'
-                        ocx = ox - cAx; ocy = oy - cAy; cr = cAR
-                    else
-                        ocx = ox - cBx; ocy = oy - cBy; cr = cBR
+                # Two spherical surfaces along the optical axis: the front
+                # (entry) and back (exit). Both are circles of radius _R with
+                # centres on the x-axis (local). Convex: front centre (+c,0),
+                # back (-c,0) -- centres inside the glass, surfaces bulge
+                # outward. Concave: front (-c,0), back (+c,0) -- centres in the
+                # air, surfaces bulge inward (outward normal is -radial). Each
+                # surface's arc spans the aperture |y| <= _a and faces the glass.
+                surfaces = [
+                    { cx: lens._frontCx, cy: 0, isFront: true },
+                    { cx: lens._backCx, cy: 0, isFront: false }
+                ]
+                for surf in surfaces
+                    ocx = ox - surf.cx; ocy = oy - surf.cy; cr = lens._R
                     b = ocx*dx + ocy*dy
                     c = ocx*ocx + ocy*ocy - cr*cr
                     disc = b*b - c
@@ -416,29 +442,32 @@ else
                     for t in roots
                         if t > 1e-6 and t < closestLensDist
                             px = ox + t*dx; py = oy + t*dy
-                            # The physical surface only spans the lens body:
-                            # between the two rims at x = ±_h. Surface A is the
-                            # upper arc (y >= 0), surface B the lower arc (y <= 0).
-                            # Concave lenses additionally stop at the cap planes
-                            # y = ±_a (the aperture is open beyond them).
-                            if px > lens._h or px < -lens._h
+                            # Arc validity: within the aperture |y| <= _a, and
+                            # on the correct side of the rim plane (the arc
+                            # facing the glass). The rim plane is at x = 0 for
+                            # convex (rimX=0, surfaces meet at the rim) and at
+                            # x = ±_rimX for concave (the edge-thickness rims).
+                            #   Front surface: convex left arc (x <= rimX),
+                            #     concave right arc (x >= -rimX).
+                            #   Back surface: convex right arc (x >= rimX),
+                            #     concave left arc (x <= rimX).
+                            if py > lens._a or py < -lens._a
                                 continue
-                            if surf == 'A' and py < 0
-                                continue
-                            if surf == 'B' and py > 0
-                                continue
-                            if !lens._convex and (py > lens._a or py < -lens._a)
-                                continue
-                            # Radial unit vector (local). For a convex surface the
-                            # glass is inside the circle, so the outward normal
-                            # is +radial; for a concave surface the glass is
-                            # outside the circle, so the outward normal is -radial.
-                            if surf == 'A'
-                                rx = cAx; ry = cAy
+                            if surf.isFront
+                                if lens._convex
+                                    continue if px > lens._rimX
+                                else
+                                    continue if px < -lens._rimX
                             else
-                                rx = cBx; ry = cBy
-                            nx = (px - rx) / cr
-                            ny = (py - ry) / cr
+                                if lens._convex
+                                    continue if px < lens._rimX
+                                else
+                                    continue if px > lens._rimX
+                            # Radial unit vector (local). Convex: outward normal
+                            # +radial (glass inside the circle). Concave: outward
+                            # normal -radial (glass outside the circle).
+                            nx = (px - surf.cx) / cr
+                            ny = (py - surf.cy) / cr
                             if !lens._convex
                                 nx = -nx; ny = -ny
                             # Transform the normal back to world coordinates.
@@ -455,39 +484,6 @@ else
                             lensNormalY = wny
                             lensLocalX = px
                             lensLocalY = py
-
-                # Thin-lens midpoint plane. The two arc surfaces of a concave
-                # lens sag inward, leaving a gap across the middle of the
-                # aperture through which a straight ray would pass without
-                # ever hitting a surface -- so a surface-only bending kick
-                # would leave that middle un-bent (a concave lens would look
-                # flat). Detect the ray's crossing of the lens's midpoint plane
-                # (local x = 0, the plane perpendicular to the optical axis at
-                # the drag's centre) and treat it as a thin-lens interaction,
-                # so the bending kick still applies by the ray's height
-                # (local y at the crossing). For convex lenses the arc surface
-                # is always closer, so the plane never wins there; for concave
-                # it catches the middle gap. Only considered when the ray is
-                # outside this lens (not already inside its glass), so it never
-                # double-applies.
-                if !lens._convex and insideLens != lens
-                    continue if dx == 0
-                    tp = -ox / dx
-                    if tp > 1e-6 and tp < closestLensDist
-                        pyp = oy + tp*dy
-                        if pyp > -lens._a and pyp < lens._a
-                            # Midpoint plane normal is +local x, transformed to
-                            # world: (_cos, _sin). The ray is outside the glass,
-                            # so crossing the centre plane is always an entry.
-                            nnx = lens._cos
-                            nny = lens._sin
-                            lensIsEntry = true
-                            closestLensDist = tp
-                            closestLens = lens
-                            lensNormalX = nnx
-                            lensNormalY = nny
-                            lensLocalX = 0
-                            lensLocalY = pyp
 
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)
@@ -615,63 +611,43 @@ else
                         continue
 
                     else if r < lens.t3
-                        # Transmissive: enter the glass. Apply the thin-lens
-                        # bending kick here, on entry, so it fires for every
-                        # transmissive ray regardless of how the ray later
-                        # exits the lens. (Concave lenses let a ray enter one
-                        # arc and escape through the side aperture without
-                        # crossing the second arc, so an exit-only kick would
-                        # silently do nothing for them.)
+                        # Transmissive: enter the glass and refract via Snell's
+                        # law at the surface. This is the SAME vector Snell
+                        # refraction used for transmissive segments -- the lens
+                        # surface normal (precomputed during intersection) and the
+                        # lens IOR do the bending. There is no separate lens
+                        # physics: the curved surface shape + IOR determine the
+                        # focal length, and the light does the rest.
                         #
-                        # Paraxial thin-lens rule: the kick is the ray's height
-                        # from the optical axis (lensLocalY, the coordinate
-                        # PERPENDICULAR to the drag, i.e. across the lens)
-                        # times the lens power, directed perpendicular to the
-                        # drag axis -- toward the axis (convex, converging) or
-                        # away from it (concave, diverging). The perpendicular
-                        # to the drag direction (_cos,_sin) is (-_sin,_cos).
-                        # Deflecting perpendicular to the axis (not along it)
-                        # is what actually bends light sideways; deflecting along
-                        # the drag would just change the along-travel component
-                        # and, for light already traveling along the drag, would
-                        # normalize away to no deflection at all. The strength
-                        # scales with the curve strength t (grows with |f|,
-                        # capped at 5); tanh keeps it bounded. Sign comes from
-                        # f. The kick is expressed in world space and is
-                        # independent of the ray's travel direction -- which is
-                        # exactly what makes it RECIPROCAL. "Toward the axis"
-                        # is a geometric direction, not a travel-direction one:
-                        # a ray above the axis bends downward (toward the axis)
-                        # whether it travels left-to-right or right-to-left, so
-                        # a convex lens converges from both sides and a concave
-                        # lens diverges from both sides (verified by the
-                        # reverse-direction reciprocity test in test-optics.js).
-                        # Reversing the kick for reverse propagation would BREAK
-                        # reciprocity, not restore it.
-                        if lens.f != 0
-                            sign = 1.0
-                            if lens.f < 0
-                                sign = -1.0
-                            # Paraxial thin-lens power. The divisor sets the focal
-                            # length: f_lens ~ divisor / ((ior-1) * tanh(_curv)).
-                            # At full curvature (tanh~1, ior 1.5) the divisor 15
-                            # gave f_lens ~ 30px -- far shorter than the lens
-                            # body, so rays bent non-paraxially (up to ~75deg),
-                            # focusing at the lens tips and (for concave lenses
-                            # oriented along the light) reversing ray direction,
-                            # which looked like reflection. A divisor of 100
-                            # gives f_lens ~ 200px at full curvature: bends stay
-                            # paraxial (<~17deg at r=60), the focus lands well
-                            # past the lens body, and concave lenses diverge
-                            # without reversing any ray.
-                            power = (lens.ior - 1.0) * sign * Math.tanh(lens._curv) / 100.0
-                            bend = -lensLocalY * power
-                            rayDirX += bend * (-lens._sin)
-                            rayDirY += bend * lens._cos
-                            mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
-                            if mag > 0
-                                rayDirX /= mag
-                                rayDirY /= mag
+                        # Entry: the ray is in air (n1 = 1.0) and enters glass
+                        # (n2 = lens.ior), so eta = n1/n2 = 1.0 / ior. The
+                        # surface normal (lensNormalX/Y) is the outward normal
+                        # (glass -> air); orient it against the incoming ray so
+                        # cosI = -dot is positive, then refract. Total internal
+                        # reflection cannot occur entering (n1 < n2), but the
+                        # sin2T > 1 branch is kept as a guard.
+                        nx = lensNormalX
+                        ny = lensNormalY
+                        dot = rayDirX*nx + rayDirY*ny
+                        if dot > 0
+                            nx = -nx; ny = -ny
+                            dot = -dot
+                        cosI = -dot
+                        eta = 1.0 / lens.ior
+                        sin2T = eta*eta * (1.0 - cosI*cosI)
+                        if sin2T > 1.0
+                            # Guard: reflect (cannot happen entering, but keep
+                            # the ray well-defined if it ever does).
+                            rayDirX -= 2*dot*nx
+                            rayDirY -= 2*dot*ny
+                        else
+                            cosT = sqrt(1.0 - sin2T)
+                            rayDirX = eta*rayDirX + (eta*cosI - cosT)*nx
+                            rayDirY = eta*rayDirY + (eta*cosI - cosT)*ny
+                        mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
+                        if mag > 0
+                            rayDirX /= mag
+                            rayDirY /= mag
                         insideLens = lens
                         rayOriginX = intX
                         rayOriginY = intY
@@ -681,12 +657,38 @@ else
                         # Absorbed
                         break
 
-                # Exiting the lens: a transmissive ray that entered the glass
-                # has already had its thin-lens bending kick applied on entry,
-                # so on exit we simply leave the ray traveling in its new
-                # direction. A lens with f == 0 (flat) never bent, so it is
-                # left straight.
-                insideLens = null
+                # Exiting the lens: the transmissive ray is now in glass
+                # (n1 = lens.ior) and exits into air (n2 = 1.0), so
+                # eta = n1/n2 = ior. Refract via Snell's law at the back
+                # surface. Unlike entry, TIR IS possible here (n1 > n2): if
+                # the exit angle is steep enough (sin2T > 1), the ray reflects
+                # back into the glass instead of exiting. This is real total
+                # internal reflection, reachable because the ray is genuinely
+                # going from a higher index to a lower one.
+                nx = lensNormalX
+                ny = lensNormalY
+                dot = rayDirX*nx + rayDirY*ny
+                if dot > 0
+                    nx = -nx; ny = -ny
+                    dot = -dot
+                cosI = -dot
+                eta = lens.ior / 1.0
+                sin2T = eta*eta * (1.0 - cosI*cosI)
+                if sin2T > 1.0
+                    # Total internal reflection: bounce back into the glass.
+                    rayDirX -= 2*dot*nx
+                    rayDirY -= 2*dot*ny
+                    # Stay inside the glass; the ray continues in the new
+                    # (reflected) direction and will hit a surface again.
+                else
+                    cosT = sqrt(1.0 - sin2T)
+                    rayDirX = eta*rayDirX + (eta*cosI - cosT)*nx
+                    rayDirY = eta*rayDirY + (eta*cosI - cosT)*ny
+                    mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
+                    if mag > 0
+                        rayDirX /= mag
+                        rayDirY /= mag
+                    insideLens = null
                 rayOriginX = intX
                 rayOriginY = intY
                 continue

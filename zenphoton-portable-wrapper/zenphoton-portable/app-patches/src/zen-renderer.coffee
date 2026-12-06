@@ -399,16 +399,20 @@ class Renderer
     drawLensBody: (lens, opts = {}) ->
         # Draw the lens as a clear-glass body with no border and no material
         # color (the material is shown by the light, not by color). The shape
-        # encodes the curvature / focal length so it is readable at a glance:
+        # encodes the curvature / focal length so it is readable at a glance.
         #
-        #   Convex (f >= 0): a solid biconvex lens with NO aperture -- the two
-        #     arcs meet at the drag endpoints and bulge outward (perpendicular
-        #     to the drag axis). The bulge depth grows with |f|.
-        #   Concave (f < 0): a biconcave lens that curves inward, with flat
-        #     aperture caps at the drag endpoints. The aperture length grows
-        #     with |f| (the negative magnitude of the curvature), and the
-        #     inward curve deepens with it -- so the aperture reads as the
-        #     lens's 'length'.
+        # The lens is a body with two spherical surfaces ALONG the optical
+        # axis (the drag direction): a front (entry) surface and a back (exit)
+        # surface. The aperture (diameter) is PERPENDICULAR to the axis. Light
+        # traveling along the axis refracts through both surfaces via Snell's
+        # law; the curved surfaces + IOR determine the focal length.
+        #
+        #   Convex (f >= 0): the two surfaces meet at the rim (x=0, y=±a) and
+        #     bulge outward along the axis -- thick in the middle. Front surface
+        #     sags to (-tt,0), back to (+tt,0).
+        #   Concave (f < 0): the surfaces curve inward -- thin in the middle,
+        #     with an edge thickness. Front surface sags to (-ct/2,0) (centre
+        #     thickness ct), back to (+ct/2,0); edges at x=±rimX.
         #
         # The lens is oriented along its drag axis (x0,y0)->(x1,y1); the
         # geometry is built in a local frame (x along the drag, y across) and
@@ -427,14 +431,23 @@ class Renderer
         r = lens.r
         return if r <= 0
 
-        # Curvature magnitude scales the shape: t grows with |f| (capped at 5
-        # for very strong curvature). The UI clamps f to [-2500, 2500]; t=0
-        # is flat, larger t is a stronger curve (convex bulge / concave
-        # aperture).
         f = lens.f or 0
-        t = Math.min(5.0, Math.abs(f) / 500.0)
 
-        h = L * 0.5
+        # Aperture half-width: the lens is ~L wide (perpendicular to the
+        # axis), with r as a minimum fallback. Sag tt (half-thickness along
+        # the axis) grows with |f|, capped at the aperture a (a hemisphere).
+        # A minimum sag ttFloor keeps the circle math well-defined at f~0
+        # (flat lens): the surfaces are essentially flat planes.
+        a = Math.max(L * 0.5, r)
+        tt = a * Math.min(1.0, Math.abs(f) / 2500.0)
+        if tt > a
+            tt = a
+        ttFloor = 0.5
+        if tt < ttFloor
+            ttEff = ttFloor
+        else
+            ttEff = tt
+
         ctx.save()
         ctx.translate(cx, cy)
         ctx.rotate(angle)
@@ -446,27 +459,9 @@ class Renderer
             ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'
         ctx.beginPath()
         if f >= 0
-            # Convex: bulge grows with |f|; no aperture. Matches the tracer's
-            # geometry (tt = min(max(r*t, 0.5), h)) so the visible shape and the
-            # light interaction agree. f~0 (flat lens) degenerates to a solid
-            # ellipse. The bulge is capped at the half-drag-length h so a very
-            # strong curve stays well-formed.
-            tt = Math.min(Math.max(r * t, 0.5), h)
-            if tt <= 0.5
-                ctx.ellipse(0, 0, h, r, 0, 0, 6.283185307179586)
-            else
-                @_drawConvexLens ctx, h, tt
+            @_drawConvexLens ctx, a, ttEff
         else
-            # Concave: aperture half-length grows with |f|; inward sagitta is
-            # half the aperture so the surfaces never cross (s < a). Matches
-            # the tracer (a = min(max(r*t, 1), h)). Weak concavity degenerates
-            # to a solid ellipse. The aperture is capped at h.
-            a = Math.min(Math.max(r * t, 1.0), h)
-            s = a * 0.5
-            if a <= 1
-                ctx.ellipse(0, 0, h, r, 0, 0, 6.283185307179586)
-            else
-                @_drawConcaveLens ctx, h, a, s
+            @_drawConcaveLens ctx, a, ttEff
         if opts.stroke
             ctx.stroke()
         else
@@ -492,39 +487,45 @@ class Renderer
         ac = dMid > dEnd
         return [s, e, ac]
 
-    _drawConvexLens: (ctx, h, tt) ->
-        # Biconvex in local frame: rims at (-h,0),(h,0); the upper arc bulges
-        # out to (0,tt) and the lower arc to (0,-tt). No aperture.
-        return if tt <= 0.5
-        c = (tt*tt - h*h) / (2.0 * tt)     # < 0 (centre below the rim line)
-        R = (tt*tt + h*h) / (2.0 * tt)
-        # Upper arc: centre (0,c), through (-h,0),(h,0),(0,tt).
-        p = @_arcParams(0, c, R, [-h,0], [h,0], [0,tt])
-        ctx.arc(0, c, R, p[0], p[1], p[2])
-        # Lower arc: centre (0,-c), through (h,0),(-h,0),(0,-tt).
-        p = @_arcParams(0, -c, R, [h,0], [-h,0], [0,-tt])
-        ctx.arc(0, -c, R, p[0], p[1], p[2])
+    _drawConvexLens: (ctx, a, tt) ->
+        # Biconvex in local frame: rims at (0,±a); the front surface sags to
+        # (-tt,0), the back to (+tt,0). Circle through (0,±a) and (±tt,0):
+        # centre (±c0,0), R = (a^2+tt^2)/(2tt), c0 = (a^2-tt^2)/(2tt).
+        # Front surface is the LEFT arc (circle centre +c0), back the RIGHT
+        # arc (circle centre -c0). Draw front arc top->bottom, then back arc
+        # bottom->top, close.
+        R = (a*a + tt*tt) / (2.0 * tt)
+        c0 = (a*a - tt*tt) / (2.0 * tt)
+        # Front arc: centre (c0,0), through (0,a),(-tt,0),(0,-a).
+        p = @_arcParams(c0, 0, R, [0,a], [0,-a], [-tt,0])
+        ctx.arc(c0, 0, R, p[0], p[1], p[2])
+        # Back arc: centre (-c0,0), through (0,-a),(tt,0),(0,a).
+        p = @_arcParams(-c0, 0, R, [0,-a], [0,a], [tt,0])
+        ctx.arc(-c0, 0, R, p[0], p[1], p[2])
         ctx.closePath()
 
-    _drawConcaveLens: (ctx, h, a, s) ->
-        # Biconcave in local frame: cap corners at (±h,±a); the upper arc
-        # curves inward to (0,a-s), the lower arc to (0,-(a-s)). The aperture
-        # caps are the flat edges at x=±h. s < a keeps the surfaces from
-        # crossing, leaving a thin-but-connected middle.
-        return if s <= 0.5 or a <= 0.5
-        d = (s*s - h*h) / (2.0 * s)
-        R = (s*s + h*h) / (2.0 * s)
-        c = a - d
-        # Upper arc: centre (0,c), through (-h,a),(h,a),(0,a-s).
-        p = @_arcParams(0, c, R, [-h,a], [h,a], [0,a-s])
-        ctx.arc(0, c, R, p[0], p[1], p[2])
-        # Right aperture cap: (h,a) -> (h,-a).
-        ctx.lineTo(h, -a)
-        # Lower arc: centre (0,-c), through (h,-a),(-h,-a),(0,-(a-s)).
-        p = @_arcParams(0, -c, R, [h,-a], [-h,-a], [0, s-a])
-        ctx.arc(0, -c, R, p[0], p[1], p[2])
-        # Left aperture cap: (-h,-a) -> (-h,a).
-        ctx.lineTo(-h, a)
+
+    _drawConcaveLens: (ctx, a, tt) ->
+        # Biconcave in local frame: thin in the middle, thick at the edges.
+        # Centre thickness ct, edge thickness et = 2*tt + ct, rim at x=±rimX.
+        # Front surface passes through rim (-rimX,±a) and centre (-ct/2,0);
+        # its circle centre is in the air (cxF < 0). Back is the mirror.
+        ct = Math.max(1.0, a * 0.05)
+        et = 2.0 * tt + ct
+        rimX = et / 2.0
+        # Front surface circle through (-rimX,a), (-rimX,-a), (-ct/2,0).
+        cxF = (a*a + (et*et - ct*ct) / 4.0) / (ct - et)
+        R = Math.abs(cxF + ct / 2.0)
+        # Front arc: centre (cxF,0), through (-rimX,a),(-ct/2,0),(-rimX,-a).
+        p = @_arcParams(cxF, 0, R, [-rimX,a], [-rimX,-a], [-ct/2,0])
+        ctx.arc(cxF, 0, R, p[0], p[1], p[2])
+        # Edge thickness: front-bottom rim -> back-bottom rim.
+        ctx.lineTo(rimX, -a)
+        # Back arc: centre (-cxF,0), through (rimX,-a),(ct/2,0),(rimX,a).
+        p = @_arcParams(-cxF, 0, R, [rimX,-a], [rimX,a], [ct/2,0])
+        ctx.arc(-cxF, 0, R, p[0], p[1], p[2])
+        # Edge thickness: back-top rim -> front-top rim.
+        ctx.lineTo(-rimX, a)
         ctx.closePath()
 
     elapsedSeconds: ->

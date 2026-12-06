@@ -208,7 +208,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     function runLensMat(diffuse, reflective, transmissive) {
         const wk = makeWorker(SEED);
         const lens = {
-            x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 40, ior: 1.5,
+            x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000, ior: 1.5,
             diffuse: diffuse, reflective: reflective, transmissive: transmissive
         };
         const tube = [
@@ -416,6 +416,113 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     check('lens without ior bends like ior=1.5 (not collapsed)',
         Math.abs(tot1 - tot2) / (tot2 + 1) < 0.15,
         'no-ior total=' + tot1.toFixed(0) + ' ior-1.5 total=' + tot2.toFixed(0));
+}
+
+// --- Test 10: IOR=1.0 lens is a flat window (no optical power) ---
+// With ior=1.0 the lens has the same index as air, so Snell's law gives
+// eta=1.0 on both entry and exit: light passes straight through with NO
+// bending. The lens is optically invisible -- it must not converge or
+// diverge. Compare on-axis intensity past the lens against the no-lens
+// baseline; they must match closely.
+{
+    const LENS_X = 180, LENS_Y = 200, R = 60;
+    function runScene(lens) {
+        const wk = makeWorker(SEED);
+        const tube = [
+            makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
+        ];
+        const lenses = lens ? [lens] : [];
+        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: lenses, numRays: NUM_RAYS });
+        // On-axis band past the lens.
+        let onAxis = 0;
+        for (let y = LENS_Y - 20; y <= LENS_Y + 20; y++) {
+            if (y >= 0 && y < H) onAxis += c[y * W + 280];
+        }
+        return onAxis;
+    }
+    const base = runScene(null);
+    const flat = runScene({ x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 2500, ior: 1.0 });
+    check('IOR=1.0 lens is a flat window (no bending, matches baseline)',
+        Math.abs(flat - base) / (base + 1) < 0.05,
+        'ior-1.0 onAxis=' + flat + ' baseline=' + base);
+}
+
+// --- Test 11: higher IOR -> shorter focal length (stronger focus) ---
+// Snell's law bends light more when the index contrast is larger, so a
+// convex lens with ior=2.0 has a SHORTER focal length than the same lens
+// with ior=1.5: the focus (peak on-axis intensity) lands closer to the
+// lens. We locate the focus column for each IOR and verify the ordering.
+{
+    const LENS_X = 180, LENS_Y = 200, R = 60;
+    function runLens(ior) {
+        const wk = makeWorker(SEED);
+        const lens = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000, ior: ior };
+        const tube = [
+            makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
+        ];
+        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        // Find the column past the lens with peak on-axis intensity -- that
+        // is the focus. Higher IOR -> shorter focal length -> focus closer
+        // to the lens (smaller x).
+        let bestX = -1, bestVal = -1;
+        for (let x = LENS_X + R + 2; x <= W - 5; x++) {
+            let v = 0;
+            for (let y = LENS_Y - 25; y <= LENS_Y + 25; y++) {
+                if (y >= 0 && y < H) v += c[y * W + x];
+            }
+            if (v > bestVal) { bestVal = v; bestX = x; }
+        }
+        return { x: bestX, val: bestVal };
+    }
+    const f15 = runLens(1.5);
+    const f20 = runLens(2.0);
+    check('higher IOR focuses closer (shorter focal length = stronger focus)',
+        f20.x < f15.x, 'ior-2.0 focus x=' + f20.x + ' ior-1.5 focus x=' + f15.x);
+}
+
+// --- Test 12: total internal reflection on exit is reachable ---
+// A ray inside glass (n=ior) hitting the back surface at a steep angle can
+// undergo TIR (sin^2 T > 1) and reflect back into the glass instead of
+// exiting. This is only possible because the lens now tracks the ray's
+// medium (glass -> air on exit), unlike the old one-sided thin-lens kick.
+// We verify TIR does not produce NaN and that light is not lost: the
+// whole-canvas total with a high-IOR strong-curvature lens stays within a
+// sane band (TIR rays bounce and eventually exit or hit a wall, they do
+// not vanish or poison the buffer).
+{
+    const LENS_X = 180, LENS_Y = 200, R = 60;
+    const wk = makeWorker(SEED);
+    // High IOR + strong curvature maximises the chance of steep exit angles.
+    const lens = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 2500, ior: 2.0 };
+    const tube = [
+        makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
+        makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
+        makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
+        makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
+    ];
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+    let hasNaN = false, total = 0;
+    for (let i = 0; i < c.length; i++) {
+        if (c[i] != c[i]) { hasNaN = true; break; }
+        total += c[i];
+    }
+    check('TIR path (high IOR, strong curvature) produces no NaN', !hasNaN, 'NaN present=' + hasNaN);
+    // The lens must not catastrophically absorb: total stays a large fraction
+    // of the no-lens baseline (TIR bounces light around, it does not destroy
+    // it).
+    const wkN = makeWorker(SEED);
+    const cN = wkN.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [], numRays: NUM_RAYS });
+    let totalN = 0;
+    for (let i = 0; i < cN.length; i++) totalN += cN[i];
+    check('TIR path does not catastrophically absorb light',
+        total > totalN * 0.5,
+        'lens total=' + total.toFixed(0) + ' baseline=' + totalN.toFixed(0));
 }
 
 console.log('\n' + (failures === 0 ? 'ALL OPTICS TESTS PASSED' : failures + ' TEST(S) FAILED'));
