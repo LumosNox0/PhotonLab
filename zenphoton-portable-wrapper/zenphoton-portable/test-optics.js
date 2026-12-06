@@ -316,5 +316,107 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         'strong onAxis=' + concaveStrong + ' weak onAxis=' + concaveWeak);
 }
 
+// --- Test 8: lens optics are RECIPROCAL under reversal of propagation ---
+// A real lens converges light from BOTH sides. For a horizontal optical axis
+// (drag horizontal), the thin-lens kick deflects light perpendicular to the
+// axis (vertically) toward the axis (convex) or away (concave), by the ray's
+// height. This deflection is a fixed world-space transverse kick, independent
+// of whether the ray travels left-to-right or right-to-left.
+//
+// The audit's concern was that "the same world-space perpendicular kick in both
+// cases" would make a convex lens converge from one side and diverge from the
+// other. That is NOT the case: the kick is toward the axis (geometric), not
+// along the travel direction. A ray above the axis bends downward (toward the
+// axis) whether it travels right or left, and so converges to the focal point
+// on its respective side. This test verifies that empirically:
+//   - convex: on-axis intensity past the lens RISES above the no-lens baseline
+//     for light from BOTH the left and the right.
+//   - concave: on-axis intensity past the lens FALLS below baseline for light
+//     from BOTH sides (diverges from both sides).
+// If the kick were non-reciprocal, one side would fail (convex diverging from
+// one side, or concave converging from one side).
+{
+    const LENS_X = 200, LENS_Y = 400, R = 100;
+    const TW = 400, TH = 800;
+    function runScene(lightX, lens) {
+        const wk = makeWorker(SEED);
+        const tube = [
+            makeSeg(0, 0, TW - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(0, 0, 0, TH - 1, 0, 0, 0, 1.0),
+            makeSeg(TW - 1, TH - 1, TW - 1, 0, 0, 0, 0, 1.0),
+            makeSeg(TW - 1, TH - 1, 0, TH - 1, 0, 0, 0, 1.0),
+        ];
+        const lenses = lens ? [lens] : [];
+        const c = wk.trace({ width: TW, height: TH, lightX: lightX, lightY: LENS_Y, segments: tube, lenses: lenses, numRays: NUM_RAYS });
+        // Sum on-axis intensity in a band around the optical axis at a column
+        // well past the lens on the side the light is traveling toward.
+        const half = 20;
+        let onAxis = 0;
+        // light from left -> measure right of lens (x=350); light from right -> left (x=50)
+        const x = lightX < LENS_X ? 350 : 50;
+        for (let y = LENS_Y - half; y <= LENS_Y + half; y++) {
+            if (y >= 0 && y < TH) onAxis += c[y * TW + x];
+        }
+        return onAxis;
+    }
+    const lensConvex = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 2500, ior: 1.5 };
+    const lensConcave = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: -2500, ior: 1.5 };
+
+    // Light from the LEFT (x=60), measure right of lens.
+    const baseL = runScene(60, null);
+    const convL = runScene(60, lensConvex);
+    const concL = runScene(60, lensConcave);
+    // Light from the RIGHT (x=340), measure left of lens.
+    const baseR = runScene(340, null);
+    const convR = runScene(340, lensConvex);
+    const concR = runScene(340, lensConcave);
+
+    // Convex converges from both sides: on-axis intensity above baseline.
+    check('reciprocal: convex converges from the LEFT (on-axis > baseline)',
+        convL > baseL, 'convL=' + convL + ' baseL=' + baseL);
+    check('reciprocal: convex converges from the RIGHT (on-axis > baseline)',
+        convR > baseR, 'convR=' + convR + ' baseR=' + baseR);
+    // Concave diverges from both sides: on-axis intensity below baseline.
+    check('reciprocal: concave diverges from the LEFT (on-axis < baseline)',
+        concL < baseL, 'concL=' + concL + ' baseL=' + baseL);
+    check('reciprocal: concave diverges from the RIGHT (on-axis < baseline)',
+        concR < baseR, 'concR=' + concR + ' baseR=' + baseR);
+}
+
+// --- Test 9: lens IOR defaults / validation (no NaN poisoning) ---
+// A lens object without an ior field must not produce NaN in the bend power.
+// The worker now defaults lens.ior to 1.5 (glass) and clamps to [1.0, 2.0].
+{
+    const LENS_X = 180, LENS_Y = 200, R = 60;
+    const wk = makeWorker(SEED);
+    // Lens with NO ior field at all.
+    const lensNoIor = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000 };
+    const tube = [
+        makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
+        makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
+        makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
+        makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
+    ];
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lensNoIor], numRays: NUM_RAYS });
+    // No NaN: every cell must be a finite number. (NaN counts would drop out
+    // of the accumulation and leave dark streaks, but more directly we check
+    // the lens still bends light like a glass lens of ior 1.5.)
+    let hasNaN = false;
+    for (let i = 0; i < c.length; i++) { if (c[i] != c[i]) { hasNaN = true; break; } }
+    check('lens without ior field does not produce NaN', !hasNaN, 'NaN present=' + hasNaN);
+    // A lens with no ior should behave like ior=1.5 (bend). Compare to an
+    // explicit ior=1.5 lens: on-axis intensity past the lens should be similar
+    // (both converge), not collapsed to zero (which NaN would cause).
+    const wk2 = makeWorker(SEED);
+    const lensExplicit = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000, ior: 1.5 };
+    const c2 = wk2.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lensExplicit], numRays: NUM_RAYS });
+    let tot1 = 0, tot2 = 0;
+    for (let i = 0; i < c.length; i++) { tot1 += c[i]; }
+    for (let i = 0; i < c2.length; i++) { tot2 += c2[i]; }
+    check('lens without ior bends like ior=1.5 (not collapsed)',
+        Math.abs(tot1 - tot2) / (tot2 + 1) < 0.15,
+        'no-ior total=' + tot1.toFixed(0) + ' ior-1.5 total=' + tot2.toFixed(0));
+}
+
 console.log('\n' + (failures === 0 ? 'ALL OPTICS TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);

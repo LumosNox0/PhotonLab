@@ -205,7 +205,16 @@ else
         s.t3 = s.r2 + s.transmissive
         # Index of refraction for this line. Only used on the transmissive
         # branch; a value of 1.0 (or a non-transmissive line) means no bending.
-        s.ior = s.ior or 1.0
+        # Default 1.5 matches the renderer's Segment class and the IOR slider's
+        # midpoint, so a renderer-created Segment and an equivalent plain object
+        # sent to trace() behave identically when the IOR field is omitted.
+        # Clamped to the UI's valid range [1.0, 2.0] to guard against NaN or
+        # out-of-range values from malformed input.
+        s.ior = s.ior or 1.5
+        if s.ior != s.ior or s.ior < 1.0
+            s.ior = 1.0
+        else if s.ior > 2.0
+            s.ior = 2.0
 
     # Prepare lenses: each lens has its own material (diffuse/reflective/
     # transmissive) which decides what happens when a ray hits its surface.
@@ -222,6 +231,15 @@ else
         lens.diffuse ?= 0.0
         lens.reflective ?= 0.0
         lens.transmissive ?= 1.0
+        # Lens IOR: default to 1.5 (glass) and clamp to the UI's valid range
+        # [1.0, 2.0]. Without this, a lens object without an ior field would
+        # leave lens.ior undefined, making (lens.ior - 1.0) evaluate to NaN and
+        # poison the thin-lens bend (and thus the ray direction) with NaN.
+        lens.ior = lens.ior or 1.5
+        if lens.ior != lens.ior or lens.ior < 1.0
+            lens.ior = 1.0
+        else if lens.ior > 2.0
+            lens.ior = 2.0
         lens.d1 = lens.diffuse
         lens.r2 = lens.d1 + lens.reflective
         lens.t3 = lens.r2 + lens.transmissive
@@ -619,7 +637,17 @@ else
                         # normalize away to no deflection at all. The strength
                         # scales with the curve strength t (grows with |f|,
                         # capped at 5); tanh keeps it bounded. Sign comes from
-                        # f. It is independent of the ray's travel direction.
+                        # f. The kick is expressed in world space and is
+                        # independent of the ray's travel direction -- which is
+                        # exactly what makes it RECIPROCAL. "Toward the axis"
+                        # is a geometric direction, not a travel-direction one:
+                        # a ray above the axis bends downward (toward the axis)
+                        # whether it travels left-to-right or right-to-left, so
+                        # a convex lens converges from both sides and a concave
+                        # lens diverges from both sides (verified by the
+                        # reverse-direction reciprocity test in test-optics.js).
+                        # Reversing the kick for reverse propagation would BREAK
+                        # reciprocity, not restore it.
                         if lens.f != 0
                             sign = 1.0
                             if lens.f < 0
@@ -688,6 +716,20 @@ else
                 # has an optical effect here -- on transmissive lines. A line
                 # with no transmissive value never reaches this branch, so its
                 # IOR is irrelevant (the ray is instead reflected or absorbed).
+                #
+                # NOTE: this is a ONE-SIDED optical interface model (air ->
+                # glass), not a material slab. eta = 1.0 / ior is applied on
+                # every transmissive crossing, regardless of which side the ray
+                # approaches from. The ray's medium is not tracked, so a ray
+                # that crosses the same refractive line a second time (from the
+                # other side) is refracted as air -> glass again rather than
+                # glass -> air. Full slab refraction and total internal
+                # reflection are therefore NOT modeled: TIR requires a
+                # high-index -> low-index transition, but lines with ior 1.0
+                # are skipped (no bending), so no crossing ever goes from a
+                # higher index to a lower one. This is a deliberate toy
+                # simplification; the lens path (a separate heuristic thin-lens
+                # kick) is likewise not full surface Snell refraction.
                 ior = closestSeg.ior
                 if ior != 1.0
                     xn = closestSeg.xn
