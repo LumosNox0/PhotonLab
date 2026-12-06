@@ -427,10 +427,12 @@ class Renderer
         r = lens.r
         return if r <= 0
 
-        # Normalize the curvature magnitude to [0,1] over the focal-length
-        # range (the UI clamps f to [-500, 500]). t=0 is flat; t=1 strongest.
+        # Curvature magnitude scales the shape: t grows with |f| (capped at 5
+        # for very strong curvature). The UI clamps f to [-2500, 2500]; t=0
+        # is flat, larger t is a stronger curve (convex bulge / concave
+        # aperture).
         f = lens.f or 0
-        t = Math.min(1.0, Math.abs(f) / 500.0)
+        t = Math.min(5.0, Math.abs(f) / 500.0)
 
         h = L * 0.5
         ctx.save()
@@ -445,9 +447,11 @@ class Renderer
         ctx.beginPath()
         if f >= 0
             # Convex: bulge grows with |f|; no aperture. Matches the tracer's
-            # geometry (tt = max(r*t, 0.5)) so the visible shape and the light
-            # interaction agree. f~0 (flat lens) degenerates to a solid ellipse.
-            tt = Math.max(r * t, 0.5)
+            # geometry (tt = min(max(r*t, 0.5), h)) so the visible shape and the
+            # light interaction agree. f~0 (flat lens) degenerates to a solid
+            # ellipse. The bulge is capped at the half-drag-length h so a very
+            # strong curve stays well-formed.
+            tt = Math.min(Math.max(r * t, 0.5), h)
             if tt <= 0.5
                 ctx.ellipse(0, 0, h, r, 0, 0, 6.283185307179586)
             else
@@ -455,9 +459,9 @@ class Renderer
         else
             # Concave: aperture half-length grows with |f|; inward sagitta is
             # half the aperture so the surfaces never cross (s < a). Matches
-            # the tracer (a = max(r*t, 1)). Weak concavity degenerates to a
-            # solid ellipse.
-            a = Math.max(r * t, 1.0)
+            # the tracer (a = min(max(r*t, 1), h)). Weak concavity degenerates
+            # to a solid ellipse. The aperture is capped at h.
+            a = Math.min(Math.max(r * t, 1.0), h)
             s = a * 0.5
             if a <= 1
                 ctx.ellipse(0, 0, h, r, 0, 0, 6.283185307179586)

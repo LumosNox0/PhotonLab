@@ -241,20 +241,25 @@ else
 
         # Half-width r is the lens's extent perpendicular to the axis (the
         # half-thickness for convex, the half-aperture for concave). Curvature
-        # f scales the shape: t in [0,1] over the focal-length range.
+        # f scales the shape: t grows with |f| (capped at 5 so very strong
+        # curvature stays well-defined instead of collapsing the arcs).
         r = lens.r or 12
         f = lens.f or 0
-        t = Math.min(1.0, Math.abs(f) / 500.0)
+        t = Math.min(5.0, Math.abs(f) / 500.0)
+        lens._curv = t
         lens._convex = f >= 0
 
         if lens._convex
             # Biconvex: half-thickness (bulge) grows with |f|. A minimum
             # thickness keeps the arcs well-defined even at f~0 (flat lens).
-            tt = r * t
-            if tt < 0.5
-                tt = 0.5
+            # The bulge is capped at the half-drag-length h so a very strong
+            # curve stays a well-formed lens instead of growing past the drag
+            # extent (which would encompass the light source).
             h = lens._L / 2.0
             lens._h = h
+            tt = Math.min(r * t, h)
+            if tt < 0.5
+                tt = 0.5
             lens._t = tt
             # Circle through (-h,0), (h,0), (0,tt): center (0,c), radius R.
             lens._c = (tt*tt - h*h) / (2.0 * tt)
@@ -262,13 +267,15 @@ else
             lens._flat = false
         else
             # Biconcave: aperture half-width grows with |f|; inward sagitta is
-            # half the aperture so the surfaces never cross.
-            a = r * t
+            # half the aperture so the surfaces never cross. The aperture is
+            # capped at the half-drag-length h so a very strong curve stays a
+            # well-formed lens.
+            h = lens._L / 2.0
+            lens._h = h
+            a = Math.min(r * t, h)
             if a < 1.0
                 a = 1.0
             s = a * 0.5
-            h = lens._L / 2.0
-            lens._h = h
             lens._a = a
             lens._s = s
             # Circle through (-h,a), (h,a), (0,a-s): center (0,c), radius R.
@@ -431,6 +438,40 @@ else
                             lensLocalX = px
                             lensLocalY = py
 
+                # Thin-lens midpoint plane. The two arc surfaces of a concave
+                # lens sag inward, leaving a gap across the middle of the
+                # aperture through which a straight ray would pass without
+                # ever hitting a surface -- so a surface-only bending kick
+                # would leave that middle un-bent (a concave lens would look
+                # flat). Detect the ray's crossing of the lens's midpoint plane
+                # (local y = 0, the plane perpendicular to the light path at
+                # the drag's centre) and treat it as a thin-lens interaction,
+                # so the bending kick still applies by the ray's height. For
+                # convex lenses the arc surface is always closer, so the plane
+                # never wins there; for concave it catches the middle gap.
+                # Only considered when the ray is outside this lens (not already
+                # inside its glass), so it never double-applies.
+                if !lens._convex and insideLens != lens
+                    continue if dy == 0
+                    tp = -oy / dy
+                    if tp > 1e-6 and tp < closestLensDist
+                        pxp = ox + tp*dx
+                        if pxp > -lens._a and pxp < lens._a
+                            # Midpoint plane normal is +local y, transformed to
+                            # world: (-_sin, _cos).
+                            nnx = -lens._sin
+                            nny = lens._cos
+                            if rayDirX*nnx + rayDirY*nny < 0
+                                lensIsEntry = true
+                            else
+                                lensIsEntry = false
+                            closestLensDist = tp
+                            closestLens = lens
+                            lensNormalX = nnx
+                            lensNormalY = nny
+                            lensLocalX = pxp
+                            lensLocalY = 0
+
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)
                 hitDist = closestLensDist
@@ -557,10 +598,32 @@ else
                         continue
 
                     else if r < lens.t3
-                        # Transmissive: enter the glass. Light travels straight
-                        # through the (uniform) glass, so the internal entry->exit
-                        # path is a straight line. The bending is modeled as a
-                        # single transverse kick as the ray leaves the lens.
+                        # Transmissive: enter the glass. Apply the thin-lens
+                        # bending kick here, on entry, so it fires for every
+                        # transmissive ray regardless of how the ray later
+                        # exits the lens. (Concave lenses let a ray enter one
+                        # arc and escape through the side aperture without
+                        # crossing the second arc, so an exit-only kick would
+                        # silently do nothing for them.) The kick is the ray's
+                        # height from the optical axis (lensLocalX, along the
+                        # drag) times the lens power, directed along the drag
+                        # axis toward (convex) or away from (concave) the axis.
+                        # The strength scales with the curve strength t (grows
+                        # with |f|, capped at 5); tanh keeps it bounded. Sign
+                        # comes from f. It is independent of the ray's travel
+                        # direction -- the paraxial thin-lens rule.
+                        if lens.f != 0
+                            sign = 1.0
+                            if lens.f < 0
+                                sign = -1.0
+                            power = (lens.ior - 1.0) * sign * Math.tanh(lens._curv) / 15.0
+                            bend = -lensLocalX * power
+                            rayDirX += bend * lens._cos
+                            rayDirY += bend * lens._sin
+                            mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
+                            if mag > 0
+                                rayDirX /= mag
+                                rayDirY /= mag
                         insideLens = lens
                         rayOriginX = intX
                         rayOriginY = intY
@@ -570,31 +633,11 @@ else
                         # Absorbed
                         break
 
-                # Exiting the lens: only transmissive rays get here (they
-                # entered at the surface). Apply the thin-lens bending kick. A
-                # lens with f == 0 has no focusing power (flat), so leave the
-                # ray straight. The strength scales with (ior - 1) and
-                # inversely with |f|, so both the ior slider and the focal
-                # length independently control how strongly light bends. Sign
-                # of f sets converge vs diverge.
-                if lens.f != 0
-                    # Thin-lens bending kick, applied in the lens's local frame.
-                    # The lens's optical axis is perpendicular to its drag axis,
-                    # so light travels across the drag axis; the hit's offset
-                    # along the drag (lensLocalX) is the height from the optical
-                    # axis, and the ray's travel perpendicular to the drag sets
-                    # how much it is deviated. The deviation is along the drag
-                    # axis, so we add it to the world direction along (_cos,_sin).
-                    power = (lens.ior - 1.0) / lens.f
-                    ldy = -rayDirX*lens._sin + rayDirY*lens._cos
-                    bend = lensLocalX * power * ldy
-                    rayDirX += bend * lens._cos
-                    rayDirY += bend * lens._sin
-                mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
-                if mag > 0
-                    rayDirX /= mag
-                    rayDirY /= mag
-
+                # Exiting the lens: a transmissive ray that entered the glass
+                # has already had its thin-lens bending kick applied on entry,
+                # so on exit we simply leave the ray traveling in its new
+                # direction. A lens with f == 0 (flat) never bent, so it is
+                # left straight.
                 insideLens = null
                 rayOriginX = intX
                 rayOriginY = intY
