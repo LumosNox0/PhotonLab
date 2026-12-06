@@ -444,33 +444,32 @@ else
                 # ever hitting a surface -- so a surface-only bending kick
                 # would leave that middle un-bent (a concave lens would look
                 # flat). Detect the ray's crossing of the lens's midpoint plane
-                # (local y = 0, the plane perpendicular to the light path at
+                # (local x = 0, the plane perpendicular to the optical axis at
                 # the drag's centre) and treat it as a thin-lens interaction,
-                # so the bending kick still applies by the ray's height. For
-                # convex lenses the arc surface is always closer, so the plane
-                # never wins there; for concave it catches the middle gap.
-                # Only considered when the ray is outside this lens (not already
-                # inside its glass), so it never double-applies.
+                # so the bending kick still applies by the ray's height
+                # (local y at the crossing). For convex lenses the arc surface
+                # is always closer, so the plane never wins there; for concave
+                # it catches the middle gap. Only considered when the ray is
+                # outside this lens (not already inside its glass), so it never
+                # double-applies.
                 if !lens._convex and insideLens != lens
-                    continue if dy == 0
-                    tp = -oy / dy
+                    continue if dx == 0
+                    tp = -ox / dx
                     if tp > 1e-6 and tp < closestLensDist
-                        pxp = ox + tp*dx
-                        if pxp > -lens._a and pxp < lens._a
-                            # Midpoint plane normal is +local y, transformed to
-                            # world: (-_sin, _cos).
-                            nnx = -lens._sin
-                            nny = lens._cos
-                            if rayDirX*nnx + rayDirY*nny < 0
-                                lensIsEntry = true
-                            else
-                                lensIsEntry = false
+                        pyp = oy + tp*dy
+                        if pyp > -lens._a and pyp < lens._a
+                            # Midpoint plane normal is +local x, transformed to
+                            # world: (_cos, _sin). The ray is outside the glass,
+                            # so crossing the centre plane is always an entry.
+                            nnx = lens._cos
+                            nny = lens._sin
+                            lensIsEntry = true
                             closestLensDist = tp
                             closestLens = lens
                             lensNormalX = nnx
                             lensNormalY = nny
-                            lensLocalX = pxp
-                            lensLocalY = 0
+                            lensLocalX = 0
+                            lensLocalY = pyp
 
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)
@@ -604,22 +603,31 @@ else
                         # exits the lens. (Concave lenses let a ray enter one
                         # arc and escape through the side aperture without
                         # crossing the second arc, so an exit-only kick would
-                        # silently do nothing for them.) The kick is the ray's
-                        # height from the optical axis (lensLocalX, along the
-                        # drag) times the lens power, directed along the drag
-                        # axis toward (convex) or away from (concave) the axis.
-                        # The strength scales with the curve strength t (grows
-                        # with |f|, capped at 5); tanh keeps it bounded. Sign
-                        # comes from f. It is independent of the ray's travel
-                        # direction -- the paraxial thin-lens rule.
+                        # silently do nothing for them.)
+                        #
+                        # Paraxial thin-lens rule: the kick is the ray's height
+                        # from the optical axis (lensLocalY, the coordinate
+                        # PERPENDICULAR to the drag, i.e. across the lens)
+                        # times the lens power, directed perpendicular to the
+                        # drag axis -- toward the axis (convex, converging) or
+                        # away from it (concave, diverging). The perpendicular
+                        # to the drag direction (_cos,_sin) is (-_sin,_cos).
+                        # Deflecting perpendicular to the axis (not along it)
+                        # is what actually bends light sideways; deflecting along
+                        # the drag would just change the along-travel component
+                        # and, for light already traveling along the drag, would
+                        # normalize away to no deflection at all. The strength
+                        # scales with the curve strength t (grows with |f|,
+                        # capped at 5); tanh keeps it bounded. Sign comes from
+                        # f. It is independent of the ray's travel direction.
                         if lens.f != 0
                             sign = 1.0
                             if lens.f < 0
                                 sign = -1.0
                             power = (lens.ior - 1.0) * sign * Math.tanh(lens._curv) / 15.0
-                            bend = -lensLocalX * power
-                            rayDirX += bend * lens._cos
-                            rayDirY += bend * lens._sin
+                            bend = -lensLocalY * power
+                            rayDirX += bend * (-lens._sin)
+                            rayDirY += bend * lens._cos
                             mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
                             if mag > 0
                                 rayDirX /= mag
