@@ -186,8 +186,15 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         }
         return minBw;
     }
-    const convex = runLens(40, 1.5);
-    const concave = runLens(-40, 1.5);
+    // Use mid-range curvature values (f=1000) rather than near-flat f=40:
+    // the thin-lens divisor was corrected from 15 to 100 so that full
+    // curvature (f=2500) keeps a paraxial focal length (~200px, well past the
+    // lens body) instead of the old ~30px focus at the lens tips. A near-flat
+    // f=40 lens has almost zero optical power under the corrected divisor and
+    // correctly shows no visible bending; f=1000 is a realistic slider value
+    // that clearly converges (convex) vs diverges (concave).
+    const convex = runLens(1000, 1.5);
+    const concave = runLens(-1000, 1.5);
     check('convex lens converges tighter than concave',
         convex < concave, 'convex minBw=' + convex + ' concave minBw=' + concave);
 }
