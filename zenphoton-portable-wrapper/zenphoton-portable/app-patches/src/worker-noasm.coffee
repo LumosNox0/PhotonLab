@@ -624,7 +624,19 @@ else
                             sign = 1.0
                             if lens.f < 0
                                 sign = -1.0
-                            power = (lens.ior - 1.0) * sign * Math.tanh(lens._curv) / 15.0
+                            # Paraxial thin-lens power. The divisor sets the focal
+                            # length: f_lens ~ divisor / ((ior-1) * tanh(_curv)).
+                            # At full curvature (tanh~1, ior 1.5) the divisor 15
+                            # gave f_lens ~ 30px -- far shorter than the lens
+                            # body, so rays bent non-paraxially (up to ~75deg),
+                            # focusing at the lens tips and (for concave lenses
+                            # oriented along the light) reversing ray direction,
+                            # which looked like reflection. A divisor of 100
+                            # gives f_lens ~ 200px at full curvature: bends stay
+                            # paraxial (<~17deg at r=60), the focus lands well
+                            # past the lens body, and concave lenses diverge
+                            # without reversing any ray.
+                            power = (lens.ior - 1.0) * sign * Math.tanh(lens._curv) / 100.0
                             bend = -lensLocalY * power
                             rayDirX += bend * (-lens._sin)
                             rayDirY += bend * lens._cos
