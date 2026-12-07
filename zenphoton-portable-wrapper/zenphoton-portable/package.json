@@ -1,8 +1,8 @@
 {
-  "name": "photonlab-portable",
+  "name": "zenphoton-portable",
   "version": "1.0.0",
   "private": true,
-  "description": "Portable Electron wrapper for PhotonLab (upstream: billyoc/zenphoton). App patches add lenses, per-line IOR refraction, dynamic sizing, and a two-pane UI.",
+  "description": "Portable Electron wrapper for Zen Photon Garden (upstream: billyoc/zenphoton). App patches add lenses, per-line IOR refraction, dynamic sizing, and a two-pane UI.",
   "main": "main.js",
   "scripts": {
     "build": "node build.js",
@@ -16,11 +16,11 @@
     "jsmin": "^1.0.1"
   },
   "build": {
-    "appId": "local.photonlab.portable",
-    "productName": "PhotonLab",
+    "appId": "local.zenphoton.portable",
+    "productName": "ZenPhotonGarden",
     "directories": { "output": "dist" },
     "files": ["main.js", "smoke.js", "package.json"],
-    "extraResources": [{ "from": "app-content", "to": "photonlab" }],
+    "extraResources": [{ "from": "app-content", "to": "zenphoton" }],
     "asar": true,
     "win": { "target": [{ "target": "dir", "arch": ["x64"] }] }
   }
