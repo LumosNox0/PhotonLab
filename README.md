@@ -1,2 +1,2 @@
-# Zen-Photon-Garden-Exec
-This is a little raytracing toy, originally built by micah@scanlime.org, compiled into a runnable .exe file, with some of my own twists.
+# Photon Lab
+This is a little raytracing toy, originally built by micah@scanlime.org (as Zen-Photon-Garden at zenphoton.com), compiled into a runnable .exe file, with some of my own twists.
