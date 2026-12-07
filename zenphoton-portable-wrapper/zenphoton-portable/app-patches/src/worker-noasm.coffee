@@ -251,27 +251,34 @@ else
             lens._invalid = true
             continue
 
-        # Lens center and axis direction (optical axis along the drag).
+        # Lens center and axis direction. The aperture (diameter) lies ALONG
+        # the drag; the optical axis is PERPENDICULAR to the aperture (and so
+        # to the drag). The local frame is x = optical axis, y = aperture, so
+        # the optical-axis unit vector is the drag direction rotated -90° and
+        # the aperture direction is the drag direction itself. (For a symmetric
+        # biconvex/biconcave lens the +90°/-90° choice is optically equivalent,
+        # so this convention is arbitrary.)
         lens._cx = (lens.x0 + lens.x1) / 2.0
         lens._cy = (lens.y0 + lens.y1) / 2.0
-        lens._cos = dx / lens._L
-        lens._sin = dy / lens._L
+        lens._cos = dy / lens._L
+        lens._sin = -dx / lens._L
 
         # Lens geometry: a biconvex/biconcave body with front and back
-        # spherical surfaces ALONG the optical axis (the drag direction). The
-        # aperture (diameter) is PERPENDICULAR to the axis; the thickness is
-        # along the axis. Light traveling along the axis hits the front surface
-        # (entry), refracts into the glass via Snell's law, and exits through the
-        # back surface. The shape + IOR determine the focal length; there is NO
-        # separate lens physics -- the curved surfaces and Snell's law do the
-        # focusing.
+        # spherical surfaces ALONG the optical axis. The aperture (diameter)
+        # lies ALONG the drag; the optical axis (and the thickness) is
+        # PERPENDICULAR to the aperture. Light traveling along the axis hits
+        # the front surface (entry), refracts into the glass via Snell's law,
+        # and exits through the back surface. The shape + IOR determine the
+        # focal length; there is NO separate lens physics -- the curved
+        # surfaces and Snell's law do the focusing.
         #
-        # Aperture half-width a: the lens is ~L wide (perpendicular to the
-        # axis), so the drag length is the lens's diameter (r is a minimum
-        # fallback so a tiny drag still gives a visible lens). Sag tt
-        # (half-thickness along the axis) grows with |f|, capped at a (a
-        # hemisphere) so the lens stays well-formed. f=0 -> tt=0 -> flat lens
-        # (flat surfaces, no optical power, light passes straight through).
+        # Aperture half-width a: the lens is ~L wide (along the drag, i.e.
+        # along the aperture), so the drag length is the lens's diameter (r is
+        # a minimum fallback so a tiny drag still gives a visible lens). Sag tt
+        # (half-thickness along the optical axis) grows with |f|, capped at a
+        # (a hemisphere) so the lens stays well-formed. f=0 -> tt=0 -> flat
+        # lens (flat surfaces, no optical power, light passes straight
+        # through).
         r = lens.r or 12
         f = lens.f or 0
         lens._convex = f >= 0
@@ -411,8 +418,10 @@ else
             # Each lens is a rotated biconvex/biconcave body with two arc surfaces
             # and (for concave lenses) a pair of flat aperture caps. We transform
             # the ray into the lens's local frame (origin at the lens centre, x
-            # axis along the drag direction), solve the quadratic for each arc
-            # surface, and transform the hit point and normal back to world coords.
+            # axis along the optical axis -- PERPENDICULAR to the drag, y axis
+            # along the aperture -- i.e. along the drag), solve the quadratic for
+            # each arc surface, and transform the hit point and normal back to
+            # world coords.
             for lens in lenses
                 continue if lens._invalid
                 # Ray in lens-local coordinates.

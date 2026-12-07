@@ -402,10 +402,11 @@ class Renderer
         # encodes the curvature / focal length so it is readable at a glance.
         #
         # The lens is a body with two spherical surfaces ALONG the optical
-        # axis (the drag direction): a front (entry) surface and a back (exit)
-        # surface. The aperture (diameter) is PERPENDICULAR to the axis. Light
-        # traveling along the axis refracts through both surfaces via Snell's
-        # law; the curved surfaces + IOR determine the focal length.
+        # axis: a front (entry) surface and a back (exit) surface. The
+        # aperture (diameter) is PERPENDICULAR to the axis. Light traveling
+        # along the axis refracts through both surfaces via Snell's law; the
+        # curved surfaces + IOR determine the focal length. The optical axis
+        # is PERPENDICULAR to the drag; the aperture lies ALONG the drag.
         #
         #   Convex (f >= 0): the two surfaces meet at the rim (x=0, y=±a) and
         #     bulge outward along the axis -- thick in the middle. Front surface
@@ -414,11 +415,16 @@ class Renderer
         #     with an edge thickness. Front surface sags to (-ct/2,0) (centre
         #     thickness ct), back to (+ct/2,0); edges at x=±rimX.
         #
-        # The lens is oriented along its drag axis (x0,y0)->(x1,y1); the
-        # geometry is built in a local frame (x along the drag, y across) and
-        # the whole body is rotated by the drag angle. The same local-frame
-        # geometry is what the ray tracer intersects, so the visible shape and
-        # the light interaction always agree.
+        # The lens is oriented so its APERTURE lies along the drag
+        # (x0,y0)->(x1,y1) and its optical axis is PERPENDICULAR to the
+        # aperture. The geometry is built in a local frame (x along the
+        # optical axis, y along the aperture) and the whole body is rotated so
+        # the aperture aligns with the drag. The rotation angle is
+        # atan2(-dx, dy): local-x (optical axis) maps to (dy, -dx)/L, i.e.
+        # perpendicular to the drag, and local-y (aperture) maps to the drag
+        # direction. This matches the ray tracer's local-frame transform, so
+        # the visible shape and the light interaction always agree. (For a
+        # symmetric biconvex/biconcave lens the +90/-90 choice is equivalent.)
         ctx = @ctx
         return unless ctx
         dx = lens.x1 - lens.x0
@@ -427,17 +433,18 @@ class Renderer
         return if L <= 0
         cx = (lens.x0 + lens.x1) * 0.5
         cy = (lens.y0 + lens.y1) * 0.5
-        angle = Math.atan2(dy, dx)
+        angle = Math.atan2(-dx, dy)
         r = lens.r
         return if r <= 0
 
         f = lens.f or 0
 
-        # Aperture half-width: the lens is ~L wide (perpendicular to the
-        # axis), with r as a minimum fallback. Sag tt (half-thickness along
-        # the axis) grows with |f|, capped at the aperture a (a hemisphere).
-        # A minimum sag ttFloor keeps the circle math well-defined at f~0
-        # (flat lens): the surfaces are essentially flat planes.
+        # Aperture half-width: the lens is ~L wide (along the drag, i.e.
+        # along the aperture), with r as a minimum fallback. Sag tt
+        # (half-thickness along the optical axis) grows with |f|, capped at
+        # the aperture a (a hemisphere). A minimum sag ttFloor keeps the
+        # circle math well-defined at f~0 (flat lens): the surfaces are
+        # essentially flat planes.
         a = Math.max(L * 0.5, r)
         tt = a * Math.min(1.0, Math.abs(f) / 2500.0)
         if tt > a

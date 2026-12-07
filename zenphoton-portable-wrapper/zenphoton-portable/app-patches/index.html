@@ -135,6 +135,9 @@
 
         .ui-box {
             position: relative;
+            /* Create a stacking context so the .ui-hslider fill (z-index: -1)
+               paints above this box's background instead of escaping behind it. */
+            isolation: isolate;
             background: rgba(0, 0, 0, 0.5);
             border: 1px solid #222;
             border-radius: 3px;
