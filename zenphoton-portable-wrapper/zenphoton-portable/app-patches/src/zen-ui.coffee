@@ -81,7 +81,13 @@ class GardenUI
         # columns were still display:none (zero dimensions); once fadeIn makes
         # them visible, run a real resize to set up the canvas and kick off the
         # initial trace.
-        $('#leftColumn, #rightColumn').fadeIn(1000, () => @renderer.resize())
+        $('#leftColumn, #rightColumn').fadeIn(1000, () =>
+            @renderer.resize()
+            # The slider fill widths are value * innerWidth(). At setup time the
+            # columns were still display:none (innerWidth()==0), so every orange
+            # fill bar was set to 0px wide. Re-apply each slider's current value
+            # now that the columns have real dimensions so the fills render.
+            @refreshSliderFills())
 
         # Set up our 'exposure' slider. All sliders are horizontal HSliders,
         # matching the material sliders. The numeric value is shown in a
@@ -476,6 +482,20 @@ class GardenUI
     # Update just the numeric amount label on a slider.
     showSliderValue: (slider, text) ->
         slider.button.find('.slider-val').text(text)
+
+    # Re-apply every slider's current value so its orange fill bar is resized
+    # to value * track-width. Called after the UI columns transition from
+    # display:none to visible; the initial setSliderValue calls ran while the
+    # columns had zero width, leaving every fill at 0px.
+    refreshSliderFills: () ->
+        @setSliderValue(@exposureSlider, @renderer.exposure)
+        @setSliderValue(@iorSlider, @ior - 1.0)
+        # Curvature slider: f in [-2500, 2500] maps to slider value in [0,1]
+        # via 0.5 + (f / 5000) * 0.5 (same formula as the constructor's fToSlider).
+        @setSliderValue(@curvatureSlider, 0.5 + (@curvature / 5000.0) * 0.5)
+        for m in @material
+            m.setValue(m.value)
+            @showSliderValue(m, m.value.toFixed(2))
 
     initMaterialSlider: (sel, defaultValue) ->
         widget = new HSlider $(sel)
