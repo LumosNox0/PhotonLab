@@ -34,13 +34,15 @@ function check(name, cond, detail) {
 }
 
 // Build a renderer-like object with the fields the serialization methods use.
-function makeRenderer(segments, lenses, w, h, lightX, lightY, exposure) {
+function makeRenderer(segments, lenses, w, h, lightX, lightY, exposure, lightColor, dispersion) {
     const r = Object.create(Renderer.prototype);
     r.segments = segments;
     r.lenses = lenses || [];
     r.width = w; r.height = h;
     r.lightX = lightX; r.lightY = lightY;
     r.exposure = exposure;
+    r.lightColor = lightColor || [1.0, 1.0, 1.0];
+    r.dispersion = dispersion === undefined ? true : dispersion;
     // Stub out the worker-driven clear() so serialization can be tested headless.
     r.clear = function () {};
     return r;
@@ -52,11 +54,11 @@ const segs = [
 ];
 const lenses = [{ x0: 60, y0: 100, x1: 140, y1: 100, r: 40, f: 30, ior: 1.5,
     diffuse: 0.1, reflective: 0.7, transmissive: 0.2 }];
-const r = makeRenderer(segs, lenses, 300, 200, 150, 100, 0.5);
+const r = makeRenderer(segs, lenses, 300, 200, 150, 100, 0.5, [1.0, 0.5, 0.25], true);
 
-// --- v3 round-trip preserves segment IOR + lens IOR + lens materials ---
+// --- v4 round-trip preserves segment IOR + lens IOR + lens materials + light color + dispersion ---
 const blob = r.getStateBlob();
-check('blob version byte is 3', blob.charCodeAt(0) === 3, 'got ' + blob.charCodeAt(0));
+check('blob version byte is 4', blob.charCodeAt(0) === 4, 'got ' + blob.charCodeAt(0));
 
 const r2 = makeRenderer([], [], 0, 0, 0, 0, 0);
 r2.setStateBlob(blob);
@@ -77,6 +79,10 @@ check('v3 round-trip: lens reflective', Math.abs(r2.lenses[0].reflective - 0.7) 
 check('v3 round-trip: lens transmissive', Math.abs(r2.lenses[0].transmissive - 0.2) < 0.01, 'got ' + r2.lenses[0].transmissive);
 check('v3 round-trip: dimensions', r2.width === 300 && r2.height === 200, r2.width + 'x' + r2.height);
 check('v3 round-trip: light', r2.lightX === 150 && r2.lightY === 100, r2.lightX + ',' + r2.lightY);
+check('v4 round-trip: light color preserved',
+    Math.abs(r2.lightColor[0] - 1.0) < 0.01 && Math.abs(r2.lightColor[1] - 0.5) < 0.01 && Math.abs(r2.lightColor[2] - 0.25) < 0.01,
+    'rgb=' + r2.lightColor.join(','));
+check('v4 round-trip: dispersion flag preserved', r2.dispersion === true, 'dispersion=' + r2.dispersion);
 
 // --- Segment default ior when omitted ---
 const segNoIor = new Segment(0, 0, 1, 1, 0, 0, 0);
@@ -149,6 +155,39 @@ check('v1 decode: lens material defaults to transmissive',
 check('v1 decode: old centre+radius lens synthesizes drag endpoints',
     r4.lenses[0].x0 === 60 && r4.lenses[0].y0 === 100 && r4.lenses[0].x1 === 140 && r4.lenses[0].y1 === 100,
     'x0=' + r4.lenses[0].x0 + ' y0=' + r4.lenses[0].y0 + ' x1=' + r4.lenses[0].x1 + ' y1=' + r4.lenses[0].y1);
+
+// --- v3 backward compat: a v3 blob (no light color / dispersion fields) still
+//     decodes, defaulting to white light with dispersion off ---
+function encodeV3(segments, lenses, w, h, lightX, lightY, exposure) {
+    const bytes = [];
+    const push8 = (v) => bytes.push(String.fromCharCode(v | 0));
+    const push8F = (v) => push8(Math.max(0, Math.min(255, (v * 255) | 0)));
+    const push16 = (v) => { push8(((v | 0) >> 8) & 0xFF); push8((v | 0) & 0xFF); };
+    push8(3);
+    push16(w); push16(h); push16(lightX); push16(lightY); push8F(exposure);
+    push16(segments.length);
+    for (const s of segments) {
+        push16(s.x0); push16(s.y0); push16(s.x1); push16(s.y1);
+        push8F(s.diffuse); push8F(s.reflective); push8F(s.transmissive);
+        push8F(s.ior - 1.0);
+    }
+    push16(lenses.length);
+    for (const l of lenses) {
+        push16(l.x0); push16(l.y0); push16(l.x1); push16(l.y1);
+        push16(l.r); push16(l.f); push8F(l.ior - 1.0);
+        push8F(l.diffuse || 0); push8F(l.reflective || 0); push8F(l.transmissive || 1);
+    }
+    return bytes.join('');
+}
+const v3Blob = encodeV3(segs, lenses, 300, 200, 150, 100, 0.5);
+const r5 = makeRenderer([], [], 0, 0, 0, 0, 0);
+r5.setStateBlob(v3Blob);
+check('v3 blob decodes (version dispatch)', r5.segments.length === 2 && r5.lenses.length === 1,
+    'segs=' + r5.segments.length + ' lenses=' + r5.lenses.length);
+check('v3 decode: defaults to white light',
+    Math.abs(r5.lightColor[0] - 1.0) < 0.01 && Math.abs(r5.lightColor[1] - 1.0) < 0.01 && Math.abs(r5.lightColor[2] - 1.0) < 0.01,
+    'rgb=' + r5.lightColor.join(','));
+check('v3 decode: defaults to dispersion off', r5.dispersion === false, 'dispersion=' + r5.dispersion);
 
 console.log('\n' + (failures === 0 ? 'ALL SERIALIZATION TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);

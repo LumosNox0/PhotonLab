@@ -32,6 +32,31 @@ function makeWorker(seed) {
     return sandbox;
 }
 
+// Combine per-band histograms from a trace() result into a single flat array
+// (sum over bands). For dispersion OFF the result has a single band, so this
+// returns it unchanged -- the existing total/variance measurements are
+// preserved exactly.
+function combine(result) {
+    if (result && result.counts && Array.isArray(result.counts)) {
+        const n = result.counts.length;
+        if (n === 0) return new Uint32Array(0);
+        const arr = new Uint32Array(result.counts[0].length);
+        for (let b = 0; b < n; b++) {
+            const band = result.counts[b];
+            for (let i = 0; i < arr.length; i++) arr[i] += band[i];
+        }
+        return arr;
+    }
+    return result; // already a flat array (legacy)
+}
+
+// Trace and return a combined flat histogram, for the optics tests that
+// measure total light / variance. Dispersion tests call wk.trace() directly
+// to inspect per-band data.
+function trace(wk, msg) {
+    return combine(wk.trace(msg));
+}
+
 // Measure vertical variance & total of counts in columns [x0,x1].
 function stats(counts, width, x0, x1) {
     let total = 0, sumY = 0, sumY2 = 0;
@@ -82,13 +107,13 @@ const SEED = 12345;
     const wk = makeWorker(SEED);
     const lineTrans = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
     const segsT = walls(W, H).concat([lineTrans]);
-    const cT = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: segsT, lenses: [], numRays: NUM_RAYS });
+    const cT = trace(wk, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: segsT, lenses: [], numRays: NUM_RAYS });
     const sT = stats(cT, W, 250, W - 1);
 
     const wk2 = makeWorker(SEED);
     const lineRefl = makeSeg(200, 0, 200, H - 1, 0, 1.0, 0.0, 1.5);
     const segsR = walls(W, H).concat([lineRefl]);
-    const cR = wk2.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: segsR, lenses: [], numRays: NUM_RAYS });
+    const cR = trace(wk2, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: segsR, lenses: [], numRays: NUM_RAYS });
     const sR = stats(cR, W, 250, W - 1);
 
     // Transmissive line transmits a lot of light to the right; reflective line
@@ -101,17 +126,17 @@ const SEED = 12345;
 {
     const wk1 = makeWorker(SEED);
     const line1 = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.0);
-    const c1 = wk1.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line1]), lenses: [], numRays: NUM_RAYS });
+    const c1 = trace(wk1, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line1]), lenses: [], numRays: NUM_RAYS });
     const s1 = stats(c1, W, 250, W - 1);
 
     const wk15 = makeWorker(SEED);
     const line15 = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
-    const c15 = wk15.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line15]), lenses: [], numRays: NUM_RAYS });
+    const c15 = trace(wk15, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line15]), lenses: [], numRays: NUM_RAYS });
     const s15 = stats(c15, W, 250, W - 1);
 
     const wk2 = makeWorker(SEED);
     const line2 = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 2.0);
-    const c2 = wk2.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line2]), lenses: [], numRays: NUM_RAYS });
+    const c2 = trace(wk2, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line2]), lenses: [], numRays: NUM_RAYS });
     const s2 = stats(c2, W, 250, W - 1);
 
     // Refraction is lossless per-ray (the ray continues through the line); it
@@ -139,11 +164,11 @@ const SEED = 12345;
 {
     const wkLine = makeWorker(SEED);
     const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.0);
-    const cLine = wkLine.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS });
+    const cLine = trace(wkLine, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS });
     const sLine = stats(cLine, W, 250, W - 1);
 
     const wkNone = makeWorker(SEED);
-    const cNone = wkNone.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS });
+    const cNone = trace(wkNone, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS });
     const sNone = stats(cNone, W, 250, W - 1);
 
     check('IOR=1.0 line matches no-line (straight through)',
@@ -179,7 +204,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
             makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
             makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
         ];
-        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        const c = trace(wk, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
         // Scan columns to the right of the lens, find min beam width (convex focuses).
         let minBw = 999;
         for (let x = LENS_X + R + 10; x <= W - 10; x += 2) {
@@ -219,7 +244,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
             makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
             makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
         ];
-        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        const c = trace(wk, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
         // Light to the right of the lens (past it) vs to the left (source side).
         const right = stats(c, W, LENS_X + R + 10, W - 1);
         const left = stats(c, W, 0, LENS_X - R - 10);
@@ -251,12 +276,12 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     const wkBar = makeWorker(SEED);
     const bar = makeSeg(100, 200, 300, 200, 0, 0, 0, 1.0); // fully absorbing
     const segsBar = walls(W, H).concat([bar]);
-    const cBar = wkBar.trace({ width: W, height: H, lightX: VB_LIGHT.x, lightY: VB_LIGHT.y, segments: segsBar, lenses: [], numRays: NUM_RAYS });
+    const cBar = trace(wkBar, { width: W, height: H, lightX: VB_LIGHT.x, lightY: VB_LIGHT.y, segments: segsBar, lenses: [], numRays: NUM_RAYS });
     // Column directly below the light, past the bar (y > 200).
     const belowBar = stats(cBar, W, VB_LIGHT.x - 5, VB_LIGHT.x + 5);
 
     const wkNone = makeWorker(SEED);
-    const cNone = wkNone.trace({ width: W, height: H, lightX: VB_LIGHT.x, lightY: VB_LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS });
+    const cNone = trace(wkNone, { width: W, height: H, lightX: VB_LIGHT.x, lightY: VB_LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS });
     const belowNone = stats(cNone, W, VB_LIGHT.x - 5, VB_LIGHT.x + 5);
 
     // The bar must be intersected by the rays aimed at it -- including the
@@ -298,7 +323,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
             makeSeg(TW - 1, TH - 1, TW - 1, 0, 0, 0, 0, 1.0),
             makeSeg(TW - 1, TH - 1, 0, TH - 1, 0, 0, 0, 1.0),
         ];
-        const c = wk.trace({ width: TW, height: TH, lightX: LIGHT.x, lightY: LENS_Y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        const c = trace(wk, { width: TW, height: TH, lightX: LIGHT.x, lightY: LENS_Y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
         // Sum intensity in a band around the optical axis (LENS_Y) at a column
         // well past the lens, where the lens's focusing/diverging is expressed.
         const x = 350, half = 20;
@@ -352,7 +377,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
             makeSeg(TW - 1, TH - 1, 0, TH - 1, 0, 0, 0, 1.0),
         ];
         const lenses = lens ? [lens] : [];
-        const c = wk.trace({ width: TW, height: TH, lightX: lightX, lightY: LENS_Y, segments: tube, lenses: lenses, numRays: NUM_RAYS });
+        const c = trace(wk, { width: TW, height: TH, lightX: lightX, lightY: LENS_Y, segments: tube, lenses: lenses, numRays: NUM_RAYS });
         // Sum on-axis intensity in a band around the optical axis at a column
         // well past the lens on the side the light is traveling toward.
         const half = 20;
@@ -402,7 +427,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
         makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
     ];
-    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lensNoIor], numRays: NUM_RAYS });
+    const c = trace(wk, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lensNoIor], numRays: NUM_RAYS });
     // No NaN: every cell must be a finite number. (NaN counts would drop out
     // of the accumulation and leave dark streaks, but more directly we check
     // the lens still bends light like a glass lens of ior 1.5.)
@@ -414,7 +439,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     // (both converge), not collapsed to zero (which NaN would cause).
     const wk2 = makeWorker(SEED);
     const lensExplicit = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 1000, ior: 1.5 };
-    const c2 = wk2.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lensExplicit], numRays: NUM_RAYS });
+    const c2 = trace(wk2, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lensExplicit], numRays: NUM_RAYS });
     let tot1 = 0, tot2 = 0;
     for (let i = 0; i < c.length; i++) { tot1 += c[i]; }
     for (let i = 0; i < c2.length; i++) { tot2 += c2[i]; }
@@ -440,7 +465,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
             makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
         ];
         const lenses = lens ? [lens] : [];
-        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: lenses, numRays: NUM_RAYS });
+        const c = trace(wk, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: lenses, numRays: NUM_RAYS });
         // On-axis band past the lens.
         let onAxis = 0;
         for (let y = LENS_Y - 20; y <= LENS_Y + 20; y++) {
@@ -471,7 +496,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
             makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
             makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
         ];
-        const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+        const c = trace(wk, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
         // Find the column past the lens with peak on-axis intensity -- that
         // is the focus. Higher IOR -> shorter focal length -> focus closer
         // to the lens (smaller x).
@@ -511,7 +536,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         makeSeg(W - 1, H - 1, W - 1, 0, 0, 0, 0, 1.0),
         makeSeg(W - 1, H - 1, 0, H - 1, 0, 0, 0, 1.0),
     ];
-    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
+    const c = trace(wk, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lens], numRays: NUM_RAYS });
     let hasNaN = false, total = 0;
     for (let i = 0; i < c.length; i++) {
         if (c[i] != c[i]) { hasNaN = true; break; }
@@ -522,12 +547,118 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     // of the no-lens baseline (TIR bounces light around, it does not destroy
     // it).
     const wkN = makeWorker(SEED);
-    const cN = wkN.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [], numRays: NUM_RAYS });
+    const cN = trace(wkN, { width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [], numRays: NUM_RAYS });
     let totalN = 0;
     for (let i = 0; i < cN.length; i++) totalN += cN[i];
     check('TIR path does not catastrophically absorb light',
         total > totalN * 0.5,
         'lens total=' + total.toFixed(0) + ' baseline=' + totalN.toFixed(0));
+}
+
+
+// === Multi-band dispersion tests (light color + dispersion toggle) ===
+// The worker traces N spectral bands. Dispersion ON splits them by wavelength
+// (shorter wavelengths refract more); dispersion OFF traces a single band
+// colored by the light color (no splitting). A color only yields the bands it
+// actually contains (product decomposition).
+
+// --- D1: white light + dispersion ON yields all six spectral bands ---
+{
+    const wk = makeWorker(SEED);
+    const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: true });
+    check('white + dispersion ON yields all 6 bands',
+        c.bands.length === 6, 'bands=' + c.bands.length);
+    let allNonZero = true;
+    c.bands.forEach((b, k) => {
+        const arr = c.counts[k];
+        let t = 0;
+        for (let i = 0; i < arr.length; i++) t += arr[i];
+        if (t <= 0) allNonZero = false;
+    });
+    check('white + dispersion ON: every band carries light', allNonZero, '');
+}
+
+// --- D2: yellow (R+G, B=0) yields NO blue/cyan band ---
+{
+    const wk = makeWorker(SEED);
+    const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 0], dispersion: true });
+    const idxs = c.bands.map(b => b.idx);
+    // Yellow must not produce cyan (idx 4) or blue (idx 5).
+    check('yellow yields no cyan/blue band',
+        !idxs.includes(4) && !idxs.includes(5), 'idxs=' + idxs.join(','));
+    // Yellow must produce red, orange, yellow, green.
+    check('yellow yields red/orange/yellow/green',
+        idxs.includes(0) && idxs.includes(1) && idxs.includes(2) && idxs.includes(3),
+        'idxs=' + idxs.join(','));
+    let allNonZero = true;
+    c.bands.forEach((b, k) => {
+        const arr = c.counts[k];
+        let t = 0;
+        for (let i = 0; i < arr.length; i++) t += arr[i];
+        if (t <= 0) allNonZero = false;
+    });
+    check('yellow: every present band carries light', allNonZero, '');
+}
+
+// --- D3: pure red yields ONLY red + orange ---
+{
+    const wk = makeWorker(SEED);
+    const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 0, 0], dispersion: true });
+    const idxs = c.bands.map(b => b.idx);
+    check('pure red yields only red+orange',
+        idxs.length === 2 && idxs.includes(0) && idxs.includes(1),
+        'idxs=' + idxs.join(','));
+}
+
+// --- D4: dispersion ON splits red and blue into different paths ---
+// Through a refractive line, the wavelength-dependent IOR makes the red and
+// blue bands refract at different angles, so their histograms must differ.
+{
+    const wk = makeWorker(SEED);
+    const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: true });
+    let redK = -1, blueK = -1;
+    c.bands.forEach((b, k) => { if (b.idx === 0) redK = k; if (b.idx === 5) blueK = k; });
+    let differ = false;
+    if (redK >= 0 && blueK >= 0) {
+        const r = c.counts[redK], bl = c.counts[blueK];
+        for (let i = 0; i < r.length; i++) { if (r[i] !== bl[i]) { differ = true; break; } }
+    }
+    check('dispersion ON splits red and blue into different paths', differ,
+        'redK=' + redK + ' blueK=' + blueK);
+}
+
+// --- D5: dispersion OFF yields a single band colored by the light color ---
+{
+    const wk = makeWorker(SEED);
+    const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 0, 0], dispersion: false });
+    check('dispersion OFF yields a single band',
+        c.bands.length === 1, 'bands=' + c.bands.length);
+    const b = c.bands[0];
+    check('dispersion OFF band color = light color (red)',
+        b.color[0] === 1 && b.color[1] === 0 && b.color[2] === 0,
+        'color=' + b.color.join(','));
+}
+
+// --- D6: dispersion OFF and ON both still refract (light bends) ---
+// With dispersion OFF a single band bends through the line (IOR shared); the
+// on-axis variance past a transmissive line must still change vs no line.
+{
+    const wkOn = makeWorker(SEED);
+    const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
+    const cOn = wkOn.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: false });
+    const sLine = stats(combine(cOn), W, 250, W - 1);
+    const wkNone = makeWorker(SEED);
+    const cNone = wkNone.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: false });
+    const sNone = stats(combine(cNone), W, 250, W - 1);
+    // Bending redirects light, so the spread past the line differs from no line.
+    check('dispersion OFF still refracts (spread changes vs no line)',
+        Math.abs(sLine.varr - sNone.varr) / (sNone.varr + 1) > 0.02,
+        'line=' + sLine.varr.toFixed(1) + ' none=' + sNone.varr.toFixed(1));
 }
 
 console.log('\n' + (failures === 0 ? 'ALL OPTICS TESTS PASSED' : failures + ' TEST(S) FAILED'));
