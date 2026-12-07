@@ -49,7 +49,7 @@ jobs:
       - name: Upload original application
         uses: actions/upload-artifact@v4
         with:
-          name: zenphoton-html
+          name: photonlab-html
           path: upstream/html/
 
   build-windows:
@@ -64,7 +64,7 @@ jobs:
       - name: Download original application
         uses: actions/download-artifact@v4
         with:
-          name: zenphoton-html
+          name: photonlab-html
           path: zenphoton-portable-wrapper/zenphoton-portable/app-content
 
       - name: Apply app patches (lens feature)
@@ -95,13 +95,13 @@ jobs:
         shell: pwsh
         run: |
           $app = "zenphoton-portable-wrapper/zenphoton-portable/dist/win-unpacked"
-          $exe = Join-Path $app "ZenPhotonGarden.exe"
+          $exe = Join-Path $app "PhotonLab.exe"
 
           if (!(Test-Path $exe)) {
             throw "Executable was not generated."
           }
 
-          $zip = "$env:RUNNER_TEMP/ZenPhotonGarden-win-x64-portable.zip"
+          $zip = "$env:RUNNER_TEMP/PhotonLab-win-x64-portable.zip"
           Compress-Archive -Path "$app/*" -DestinationPath $zip
 
           $test = "$env:RUNNER_TEMP/portable-test"
@@ -113,7 +113,7 @@ jobs:
         shell: pwsh
         run: |
           $wrapper = "zenphoton-portable-wrapper/zenphoton-portable"
-          $exe = "$env:RUNNER_TEMP/portable-test/ZenPhotonGarden.exe"
+          $exe = "$env:RUNNER_TEMP/portable-test/PhotonLab.exe"
           $report = "$env:GITHUB_WORKSPACE/smoke-report.json"
 
           & "$wrapper/ci/smoke.ps1" -Exe $exe -Report $report
@@ -133,6 +133,6 @@ jobs:
       - name: Upload finished portable application
         uses: actions/upload-artifact@v4
         with:
-          name: ZenPhotonGarden-win-x64-portable
-          path: ${{ runner.temp }}/ZenPhotonGarden-win-x64-portable.zip
+          name: PhotonLab-win-x64-portable
+          path: ${{ runner.temp }}/PhotonLab-win-x64-portable.zip
 

@@ -7,10 +7,12 @@
 // separate job and drops them into app-content via an artifact download, but
 // there was no equivalent step for a local build. As a result, a local
 // `npm run dist` produced an app whose app-content contained only the
-// .coffee sources: index.html's <script src='zenphoton.js'> 404'd, the app
+// .coffee sources: index.html's <script src='photonlab.js'> 404'd, the app
 // never initialized, and the upstream #notsupported fallback -- the generic
 // "your browser isn't supported" message -- was shown. That message is
 // misleading: it is not about browser support, it is the app failing to load.
+// (The main bundle is named photonlab.js in this wrapper; the upstream name
+// zenphoton.js is kept only for the upstream build references above.)
 //
 // This script reproduces upstream build.sh (using the JS API of the
 // coffee-script and jsmin devDependencies) so a local build produces a working
@@ -116,7 +118,7 @@ function build() {
       read('zen-setup.coffee')
     )
   );
-  write('zenphoton.js', main);
+  write('photonlab.js', main);
 
   console.log('[BUILD] Done.');
 }
