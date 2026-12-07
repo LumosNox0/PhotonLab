@@ -8,10 +8,10 @@ const fs = require('fs');
 const smoke = require('./smoke.js');
 
 const SMOKE = process.argv.includes('--smoke-test');
-const SCHEME = 'zenphoton';
+const SCHEME = 'photonlab';
 const START_URL = `${SCHEME}://app/index.html`;
 const ROOT = app.isPackaged
-  ? path.join(process.resourcesPath, 'zenphoton')
+  ? path.join(process.resourcesPath, 'photonlab')
   : path.join(__dirname, 'app-content');
 
 // Portable: keep profile data next to the exe when possible.
@@ -60,8 +60,8 @@ function registerHandler() {
       if (SMOKE && rel.toLowerCase().replace(/\/+$/, '') === '/index.html') {
         const html = buf.toString('utf8');
         const tag = '<script>' + smoke.INJECT + '</script>\n';
-        const injected = html.includes("<script src='zenphoton.js'")
-          ? html.replace("<script src='zenphoton.js'", tag + "<script src='zenphoton.js'")
+        const injected = html.includes("<script src='photonlab.js'")
+          ? html.replace("<script src='photonlab.js'", tag + "<script src='photonlab.js'")
           : html.replace('</head>', tag + '</head>');
         return new Response(injected, { headers: { 'Content-Type': contentType } });
       }
