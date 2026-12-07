@@ -164,12 +164,14 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     const LENS_X = 180, LENS_Y = 200, R = 60;
     function runLens(f, ior) {
         const wk = makeWorker(SEED);
-        // Horizontal drag: the lens's optical axis is horizontal (along the
-        // drag), and the thin-lens kick deflects light PERPENDICULAR to the
-        // axis -- i.e. vertically -- by the ray's height from the axis. The
-        // horizontal light beam from the left is thus bent vertically: convex
-        // converges (tighter vertical beam), concave diverges (wider).
-        const lens = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: f, ior: ior };
+        // Vertical drag: the lens's aperture lies along the (vertical) drag
+        // and its optical axis is PERPENDICULAR to the drag -- i.e. horizontal.
+        // Light traveling along the axis is bent PERPENDICULAR to the axis
+        // (vertically) by Snell refraction at the curved surfaces, by the
+        // ray's height from the axis. The horizontal light beam from the left
+        // is thus bent vertically: convex converges (tighter vertical beam),
+        // concave diverges (wider).
+        const lens = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: f, ior: ior };
         // Tube walls to catch every ray (absorbing), so bent rays are drawn.
         const tube = [
             makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
@@ -208,7 +210,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     function runLensMat(diffuse, reflective, transmissive) {
         const wk = makeWorker(SEED);
         const lens = {
-            x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000, ior: 1.5,
+            x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 1000, ior: 1.5,
             diffuse: diffuse, reflective: reflective, transmissive: transmissive
         };
         const tube = [
@@ -271,9 +273,11 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 // The f clamp was raised from [-500, 500] to [-2500, 2500] (5x) and the
 // geometry t-cap raised from 1 to 5, so a larger |f| must produce a stronger
 // curve: convex converges more, concave diverges more. A vertical-drag lens
-// has a vertical optical axis; the thin-lens kick deflects light perpendicular
-// to the axis (horizontally) by the ray's height from the axis, so the
-// horizontal light beam from the left is bent.
+// has its aperture along the (vertical) drag and its optical axis
+// PERPENDICULAR to the drag -- i.e. horizontal. Light from the left travels
+// along the optical axis and is bent PERPENDICULAR to the axis (vertically)
+// by Snell refraction at the curved surfaces, by the ray's height from the
+// axis.
 //
 // A point light already fills the canvas in 360 degrees, so beam WIDTH can only
 // show convergence (narrower) and saturates at full canvas for divergence. So
@@ -318,10 +322,11 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 
 // --- Test 8: lens optics are RECIPROCAL under reversal of propagation ---
 // A real lens converges light from BOTH sides. For a horizontal optical axis
-// (drag horizontal), the thin-lens kick deflects light perpendicular to the
-// axis (vertically) toward the axis (convex) or away (concave), by the ray's
-// height. This deflection is a fixed world-space transverse kick, independent
-// of whether the ray travels left-to-right or right-to-left.
+// (achieved with a vertical drag, since the optical axis is PERPENDICULAR to
+// the drag), Snell refraction at the curved surfaces bends light perpendicular
+// to the axis (vertically) toward the axis (convex) or away (concave), by the
+// ray's height. This deflection is symmetric, independent of whether the ray
+// travels left-to-right or right-to-left.
 //
 // The audit's concern was that "the same world-space perpendicular kick in both
 // cases" would make a convex lens converge from one side and diverge from the
@@ -359,8 +364,8 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         }
         return onAxis;
     }
-    const lensConvex = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 2500, ior: 1.5 };
-    const lensConcave = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: -2500, ior: 1.5 };
+    const lensConvex = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 2500, ior: 1.5 };
+    const lensConcave = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: -2500, ior: 1.5 };
 
     // Light from the LEFT (x=60), measure right of lens.
     const baseL = runScene(60, null);
@@ -390,7 +395,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     const LENS_X = 180, LENS_Y = 200, R = 60;
     const wk = makeWorker(SEED);
     // Lens with NO ior field at all.
-    const lensNoIor = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000 };
+    const lensNoIor = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 1000 };
     const tube = [
         makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
         makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
@@ -408,7 +413,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     // explicit ior=1.5 lens: on-axis intensity past the lens should be similar
     // (both converge), not collapsed to zero (which NaN would cause).
     const wk2 = makeWorker(SEED);
-    const lensExplicit = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000, ior: 1.5 };
+    const lensExplicit = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 1000, ior: 1.5 };
     const c2 = wk2.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: tube, lenses: [lensExplicit], numRays: NUM_RAYS });
     let tot1 = 0, tot2 = 0;
     for (let i = 0; i < c.length; i++) { tot1 += c[i]; }
@@ -444,7 +449,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
         return onAxis;
     }
     const base = runScene(null);
-    const flat = runScene({ x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 2500, ior: 1.0 });
+    const flat = runScene({ x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 2500, ior: 1.0 });
     check('IOR=1.0 lens is a flat window (no bending, matches baseline)',
         Math.abs(flat - base) / (base + 1) < 0.05,
         'ior-1.0 onAxis=' + flat + ' baseline=' + base);
@@ -459,7 +464,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     const LENS_X = 180, LENS_Y = 200, R = 60;
     function runLens(ior) {
         const wk = makeWorker(SEED);
-        const lens = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 1000, ior: ior };
+        const lens = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 1000, ior: ior };
         const tube = [
             makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
             makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
@@ -499,7 +504,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
     const LENS_X = 180, LENS_Y = 200, R = 60;
     const wk = makeWorker(SEED);
     // High IOR + strong curvature maximises the chance of steep exit angles.
-    const lens = { x0: LENS_X - R, y0: LENS_Y, x1: LENS_X + R, y1: LENS_Y, r: R, f: 2500, ior: 2.0 };
+    const lens = { x0: LENS_X, y0: LENS_Y - R, x1: LENS_X, y1: LENS_Y + R, r: R, f: 2500, ior: 2.0 };
     const tube = [
         makeSeg(0, 0, W - 1, 0, 0, 0, 0, 1.0),
         makeSeg(0, 0, 0, H - 1, 0, 0, 0, 1.0),
