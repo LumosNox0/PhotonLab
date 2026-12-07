@@ -291,6 +291,71 @@ class GardenUI
             @initMaterialSlider('#transmissiveSlider', 1.0),
         ]
 
+        # Light color picker: ANY color, hex input only. A plain text field
+        # accepting any #rrggbb value -- no native color widget, no swatches.
+        # On commit (change / Enter / blur) the hex is parsed to RGB [0,1] and
+        # the scene is re-traced, because the band decomposition depends on the
+        # color. Invalid hex is ignored (the field keeps its previous value).
+        do (input = $('#lightColorInput')) =>
+            # Hex -> RGB [0,1] for a valid #rrggbb (optional leading #).
+            @parseHexColor = (hex) ->
+                m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex).trim())
+                return null unless m
+                n = parseInt(m[1], 16)
+                return [
+                    ((n >> 16) & 255) / 255.0
+                    ((n >> 8) & 255) / 255.0
+                    (n & 255) / 255.0
+                ]
+
+            # RGB [0,1] -> canonical #rrggbb for display.
+            @rgbToHex = (rgb) ->
+                hex = '#'
+                for v in rgb
+                    hex += ('00' + Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16)).slice(-2)
+                return hex
+
+            @syncLightColorInput = =>
+                input.val(@rgbToHex(@renderer.lightColor))
+
+            @syncLightColorInput()
+
+            commitLightColor = =>
+                rgb = @parseHexColor(input.val())
+                return unless rgb
+                @undo.checkpoint()
+                @renderer.setLightColor(rgb)
+                @syncLightColorInput()
+
+            input.on 'change', commitLightColor
+            input.on 'keydown', (e) =>
+                # Enter commits the hex.
+                if e.keyCode == 13
+                    e.preventDefault()
+                    input.trigger('change')
+            # Keep clicks/drags on the field from bubbling to the ui-box (which
+            # would otherwise be treated as a button press).
+            input.on 'mousedown click', (e) -> e.stopPropagation()
+
+        # Dispersion toggle: gates chromatic splitting. ON = each spectral band
+        # refracts at its own wavelength-dependent IOR (a rainbow through
+        # lenses); OFF = all bands share the base IOR (light still bends, but
+        # does not split). Refraction/Snell's law is always active either way.
+        @syncDispersionButton = =>
+            btn = $('#dispersionButton')
+            if @renderer.dispersion
+                btn.removeClass('ui-inactive').addClass('ui-active')
+            else
+                btn.removeClass('ui-active').addClass('ui-inactive')
+
+        @syncDispersionButton()
+
+        $('#dispersionButton')
+            .click (e) =>
+                @undo.checkpoint()
+                @renderer.setDispersion(!@renderer.dispersion)
+                @syncDispersionButton()
+
         # Show existing segments when hovering over undo/redo/clear
         $('.show-segments-on-hover')
             .mouseenter (e) =>
@@ -316,6 +381,8 @@ class GardenUI
             .click (e) =>
                 @undo.undo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
+                @syncLightColorInput()
+                @syncDispersionButton()
                 @updateLink()
 
         $('#redoButton').button()
@@ -324,6 +391,8 @@ class GardenUI
             .click (e) =>
                 @undo.redo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
+                @syncLightColorInput()
+                @syncDispersionButton()
                 @updateLink()
 
         $('#pngButton').button()
@@ -358,6 +427,8 @@ class GardenUI
             try
                 @renderer.setStateBlob(atob(saved))
                 @setSliderValue(@exposureSlider, @renderer.exposure)
+                @syncLightColorInput()
+                @syncDispersionButton()
                 if @renderer.lenses.length
                     @syncCurvatureSlider(@renderer.lenses[0])
             catch

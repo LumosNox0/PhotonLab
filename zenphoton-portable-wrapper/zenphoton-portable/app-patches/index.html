@@ -183,6 +183,30 @@
             font-size: 11px;
         }
 
+        /* Light color hex input: a plain text field (no native color widget,
+           no swatches) accepting any #rrggbb value. Floated right inside its
+           ui-box; must be selectable/editable even though .ui-box disables
+           user-select, so the rules below re-enable text selection and stop
+           clicks from bubbling to the box. */
+        #lightColorInput {
+            float: right;
+            width: 72px;
+            margin: 0 0 0 6px;
+            background: #111;
+            border: 1px solid #444;
+            border-radius: 2px;
+            color: #fff;
+            font-family: 'Verdana', sans-serif;
+            font-size: 11px;
+            padding: 1px 3px;
+            text-align: center;
+            cursor: text;
+            -moz-user-select: text;
+            -khtml-user-select: text;
+            -webkit-user-select: text;
+            user-select: text;
+        }
+
         .glyph {
             float: left;
             width: 16px;
@@ -255,6 +279,9 @@
             <div class='ui-box' id='curvatureSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Curvature</div>
             <div class='sep'>•</div>
             <div class='ui-box' id='exposureSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Exposure</div>
+            <div class='sep'>•</div>
+            <div class='ui-box' id='lightColorBox'><span class='glyph'>●</span>Light<input type='text' id='lightColorInput' value='#ffffff' maxlength='7' spellcheck='false' autocomplete='off' /></div>
+            <div class='ui-box ui-inactive' id='dispersionButton'><span class='glyph'>🌈</span>Dispersion</div>
 
             <div id='colophon'>
                 <a target="_blank" href="http://scanlime.org/category/projects/zen-photon-garden/">blog</a>

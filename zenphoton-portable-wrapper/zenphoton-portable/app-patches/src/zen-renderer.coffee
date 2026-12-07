@@ -105,6 +105,14 @@ class Renderer
         @lightX = null
         @lightY = null
 
+        # Light source color (RGB in [0,1]) and the dispersion toggle.
+        # Default to white light with dispersion ON so the multi-band rainbow
+        # is visible through lenses on load. Dispersion OFF keeps a single
+        # shared IOR for all bands (light still refracts/bends, but does not
+        # split into a spectrum). Refraction/Snell's law is always active.
+        @lightColor = [1.0, 1.0, 1.0]
+        @dispersion = true
+
         @resize()
 
     browserSupported: ->
@@ -261,6 +269,8 @@ class Renderer
             lightX: @lightX
             lightY: @lightY
             exposure: @exposure
+            lightColor: @lightColor
+            dispersion: @dispersion
             segments: @walls.concat(@segments)
             lenses: @lenses
             cookie: @latestCookie
@@ -341,6 +351,21 @@ class Renderer
     setExposure: (e) ->
         @exposure = e
         @asyncRender()
+
+    setLightColor: (rgb) ->
+        # Set the light's RGB color (array of three floats in [0,1]). The band
+        # decomposition depends on the color, so the per-band histograms are
+        # invalid and must be rebuilt -- a full re-trace (clear) is required.
+        @lightColor = [rgb[0], rgb[1], rgb[2]]
+        @clear()
+
+    setDispersion: (enabled) ->
+        # Toggle chromatic splitting. With dispersion ON each spectral band
+        # refracts at its own wavelength-dependent IOR (a rainbow through
+        # lenses); OFF all bands share the base IOR (light still bends, color
+        # preserved). Either way the ray paths change, so re-trace.
+        @dispersion = enabled
+        @clear()
 
     toDataURL: (mime) ->
         # Return rendered image data
@@ -564,6 +589,8 @@ class Renderer
             (@cloneLens(l) for l in @lenses),
             @lightX,
             @lightY,
+            @lightColor,
+            @dispersion,
         ]
 
     cloneSegment: (s) ->
@@ -592,15 +619,23 @@ class Renderer
             @lenses,
             @lightX,
             @lightY,
+            @lightColor,
+            @dispersion,
         ] = record
+        # Backward-compat: older snapshots (5 elements) have no color/dispersion
+        # fields; default to white light with dispersion off.
+        @lightColor = [1.0, 1.0, 1.0] unless @lightColor
+        @dispersion = false unless @dispersion
         @clear()
 
     getStateBlob: ->
         bytes = []
-        # v3 adds per-lens material fields (diffuse/reflective/transmissive).
-        # v2 (per-segment IOR), v1 (lenses, no segment IOR) and v0 (segments
-        # only) are still decodable below.
-        formatVersion = 3
+        # v4 adds the light color (3 bytes RGB) and the dispersion toggle
+        # (1 byte) AFTER the lenses, so v0-v3 decoders (which stop after the
+        # lens block) still parse v4 blobs cleanly. v3 adds per-lens material
+        # fields; v2 (per-segment IOR), v1 (lenses, no segment IOR) and v0
+        # (segments only) are still decodable below.
+        formatVersion = 4
 
         push8 = (v) ->
             bytes.push(String.fromCharCode(v|0))
@@ -648,6 +683,13 @@ class Renderer
             push8F(lens.reflective or 0.0)
             push8F(lens.transmissive or 1.0)
 
+        # v4 trailing fields: light color (R, G, B as 8-bit [0,1]) and the
+        # dispersion toggle (0 = off, 1 = on).
+        push8F(@lightColor[0])
+        push8F(@lightColor[1])
+        push8F(@lightColor[2])
+        push8(@dispersion ? 1 : 0)
+
         return bytes.join('')
 
     setStateBlob: (s) ->
@@ -658,15 +700,22 @@ class Renderer
         return unless typeof s == 'string'
         return if s.length == 0
         formatVersion = s.charCodeAt(0)
-        return unless formatVersion == 0 or formatVersion == 1 or formatVersion == 2 or formatVersion == 3
+        return unless formatVersion == 0 or formatVersion == 1 or formatVersion == 2 or formatVersion == 3 or formatVersion == 4
         if formatVersion == 0
             @setStateBlobV0(s)
         else if formatVersion == 1
             @setStateBlobV1(s)
         else if formatVersion == 2
             @setStateBlobV2(s)
-        else
+        else if formatVersion == 3
             @setStateBlobV3(s)
+            # v0-v3 blobs have no light color / dispersion fields. Default to
+            # white light with dispersion off (faithful to the original
+            # grayscale, undispersed rendering).
+            @lightColor = [1.0, 1.0, 1.0]
+            @dispersion = false
+        else
+            @setStateBlobV4(s)
         @clear()
 
     decode16: (s, n) ->
@@ -875,4 +924,71 @@ class Renderer
                 reflective: lr
                 transmissive: lt
             })
+
+    setStateBlobV4: (s) ->
+        # v4 is v3 plus the trailing light color (3 bytes RGB) and dispersion
+        # toggle (1 byte), read after the lens block.
+        @width = @decode16 s, 1
+        @height = @decode16 s, 3
+        @lightX = @decode16 s, 5
+        @lightY = @decode16 s, 7
+        @exposure = @decode8F s, 9
+        numSegments = @decode16 s, 10
+
+        o = 12
+        @segments = []
+        while numSegments > 0
+            numSegments--
+
+            x0 = @decode16 s, o+0
+            y0 = @decode16 s, o+2
+            x1 = @decode16 s, o+4
+            y1 = @decode16 s, o+6
+            diffuse = @decode8F s, o+8
+            reflective = @decode8F s, o+9
+            transmissive = @decode8F s, o+10
+            ior = 1.0 + @decode8F s, o+11
+
+            o += 12
+            @segments.push(new Segment(
+                x0, y0, x1, y1, diffuse, reflective, transmissive, ior))
+
+        numLenses = @decode16 s, o
+        o += 2
+        @lenses = []
+        while numLenses > 0
+            numLenses--
+
+            x0 = @decode16 s, o+0
+            y0 = @decode16 s, o+2
+            x1 = @decode16 s, o+4
+            y1 = @decode16 s, o+6
+            r = @decode16 s, o+8
+            f = @decode16 s, o+10
+            ior = 1.0 + @decode8F s, o+12
+            ld = @decode8F s, o+13
+            lr = @decode8F s, o+14
+            lt = @decode8F s, o+15
+
+            o += 16
+            @lenses.push({
+                x0: x0
+                y0: y0
+                x1: x1
+                y1: y1
+                r: r
+                f: f
+                ior: ior
+                diffuse: ld
+                reflective: lr
+                transmissive: lt
+            })
+
+        # Trailing v4 fields: light color RGB + dispersion toggle.
+        @lightColor = [
+            @decode8F s, o+0
+            @decode8F s, o+1
+            @decode8F s, o+2
+        ]
+        @dispersion = s.charCodeAt(o + 3) != 0
 

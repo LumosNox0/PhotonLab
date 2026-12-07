@@ -34,6 +34,62 @@
 #   OTHER DEALINGS IN THE SOFTWARE.
 #
 
+# --- Multi-band spectral dispersion ---------------------------------------
+#
+# Light is traced as N independent spectral bands. Each band has a wavelength
+# (nm) and a display color. The light's RGB color decomposes into band
+# intensities via a PRODUCT scheme that exactly preserves the guardrail that
+# a color can only yield the spectral bands it actually contains:
+#
+#   red    = R            (needs red channel)
+#   orange = R            (needs red channel)
+#   yellow = R * G        (needs red AND green)
+#   green  = G            (needs green channel)
+#   cyan   = G * B        (needs green AND blue)
+#   blue   = B            (needs blue channel)
+#
+# A color with B=0 (e.g. yellow) yields cyan = G*B = 0 and blue = B = 0 --
+# it can never produce blue or cyan. White (1,1,1) yields all six bands.
+# This is exact, not approximate: the decomposition is a product, so any
+# missing primary zeros out every band that depends on it.
+
+BAND_WAVELENGTHS = [650, 610, 580, 530, 500, 460]  # red, orange, yellow, green, cyan, blue
+NUM_BANDS = BAND_WAVELENGTHS.length
+
+# Display color (RGB in [0,1]) for each band. Vivid spectral colors so the
+# dispersed rainbow is clearly visible. The no-dispersion sum is a warm
+# white (slightly red-heavy), which is physically reasonable for dispersed
+# white light through glass.
+BAND_COLORS = [
+    [1.0, 0.0, 0.0],   # red
+    [1.0, 0.4, 0.0],   # orange
+    [1.0, 1.0, 0.0],   # yellow
+    [0.0, 1.0, 0.0],   # green
+    [0.0, 1.0, 1.0],   # cyan
+    [0.0, 0.2, 1.0],   # blue
+]
+
+# Decomposition: which RGB channels a band requires (product). A band is
+# active (intensity > 0) only when all its required channels are > 0.
+# bandIndex -> [needsR, needsG, needsB]
+BAND_NEEDS = [
+    [true,  false, false],  # red:    R
+    [true,  false, false],  # orange: R
+    [true,  true,  false],  # yellow: R*G
+    [false, true,  false],  # green:  G
+    [false, true,  true ],  # cyan:   G*B
+    [false, false, true ],  # blue:   B
+]
+
+# Wavelength-dependent IOR perturbation for dispersion. Shorter wavelengths
+# (blue) refract more than longer (red). The offset is added to the base IOR
+# of each lens/line at every Snell site. When dispersion is off, all offsets
+# are zero and every band uses the same base IOR -- no rainbow, color
+# preserved through bending.
+DISPERSION_COEFF = 0.0003  # per nm; red(650)->0, blue(460)->0.0003*190=0.057
+LAMBDA_RED = 650            # reference wavelength: red gets zero offset
+
+
 lineLoop = (c, i, e, b, y, g, u, v) ->
     # Unrolled inner loop for line drawing algorithm.
     #
@@ -168,9 +224,44 @@ else
             return if j >= n
 
 
+renderLoopColor = (arrays, bands, d, b) ->
+    # Render a colored RGBA image from per-band histograms. Each pixel's color
+    # is the sum over active bands of (band display color * band intensity *
+    # band histogram count), scaled by the brightness factor b. Inactive bands
+    # (intensity 0) are skipped, so a color only contributes the spectral bands
+    # it actually contains. Alpha is always fully opaque.
+    i = 0
+    j = 0
+    nb = bands.length
+    n = 0
+    if arrays.length > 0
+        n = arrays[0].length
+    loop
+        r = 0
+        g = 0
+        bl = 0
+        for k in [0...nb]
+            band = bands[k]
+            v = arrays[k][j] * band.intensity * b
+            if v != 0
+                cr = band.color[0]
+                cg = band.color[1]
+                cb = band.color[2]
+                r += v * cr
+                g += v * cg
+                bl += v * cb
+        j++
+        d[i++] = r
+        d[i++] = g
+        d[i++] = bl
+        d[i++] = 0xFF
+        return if j >= n
+
+
 @trace = (msg) ->
-    # Raytracing loop! Traces a scene, passes back the histogram array afterward.
-    # Returns a buffer object.
+    # Raytracing loop! Traces a scene with multi-band spectral dispersion,
+    # passes back the per-band histogram arrays afterward. Returns an object
+    # {counts, bands, width, height}.
 
     width = msg.width
     height = msg.height
@@ -180,12 +271,82 @@ else
     lenses = msg.lenses or []
     numRays = msg.numRays
 
-    counts = new Uint32Array(width * height)
-
     sqrt = Math.sqrt
     random = Math.random
     sin = Math.sin
     cos = Math.cos
+
+    ################################################################
+    # Multi-band spectral dispersion setup
+    #
+    # Decompose the light's RGB color into per-band intensities using the
+    # PRODUCT scheme documented above (BAND_NEEDS). A band is active only
+    # when all its required primaries are present, so a color can never
+    # yield a spectral band it does not contain (yellow -> no blue/cyan;
+    # white -> all six bands; pure red -> red+orange only).
+
+    lightColor = msg.lightColor or [1.0, 1.0, 1.0]
+    dispersion = msg.dispersion
+
+    lr = lightColor[0] or 0.0
+    lg = lightColor[1] or 0.0
+    lb = lightColor[2] or 0.0
+    if lr < 0
+        lr = 0
+    else if lr > 1
+        lr = 1
+    if lg < 0
+        lg = 0
+    else if lg > 1
+        lg = 1
+    if lb < 0
+        lb = 0
+    else if lb > 1
+        lb = 1
+
+    activeBands = []
+    if dispersion
+        # Dispersion ON: decompose the light color into spectral bands (product
+        # scheme). Each band is traced independently and refracts at its own
+        # wavelength-dependent IOR, so the bands spread into a rainbow through
+        # refractive surfaces. A color only yields the bands it contains.
+        for k in [0...NUM_BANDS]
+            needs = BAND_NEEDS[k]
+            intensity = 1.0
+            if needs[0]
+                intensity *= lr
+            if needs[1]
+                intensity *= lg
+            if needs[2]
+                intensity *= lb
+            if intensity <= 0
+                continue
+            # Shorter wavelengths (blue) get a larger IOR offset and refract
+            # more than longer (red).
+            offset = DISPERSION_COEFF * (LAMBDA_RED - BAND_WAVELENGTHS[k])
+            activeBands.push({
+                idx: k,
+                intensity: intensity,
+                offset: offset,
+                color: BAND_COLORS[k],
+                counts: new Uint32Array(width * height),
+            })
+    else
+        # Dispersion OFF: a single band whose display color IS the light color,
+        # with no IOR offset. One path is traced (shared base IOR) and colored
+        # by the light color, so light still refracts/bends but does not split
+        # into a spectrum -- the chosen color is preserved exactly.
+        activeBands.push({
+            idx: 0,
+            intensity: 1.0,
+            offset: 0.0,
+            color: [lr, lg, lb],
+            counts: new Uint32Array(width * height),
+        })
+
+    if activeBands.length == 0
+        # Black light: nothing to trace. Return empty band set.
+        return {counts: [], bands: [], width: width, height: height}
 
     ################################################################
     # Prepare scene
@@ -336,25 +497,22 @@ else
             lens._backCx = -cxF
             lens._rimX = et / 2.0
 
-    while numRays--
-
-        ################################################################
-        # Start a new ray, at the light source
-
-        t = random() * 6.283185307179586
-        rayOriginX = lightX
-        rayOriginY = lightY
-        rayDirX = sin(t)
-        rayDirY = cos(t)
+    # Per-band ray tracer. All bands share the same emitted ray (direction +
+    # origin): dispersion only separates wavelengths at refractive surfaces,
+    # never in free space. Each band refracts at its own wavelength-dependent
+    # IOR (base + bandOffset) and accumulates hits into its own histogram
+    # (bandCounts), so the final image is a sum of colored per-band images.
+    traceBand = (dirX, dirY, origX, origY, bandOffset, bandCounts) ->
+        rayDirX = dirX
+        rayDirY = dirY
+        rayOriginX = origX
+        rayOriginY = origY
         lastSeg = null
         insideLens = null
         lensNormalX = 0
         lensNormalY = 0
         lensLocalX = 0
         lensLocalY = 0
-
-        ################################################################
-        # Cast until the ray is absorbed or we hit our bounce limit
 
         bounces = 1000
         while bounces--
@@ -565,8 +723,8 @@ else
             xpxl1 = xend + 1
             ypxl1 = yend|0
             i = hX * xend + hY * ypxl1
-            counts[i] += xgap * (1 - yend + ypxl1)
-            counts[i + hY] += xgap * (yend - ypxl1)
+            bandCounts[i] += xgap * (1 - yend + ypxl1)
+            bandCounts[i + hY] += xgap * (yend - ypxl1)
             intery = yend + gradient
 
             # Second endpoint
@@ -576,10 +734,10 @@ else
             xgap = br * (x15 - xpxl2)
             ypxl2 = yend|0
             i = hX * xpxl2 + hY * ypxl2
-            counts[i] += xgap * (1 - yend + ypxl2)
-            counts[i + hY] += xgap * (yend - ypxl2)
+            bandCounts[i] += xgap * (1 - yend + ypxl2)
+            bandCounts[i + hY] += xgap * (yend - ypxl2)
 
-            lineLoop(counts, hX * xpxl1, hX * xpxl2, br, intery, gradient, hX, hY)
+            lineLoop(bandCounts, hX * xpxl1, hX * xpxl2, br, intery, gradient, hX, hY)
 
             ################################################################
             # What happens to the ray now?
@@ -642,7 +800,7 @@ else
                             nx = -nx; ny = -ny
                             dot = -dot
                         cosI = -dot
-                        eta = 1.0 / lens.ior
+                        eta = 1.0 / (lens.ior + bandOffset)
                         sin2T = eta*eta * (1.0 - cosI*cosI)
                         if sin2T > 1.0
                             # Guard: reflect (cannot happen entering, but keep
@@ -681,7 +839,7 @@ else
                     nx = -nx; ny = -ny
                     dot = -dot
                 cosI = -dot
-                eta = lens.ior / 1.0
+                eta = (lens.ior + bandOffset) / 1.0
                 sin2T = eta*eta * (1.0 - cosI*cosI)
                 if sin2T > 1.0
                     # Total internal reflection: bounce back into the glass.
@@ -729,7 +887,7 @@ else
                 # IOR is irrelevant (the ray is instead reflected or absorbed).
                 #
                 # NOTE: this is a ONE-SIDED optical interface model (air ->
-                # glass), not a material slab. eta = 1.0 / ior is applied on
+                # glass), not a material slab. eta = 1.0 / (ior + bandOffset) is applied on
                 # every transmissive crossing, regardless of which side the ray
                 # approaches from. The ray's medium is not tracked, so a ray
                 # that crosses the same refractive line a second time (from the
@@ -752,7 +910,7 @@ else
                         yn = -yn
                         dot = -dot
                     cosI = -dot
-                    eta = 1.0 / ior
+                    eta = 1.0 / (ior + bandOffset)
                     sin2T = eta * eta * (1.0 - cosI * cosI)
                     if sin2T > 1.0
                         # Total internal reflection: bounce back off the line.
@@ -772,51 +930,83 @@ else
                 # Absorbed
                 break
 
-    return counts
+        return
 
+    while numRays--
+        t = random() * 6.283185307179586
+        rayOriginX = lightX
+        rayOriginY = lightY
+        rayDirX = sin(t)
+        rayDirY = cos(t)
+
+        for band in activeBands
+            traceBand(rayDirX, rayDirY, rayOriginX, rayOriginY, band.offset, band.counts)
+
+    return {
+        counts: (band.counts for band in activeBands),
+        bands: activeBands,
+        width: width,
+        height: height,
+    }
 
 @job_trace = (msg) ->
-    # Trace rays, and send back the buffer.
+    # Trace rays, and send back the per-band histogram buffers.
 
     c = @trace(msg)
+    transfer = (band.buffer for band in c.counts)
     @postMessage({
         'job': msg.job,
         'cookie': msg.cookie,
         'numRays': msg.numRays,
-        'counts': c.buffer,
-    }, [c.buffer])
+        'counts': transfer,
+        'bands': c.bands,
+        'width': c.width,
+        'height': c.height,
+    }, transfer)
 
 
 @job_accumulate = (msg) ->
-    # Accumulate samples from another thread's raytracing. No response.
+    # Accumulate per-band samples from another thread's raytracing. No response.
 
-    src = new Uint32Array(msg.counts)
+    srcs = msg.counts
 
     if msg.cookie > @cookie
-        # Newer cookie; start over
+        # Newer cookie; start over. Rebuild the per-band accumulators from
+        # the incoming band buffers and remember the band metadata + size.
 
-        @accumulator = src
+        @accumulator = (new Uint32Array(b) for b in srcs)
+        @bandInfo = msg.bands
+        @width = msg.width or @width
+        @height = msg.height or @height
         @raysTraced = msg.numRays
         @cookie = msg.cookie
 
     else if msg.cookie == @cookie
-        # Accumulator matches.
+        # Accumulator matches; accumulate each band.
         # Use our saturation-robust accumulator loop only if enough rays
         # have been cast such that saturation is a concern.
 
         @raysTraced += msg.numRays
         if @raysTraced >= 0xffffff
-            accumLoopSat(src, @accumulator)
+            for k in [0...@accumulator.length]
+                accumLoopSat(new Uint32Array(srcs[k]), @accumulator[k])
         else
-            accumLoop(src, @accumulator)
+            for k in [0...@accumulator.length]
+                accumLoop(new Uint32Array(srcs[k]), @accumulator[k])
 
 
 @job_render = (msg) ->
-    # Using the current accumulator state, render an RGBA image.
+    # Using the current per-band accumulator state, render a colored RGBA
+    # image by summing each band's histogram multiplied by its color.
 
-    pix = new Uint8ClampedArray(4 * @accumulator.length)
+    n = 0
+    if @accumulator.length > 0
+        n = @accumulator[0].length
+    else
+        n = ((@width or 0) * (@height or 0))
+    pix = new Uint8ClampedArray(4 * n)
     br = Math.exp(1 + 10 * msg.exposure) / @raysTraced
-    renderLoop(@accumulator, pix, br)
+    renderLoopColor(@accumulator, @bandInfo or [], pix, br)
 
     @postMessage({
         'job': msg.job,
@@ -827,12 +1017,16 @@ else
 
 
 @job_firstTrace = (msg) ->
-    # Trace rays, replace the entire accumulator buffer with the new counts,
+    # Trace rays, replace the entire per-band accumulator with the new counts,
     # and return a rendered image. This is the fastest way to initialize the
     # accumulator with data from a modified scene, so this is what we use during
     # interactive rendering.
 
-    @accumulator = @trace(msg)
+    c = @trace(msg)
+    @accumulator = c.counts
+    @bandInfo = c.bands
+    @width = c.width
+    @height = c.height
     @raysTraced = msg.numRays
     @cookie = msg.cookie
     @job_render(msg)
