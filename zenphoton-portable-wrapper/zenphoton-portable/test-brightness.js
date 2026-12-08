@@ -1,8 +1,8 @@
 // Integration test: replicate the EXACT render pipeline (firstTrace ->
 // renderLoopColor with br = exp(1+10*exposure)/raysTraced) and compare
 // dispersion ON vs OFF for total luminance and color. This is what the user
-// actually sees, including the brightness normalization and the ray-count
-// multiplier.
+// actually sees, including the brightness normalization that keeps ON and OFF
+// comparably bright regardless of how many rays are cast.
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -101,17 +101,19 @@ for (const tc of colors) {
         'on=' + on.total + ' off=' + off.total + ' ratio=' + ratio.toFixed(4));
 }
 
-// ---- Brightness: ON vs OFF, WITH Fix-3 multiplier (ON casts bandCount x) ----
+// ---- Brightness: luminance normalization conserves brightness regardless
+// of ray count. This is the property that makes it safe for the renderer to
+// NOT multiply numRays by the band count: the worker normalizes total
+// luminance, so casting more or fewer rays changes density, not brightness.
+// (The removed Fix-3 multiplier inflated ON's ray count; the normalization
+// keeps ON/OFF comparably bright even when ray counts differ.)
 for (const tc of colors) {
     const wkOn = makeWorker(999);
     const wkOff = makeWorker(999);
-    // ON casts 6x rays (white) / 2x (red) per the renderer's bandCount()
-    const onRays = baseRays * 6; // white -> 6 bands
-    const offRays = baseRays;
-    const on = lum(renderOnce(wkOn, scene(tc.c, true, onRays)));
-    const off = lum(renderOnce(wkOff, scene(tc.c, false, offRays)));
+    const on = lum(renderOnce(wkOn, scene(tc.c, true, baseRays * 6)));
+    const off = lum(renderOnce(wkOff, scene(tc.c, false, baseRays)));
     const ratio = on.total / off.total;
-    check('brightness ' + tc.name + ' ON~OFF (with multiplier)', Math.abs(ratio - 1) < 0.05,
+    check('brightness ' + tc.name + ' ON~OFF (ray counts differ, normalized)', Math.abs(ratio - 1) < 0.05,
         'on=' + on.total + ' off=' + off.total + ' ratio=' + ratio.toFixed(4));
 }
 
