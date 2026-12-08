@@ -436,14 +436,14 @@ class Renderer
     drawLensBody: (lens, opts = {}) ->
         # Draw the lens as a clear-glass body with no border and no material
         # color (the material is shown by the light, not by color). The shape
-        # encodes the curvature / focal length so it is readable at a glance.
+        # encodes the curvature (signed sag) so it is readable at a glance.
         #
         # The lens is a body with two spherical surfaces ALONG the optical
         # axis: a front (entry) surface and a back (exit) surface. The
         # aperture (diameter) is PERPENDICULAR to the axis. Light traveling
         # along the axis refracts through both surfaces via Snell's law; the
-        # curved surfaces + IOR determine the focal length. The optical axis
-        # is PERPENDICULAR to the drag; the aperture lies ALONG the drag.
+        # surface sag + IOR determine the lens's optical power. The optical
+        # axis is PERPENDICULAR to the drag; the aperture lies ALONG the drag.
         #
         #   Convex (f >= 0): the two surfaces meet at the rim (x=0, y=±a) and
         #     bulge outward along the axis -- thick in the middle. Front surface
@@ -479,18 +479,17 @@ class Renderer
         # Aperture half-width: the lens is ~L wide (along the drag, i.e.
         # along the aperture), with r as a minimum fallback. Sag tt
         # (half-thickness along the optical axis) grows with |f|, capped at
-        # the aperture a (a hemisphere). A minimum sag ttFloor keeps the
-        # circle math well-defined at f~0 (flat lens): the surfaces are
-        # essentially flat planes.
+        # the aperture a (a hemisphere). When tt is below the flat threshold
+        # the lens is drawn as a flat slab (two parallel planes, zero optical
+        # power) -- matching the ray tracer, which treats these as planes
+        # rather than near-zero-radius arcs (the circle math is unreliable as
+        # tt -> 0). f=0 is exactly flat.
         a = Math.max(L * 0.5, r)
         tt = a * Math.min(1.0, Math.abs(f) / 2500.0)
         if tt > a
             tt = a
-        ttFloor = 0.5
-        if tt < ttFloor
-            ttEff = ttFloor
-        else
-            ttEff = tt
+        flatThreshold = 0.5
+        isFlat = tt < flatThreshold
 
         ctx.save()
         ctx.translate(cx, cy)
@@ -502,10 +501,15 @@ class Renderer
         else
             ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'
         ctx.beginPath()
-        if f >= 0
-            @_drawConvexLens ctx, a, ttEff
+        if isFlat
+            # Flat slab: a thin rectangle centred on the optical axis, spanning
+            # the aperture |y| <= a and half-thickness h along the axis.
+            h = flatThreshold
+            ctx.rect(-h, -a, 2.0*h, 2.0*a)
+        else if f >= 0
+            @_drawConvexLens ctx, a, tt
         else
-            @_drawConcaveLens ctx, a, ttEff
+            @_drawConcaveLens ctx, a, tt
         if opts.stroke
             ctx.stroke()
         else
@@ -679,7 +683,8 @@ class Renderer
             push8F(s.ior - 1.0)
 
         # Lenses: drag endpoints (x0,y0,x1,y1), radius (half-thickness,
-        # unsigned), signed focal length f, ior (encoded as ior-1 so it fits
+        # unsigned), signed curvature f (sag, not focal length; larger |f|
+        # -> more sag -> stronger power), ior (encoded as ior-1 so it fits
         # the 8-bit [0,1] float), and the lens's own material
         # (diffuse/reflective/transmissive). 16 bytes per lens.
         push16(@lenses.length)
@@ -879,8 +884,9 @@ class Renderer
             })
 
     setStateBlobV3: (s) ->
-        # v3 stores lenses as drag endpoints + radius + focal length + ior +
-        # material (16 bytes per lens); segments use the v2 12-byte layout.
+        # v3 stores lenses as drag endpoints + radius + signed curvature f
+        # (sag, not focal length) + ior + material (16 bytes per lens);
+        # segments use the v2 12-byte layout.
         @width = @decode16 s, 1
         @height = @decode16 s, 3
         @lightX = @decode16 s, 5

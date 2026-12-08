@@ -350,24 +350,31 @@ renderLoopColor = (arrays, bands, d, b) ->
         })
 
     if dispersion
-        # Normalize band intensities so the total rendered LUMINANCE (sum of
-        # RGB) matches the undispersed light color. With dispersion OFF a single
-        # band renders at intensity 1.0 colored by the light, giving luminance
-        # lr+lg+lb. The ON bands sum to sum(intensity * bandLum); scaling each
-        # band by (lr+lg+lb) / that sum makes ON and OFF comparably bright, so
-        # toggling dispersion off keeps the chosen color instead of going dim
-        # or washed out. (Normalizing by the raw intensity-sum would not match,
-        # because the vivid spectral band colors have a different luminance
-        # sum than the light color.)
-        onLum = 0.0
+        # Normalize band colors so the aggregate (undisplaced) rendered color
+        # matches the light's RGB channel-for-channel, not just its total
+        # luminance. Each channel c is scaled independently:
+        #   scale_c = lightColor[c] / sum(intensity * bandColor[c])
+        # so the sum over active bands of (intensity * bandColor[c] * scale_c)
+        # equals lightColor[c]. This preserves the chosen color exactly (before
+        # display clipping), whereas a single scalar luminance normalization
+        # only matches R+G+B and lets the channel balance drift (e.g. pure red
+        # reconstructed to an orange tint because the orange band carried a
+        # green component). Band hues are preserved; only per-channel
+        # magnitudes are adjusted.
+        sumR = 0.0
+        sumG = 0.0
+        sumB = 0.0
         for band in activeBands
-            bandLum = band.color[0] + band.color[1] + band.color[2]
-            onLum += band.intensity * bandLum
-        offLum = lr + lg + lb
-        if onLum > 0.0 and offLum > 0.0
-            scale = offLum / onLum
-            for band in activeBands
-                band.intensity *= scale
+            sumR += band.intensity * band.color[0]
+            sumG += band.intensity * band.color[1]
+            sumB += band.intensity * band.color[2]
+        scaleR = if sumR > 0.0 then lr / sumR else 1.0
+        scaleG = if sumG > 0.0 then lg / sumG else 1.0
+        scaleB = if sumB > 0.0 then lb / sumB else 1.0
+        for band in activeBands
+            band.color[0] *= scaleR
+            band.color[1] *= scaleG
+            band.color[2] *= scaleB
 
     if activeBands.length == 0
         # Black light: nothing to trace. Return empty band set.
@@ -454,9 +461,9 @@ renderLoopColor = (arrays, bands, d, b) ->
         # lies ALONG the drag; the optical axis (and the thickness) is
         # PERPENDICULAR to the aperture. Light traveling along the axis hits
         # the front surface (entry), refracts into the glass via Snell's law,
-        # and exits through the back surface. The shape + IOR determine the
-        # focal length; there is NO separate lens physics -- the curved
-        # surfaces and Snell's law do the focusing.
+        # and exits through the back surface. The surface shape (sag) + IOR
+        # determine the lens's optical power; there is NO separate lens
+        # physics -- the curved surfaces and Snell's law do the bending.
         #
         # Aperture half-width a: the lens is ~L wide (along the drag, i.e.
         # along the aperture), so the drag length is the lens's diameter (r is
@@ -492,25 +499,39 @@ renderLoopColor = (arrays, bands, d, b) ->
         # its circle centre is in the air (cxF < 0). Back is the mirror.
         # Front arc is the part with x >= -et/2.
         #
-        # A minimum sag ttFloor keeps the circle math well-defined even at
-        # f~0 (flat lens): R and c0 grow very large, so the arc is essentially
-        # a flat plane -- axis-parallel light passes straight through (no
-        # optical power), the flat-window behaviour.
-        ttFloor = 0.5
-        if tt < ttFloor
-            ttEff = ttFloor
-        else
-            ttEff = tt
-        if lens._convex
-            R = (a*a + ttEff*ttEff) / (2.0 * ttEff)
-            c0 = (a*a - ttEff*ttEff) / (2.0 * ttEff)
+        # A lens with sag tt below FLAT_TT is treated as flat: the curved-
+        # surface circle math (R, c0 ~ a^2/(2tt)) becomes numerically unreliable
+        # as tt -> 0 (the quadratic intersection roots suffer catastrophic
+        # cancellation), and a nearly flat lens has negligible optical power
+        # anyway. f=0 (tt=0) is exactly flat: two parallel planes with zero
+        # optical power, so axis-parallel light passes straight through. Near-
+        # zero tt uses the same plane approximation for numerical stability.
+        lens._flat = tt < 0.5
+        if lens._flat
+            # Flat slab: front plane at x = -h, back at x = +h (local). The
+            # two planes are parallel, so entry/exit refraction cancels
+            # direction-wise -- zero optical power. h is a small half-thickness
+            # (optically irrelevant; it only separates the entry/exit surfaces
+            # so the ray tracer sees two distinct hits).
+            h = 0.5
+            lens._flatH = h
+            lens._frontX = -h
+            lens._backX = h
+            lens._R = 0.0
+            lens._frontCx = 0.0
+            lens._backCx = 0.0
+            lens._rimX = 0.0
+            lens._edgeT = 1.0
+        else if lens._convex
+            R = (a*a + tt*tt) / (2.0 * tt)
+            c0 = (a*a - tt*tt) / (2.0 * tt)
             lens._R = R
             lens._frontCx = c0
             lens._backCx = -c0
             lens._rimX = 0
         else
             ct = Math.max(1.0, a * 0.05)
-            et = 2.0 * ttEff + ct
+            et = 2.0 * tt + ct
             lens._edgeT = et
             # Front surface circle through (-et/2, a), (-et/2, -a), (-ct/2, 0).
             # Centre (cxF, 0): (cxF+ct/2)^2 = (cxF+et/2)^2 + a^2.
@@ -534,6 +555,7 @@ renderLoopColor = (arrays, bands, d, b) ->
         rayOriginY = origY
         lastSeg = null
         insideLens = null
+        currentMedium = 1.0   # refractive index of the medium the ray travels through
         lensNormalX = 0
         lensNormalY = 0
         lensLocalX = 0
@@ -625,6 +647,39 @@ renderLoopColor = (arrays, bands, d, b) ->
                     { cx: lens._backCx, cy: 0, isFront: false }
                 ]
                 for surf in surfaces
+                    if lens._flat
+                        # Flat slab: the surface is a plane at local x = ±h
+                        # (front -h, back +h). Intersect the ray with the
+                        # vertical plane x = surfX; the hit is valid only if
+                        # |py| <= _a (within the aperture). The plane's outward
+                        # normal is (-1,0) for the front, (+1,0) for the back.
+                        surfX = if surf.isFront then lens._frontX else lens._backX
+                        if Math.abs(dx) < 1e-12
+                            continue
+                        t = (surfX - ox) / dx
+                        if t <= 1e-6 or t >= closestLensDist
+                            continue
+                        px = ox + t*dx; py = oy + t*dy
+                        if py > lens._a or py < -lens._a
+                            continue
+                        # Plane outward normal (local): front (-1,0), back (+1,0).
+                        nx = if surf.isFront then -1.0 else 1.0
+                        ny = 0.0
+                        # Transform the normal back to world coordinates.
+                        wnx = nx*lens._cos - ny*lens._sin
+                        wny = nx*lens._sin + ny*lens._cos
+                        if rayDirX*wnx + rayDirY*wny < 0
+                            lensIsEntry = true
+                        else
+                            lensIsEntry = false
+                        closestLensDist = t
+                        closestLens = lens
+                        lensNormalX = wnx
+                        lensNormalY = wny
+                        lensLocalX = px
+                        lensLocalY = py
+                        continue
+
                     ocx = ox - surf.cx; ocy = oy - surf.cy; cr = lens._R
                     b = ocx*dx + ocy*dy
                     c = ocx*ocx + ocy*ocy - cr*cr
@@ -676,6 +731,44 @@ renderLoopColor = (arrays, bands, d, b) ->
                             lensNormalY = wny
                             lensLocalX = px
                             lensLocalY = py
+
+                # Concave lens rim caps: the two flat vertical edges at
+                # x = ±_rimX (local), spanning the aperture |y| <= _a. These
+                # are the edge-thickness boundaries drawn by the renderer; a
+                # ray can enter or exit the glass through them. (Convex lenses
+                # have rimX=0, so the two caps coincide at the rim point and
+                # are skipped. Flat lenses are planes and have no caps.)
+                if !lens._flat and !lens._convex
+                    caps = [
+                        { capX: -lens._rimX, isFront: true },
+                        { capX:  lens._rimX, isFront: false }
+                    ]
+                    for cap in caps
+                        if Math.abs(dx) < 1e-12
+                            continue
+                        t = (cap.capX - ox) / dx
+                        if t <= 1e-6 or t >= closestLensDist
+                            continue
+                        px = ox + t*dx; py = oy + t*dy
+                        if py > lens._a or py < -lens._a
+                            continue
+                        # The cap is a vertical plane; its outward normal is
+                        # (-1,0) for the front cap (x=-rimX), (+1,0) for the
+                        # back cap (x=+rimX).
+                        nx = if cap.isFront then -1.0 else 1.0
+                        ny = 0.0
+                        wnx = nx*lens._cos - ny*lens._sin
+                        wny = nx*lens._sin + ny*lens._cos
+                        if rayDirX*wnx + rayDirY*wny < 0
+                            lensIsEntry = true
+                        else
+                            lensIsEntry = false
+                        closestLensDist = t
+                        closestLens = lens
+                        lensNormalX = wnx
+                        lensNormalY = wny
+                        lensLocalX = px
+                        lensLocalY = py
 
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)
@@ -772,9 +865,10 @@ renderLoopColor = (arrays, bands, d, b) ->
                 # exactly like a line. When a ray hits the lens surface we roll
                 # that material to decide what happens: scatter (diffuse),
                 # mirror (reflective), or transmit through the glass (transmissive).
-                # Only transmissive rays enter the glass; the thin-lens bending
-                # kick is applied as they leave. A fully reflective lens is
-                # therefore a mirror; a fully transmissive lens is plain glass.
+                # Only transmissive rays enter the glass; they are refracted by
+                # Snell's law at BOTH the entry and exit surfaces (not a thin-lens
+                # bending kick). A fully reflective lens is therefore a mirror; a
+                # fully transmissive lens is plain curved glass.
                 lens = closestLens
                 if lensIsEntry
                     # Hitting the outer surface. Roll the lens material.
@@ -809,7 +903,7 @@ renderLoopColor = (arrays, bands, d, b) ->
                         # surface normal (precomputed during intersection) and the
                         # lens IOR do the bending. There is no separate lens
                         # physics: the curved surface shape + IOR determine the
-                        # focal length, and the light does the rest.
+                        # optical power, and the light does the rest.
                         #
                         # Entry: the ray is in air (n1 = 1.0) and enters glass
                         # (n2 = lens.ior), so eta = n1/n2 = 1.0 / ior. The
@@ -841,6 +935,7 @@ renderLoopColor = (arrays, bands, d, b) ->
                             rayDirX /= mag
                             rayDirY /= mag
                         insideLens = lens
+                        currentMedium = lens.ior + bandOffset
                         rayOriginX = intX
                         rayOriginY = intY
                         continue
@@ -881,6 +976,7 @@ renderLoopColor = (arrays, bands, d, b) ->
                         rayDirX /= mag
                         rayDirY /= mag
                     insideLens = null
+                    currentMedium = 1.0
                 rayOriginX = intX
                 rayOriginY = intY
                 continue
@@ -911,21 +1007,18 @@ renderLoopColor = (arrays, bands, d, b) ->
                 # with no transmissive value never reaches this branch, so its
                 # IOR is irrelevant (the ray is instead reflected or absorbed).
                 #
-                # NOTE: this is a ONE-SIDED optical interface model (air ->
-                # glass), not a material slab. eta = 1.0 / (ior + bandOffset) is applied on
-                # every transmissive crossing, regardless of which side the ray
-                # approaches from. The ray's medium is not tracked, so a ray
-                # that crosses the same refractive line a second time (from the
-                # other side) is refracted as air -> glass again rather than
-                # glass -> air. Full slab refraction and total internal
-                # reflection are therefore NOT modeled: TIR requires a
-                # high-index -> low-index transition, but lines with ior 1.0
-                # are skipped (no bending), so no crossing ever goes from a
-                # higher index to a lower one. This is a deliberate toy
-                # simplification; the lens path (a separate heuristic thin-lens
-                # kick) is likewise not full surface Snell refraction.
+                # The ray's current medium is tracked (currentMedium, starting
+                # at 1.0 for air). At each transmissive crossing the segment's
+                # IOR is n2 and the ray's current medium is n1, so the
+                # interface is RECIPROCAL: entering glass (air->glass) and
+                # exiting glass (glass->air) use the correct n1/n2 ratio. This
+                # makes transmissive segments proper two-sided material
+                # interfaces -- a glass slab (two lines with the same IOR)
+                # refracts correctly at both surfaces, and total internal
+                # reflection is modeled at glass->air transitions (n1 > n2).
                 ior = closestSeg.ior
-                if ior != 1.0
+                n2 = ior + bandOffset
+                if n2 != currentMedium
                     xn = closestSeg.xn
                     yn = closestSeg.yn
                     # Make sure the normal faces against the incoming ray.
@@ -935,17 +1028,22 @@ renderLoopColor = (arrays, bands, d, b) ->
                         yn = -yn
                         dot = -dot
                     cosI = -dot
-                    eta = 1.0 / (ior + bandOffset)
+                    n1 = currentMedium
+                    eta = n1 / n2
                     sin2T = eta * eta * (1.0 - cosI * cosI)
                     if sin2T > 1.0
                         # Total internal reflection: bounce back off the line.
+                        # The ray stays in the current medium.
                         rayDirX -= 2 * dot * xn
                         rayDirY -= 2 * dot * yn
                     else
                         cosT = sqrt(1.0 - sin2T)
                         rayDirX = eta * rayDirX + (eta * cosI - cosT) * xn
                         rayDirY = eta * rayDirY + (eta * cosI - cosT) * yn
-                    # Renormalize (refraction preserves length; guard float error).
+                        # The ray has crossed into the segment's medium.
+                        currentMedium = n2
+                    # Renormalize (refraction/reflection preserve length; guard
+                    # float error).
                     mag = sqrt(rayDirX*rayDirX + rayDirY*rayDirY)
                     if mag > 0
                         rayDirX /= mag
