@@ -1,7 +1,9 @@
 // Verification for the three fixes:
 //   Fix 1: dispersion ON luminance matches OFF (color not "turned off").
-//   Fix 3: each ray traces bandCount bands, so the renderer's numRays*bandCount
-//          multiplier restores the original ray density / fill-in.
+//   Fix 3: each ray traces bandCount bands (per-ray work scales with band
+//          count), and the worker normalizes luminance so the renderer does
+//           NOT need to multiply numRays by bandCount. Multiplying would make
+//           each batch bandCount^2 x the work and stall progressive fill-in.
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -113,8 +115,10 @@ for (const tc of cases) {
 
 // ---- Fix 3: per-ray work scales by band count ----
 // Each ray traces one path per active band, so the total histogram mass for
-// dispersion ON should be ~bandCount x the OFF single-band mass (same numRays).
-// This is what makes multiplying numRays by bandCount restore density.
+// dispersion ON is ~bandCount x the OFF single-band mass (same numRays).
+// This per-ray work scaling is why the worker's luminance normalization is
+// essential: it keeps ON and OFF comparably bright WITHOUT the renderer
+// multiplying numRays by bandCount (which would stall fill-in).
 {
     const wk = makeWorker(12345);
     const on = wk.trace(scene([1, 1, 1], true));      // white -> 6 bands
