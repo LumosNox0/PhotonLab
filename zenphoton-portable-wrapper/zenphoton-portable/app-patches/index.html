@@ -183,15 +183,28 @@
             font-size: 11px;
         }
 
-        /* Light color hex input: a plain text field (no native color widget,
-           no swatches) accepting any #rrggbb value. Floated right inside its
-           ui-box; must be selectable/editable even though .ui-box disables
-           user-select, so the rules below re-enable text selection and stop
-           clicks from bubbling to the box. */
+        /* Light color controls: a native color picker (GUI swatch) and a hex
+           text field, side by side, both accepting any #rrggbb value and kept
+           in sync. Floated right inside the ui-box; must remain selectable/
+           editable even though .ui-box disables user-select, so the rules
+           below re-enable text selection and stop clicks from bubbling to the
+           box. The picker sits left of the hex field (both float right, so the
+           later-in-source hex field lands on the right). */
+        #lightColorPicker {
+            float: right;
+            width: 26px;
+            height: 18px;
+            margin: 0 0 0 4px;
+            padding: 0;
+            border: 1px solid #444;
+            border-radius: 2px;
+            background: #111;
+            cursor: pointer;
+        }
         #lightColorInput {
             float: right;
             width: 72px;
-            margin: 0 0 0 6px;
+            margin: 0 0 0 4px;
             background: #111;
             border: 1px solid #444;
             border-radius: 2px;
@@ -280,7 +293,7 @@
             <div class='sep'>•</div>
             <div class='ui-box' id='exposureSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Exposure</div>
             <div class='sep'>•</div>
-            <div class='ui-box' id='lightColorBox'><span class='glyph'>●</span>Light<input type='text' id='lightColorInput' value='#ffffff' maxlength='7' spellcheck='false' autocomplete='off' /></div>
+            <div class='ui-box' id='lightColorBox'>Light<input type='color' id='lightColorPicker' value='#ffffff' /><input type='text' id='lightColorInput' value='#ffffff' maxlength='7' spellcheck='false' autocomplete='off' /></div>
             <div class='ui-box ui-inactive' id='dispersionButton'><span class='glyph'>🌈</span>Dispersion</div>
 
             <div id='colophon'>

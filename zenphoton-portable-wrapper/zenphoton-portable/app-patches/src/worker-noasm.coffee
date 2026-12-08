@@ -344,6 +344,26 @@ renderLoopColor = (arrays, bands, d, b) ->
             counts: new Uint32Array(width * height),
         })
 
+    if dispersion
+        # Normalize band intensities so the total rendered LUMINANCE (sum of
+        # RGB) matches the undispersed light color. With dispersion OFF a single
+        # band renders at intensity 1.0 colored by the light, giving luminance
+        # lr+lg+lb. The ON bands sum to sum(intensity * bandLum); scaling each
+        # band by (lr+lg+lb) / that sum makes ON and OFF comparably bright, so
+        # toggling dispersion off keeps the chosen color instead of going dim
+        # or washed out. (Normalizing by the raw intensity-sum would not match,
+        # because the vivid spectral band colors have a different luminance
+        # sum than the light color.)
+        onLum = 0.0
+        for band in activeBands
+            bandLum = band.color[0] + band.color[1] + band.color[2]
+            onLum += band.intensity * bandLum
+        offLum = lr + lg + lb
+        if onLum > 0.0 and offLum > 0.0
+            scale = offLum / onLum
+            for band in activeBands
+                band.intensity *= scale
+
     if activeBands.length == 0
         # Black light: nothing to trace. Return empty band set.
         return {counts: [], bands: [], width: width, height: height}

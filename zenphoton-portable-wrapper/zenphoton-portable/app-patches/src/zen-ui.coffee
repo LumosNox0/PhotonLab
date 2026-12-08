@@ -296,7 +296,10 @@ class GardenUI
         # On commit (change / Enter / blur) the hex is parsed to RGB [0,1] and
         # the scene is re-traced, because the band decomposition depends on the
         # color. Invalid hex is ignored (the field keeps its previous value).
-        do (input = $('#lightColorInput')) =>
+        # Both a native color picker (GUI swatch) and a hex text field accept
+        # any #rrggbb value and are kept in sync: picking a color rewrites the
+        # hex field, and typing a hex updates the picker's swatch.
+        do (input = $('#lightColorInput'), picker = $('#lightColorPicker')) =>
             # Hex -> RGB [0,1] for a valid #rrggbb (optional leading #).
             @parseHexColor = (hex) ->
                 m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex).trim())
@@ -315,19 +318,23 @@ class GardenUI
                     hex += ('00' + Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16)).slice(-2)
                 return hex
 
+            # Push the renderer's current color into BOTH controls.
             @syncLightColorInput = =>
-                input.val(@rgbToHex(@renderer.lightColor))
+                hex = @rgbToHex(@renderer.lightColor)
+                input.val(hex)
+                picker.val(hex)
 
             @syncLightColorInput()
 
-            commitLightColor = =>
-                rgb = @parseHexColor(input.val())
+            # Commit a hex string from either control: parse, checkpoint, re-trace.
+            commitLightColor = (hex) =>
+                rgb = @parseHexColor(hex)
                 return unless rgb
                 @undo.checkpoint()
                 @renderer.setLightColor(rgb)
                 @syncLightColorInput()
 
-            input.on 'change', commitLightColor
+            input.on 'change', => commitLightColor(input.val())
             input.on 'keydown', (e) =>
                 # Enter commits the hex.
                 if e.keyCode == 13
@@ -336,6 +343,11 @@ class GardenUI
             # Keep clicks/drags on the field from bubbling to the ui-box (which
             # would otherwise be treated as a button press).
             input.on 'mousedown click', (e) -> e.stopPropagation()
+
+            # Native color picker: fires 'change' with a #rrggbb value whenever
+            # the user picks a new color. Reuse the same commit path.
+            picker.on 'change', => commitLightColor(picker.val())
+            picker.on 'mousedown click', (e) -> e.stopPropagation()
 
         # Dispersion toggle: gates chromatic splitting. ON = each spectral band
         # refracts at its own wavelength-dependent IOR (a rainbow through
