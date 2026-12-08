@@ -58,6 +58,20 @@ class Renderer
     kMaxBatchSeconds = 4.0          # Longest batch workload, in estimated seconds
     kBatchSizeFactor = 0.1          # Scale factor for total rays traced -> batch size
 
+    # Spectral band decomposition (mirrors the worker). Each band requires a
+    # subset of the light's RGB channels (product rule); a band is active only
+    # when all its required channels are > 0. Used only to compute how many
+    # bands a ray will trace, so batch ray counts can be scaled by the real
+    # per-ray work (dispersion ON traces one path per active band).
+    BAND_NEEDS_RG = [
+        [true,  false, false],  # red:    R
+        [true,  false, false],  # orange: R
+        [true,  true,  false],  # yellow: R*G
+        [false, true,  false],  # green:  G
+        [false, true,  true ],  # cyan:   G*B
+        [false, false, true ],  # blue:   B
+    ]
+
     callback: () ->
 
     constructor: (canvasId) ->
@@ -275,13 +289,40 @@ class Renderer
             lenses: @lenses
             cookie: @latestCookie
 
+    bandCount: ->
+        # Number of spectral bands a single ray will trace for the current
+        # light color + dispersion. Dispersion OFF -> 1 band (one colored
+        # path, shared IOR). ON -> the count of bands whose constituent
+        # primaries are all present in the light color (the worker's product
+        # decomposition). Used to scale batch ray counts: each ray does
+        # `bandCount` times the work, so casting `bandCount` times the rays
+        # restores the original visual density and progressive fill-in.
+        return 1 unless @dispersion
+        lr = @lightColor[0] or 0.0
+        lg = @lightColor[1] or 0.0
+        lb = @lightColor[2] or 0.0
+        n = 0
+        for needs in BAND_NEEDS_RG
+            intensity = 1.0
+            if needs[0]
+                intensity *= lr
+            if needs[1]
+                intensity *= lg
+            if needs[2]
+                intensity *= lb
+            n++ if intensity > 0.0
+        return n
+
     startBatchJobs: ->
         # Start longer-running batch rendering jobs on worker threads that are idle.
 
-        # Scale batches of work so they get longer after the image has settled
+        # Scale batches of work so they get longer after the image has settled.
+        # Multiply by the active band count: each ray traces one path per band,
+        # so `bandCount` rays are needed to restore the original visual density
+        # (and the progressive fill-in) that a single-band ray used to provide.
         numRays = 0 | Math.min(kMaxBatchSeconds * @speedEstimate,
                       Math.max(kMinBatchRays,
-                      Math.max(kMinBatchSeconds * @speedEstimate, @raysTraced * kBatchSizeFactor)))
+                      Math.max(kMinBatchSeconds * @speedEstimate, @raysTraced * kBatchSizeFactor))) * @bandCount()
 
         for w in @batch
             continue if w._numPending
@@ -324,8 +365,10 @@ class Renderer
         # leave the worker permanently busy.
         return unless @walls
 
-        # Scale our batch size to hit a target interactive frame rate
-        numRays = 0 | Math.max(kMinBatchRays, @speedEstimate / kInteractiveTargetFPS)
+        # Scale our batch size to hit a target interactive frame rate. Multiply
+        # by the active band count so each ray (which traces one path per band)
+        # still paints enough pixels for a visible first frame.
+        numRays = 0 | Math.max(kMinBatchRays, @speedEstimate / kInteractiveTargetFPS) * @bandCount()
 
         @interactive._numPending++
         @interactive.postMessage @sceneMessage
