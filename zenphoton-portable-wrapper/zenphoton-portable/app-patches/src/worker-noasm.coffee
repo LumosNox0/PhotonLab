@@ -56,17 +56,22 @@
 BAND_WAVELENGTHS = [650, 610, 580, 530, 500, 460]  # red, orange, yellow, green, cyan, blue
 NUM_BANDS = BAND_WAVELENGTHS.length
 
-# Display color (RGB in [0,1]) for each band. Vivid spectral colors so the
-# dispersed rainbow is clearly visible. The no-dispersion sum is a warm
-# white (slightly red-heavy), which is physically reasonable for dispersed
-# white light through glass.
+# Display color (RGB in [0,1]) for each band. Each channel is independently
+# scaled so the sum over all six bands is equal for R, G, and B: ΣR = ΣG = ΣB.
+# This makes dispersed white light reconstruct to a neutral white (R=G=B)
+# after luminance normalization, instead of drifting green (the raw vivid
+# spectral palette sums to R=3, G=3.6, B=2, which biases white toward green).
+# Individual band hues are preserved; only the per-channel magnitudes are
+# balanced. Values may exceed 1 (blue/cyan) -- they are display weights, not
+# final pixel values; renderLoopColor clamps via Uint8ClampedArray and the
+# luminance normalization compensates the total.
 BAND_COLORS = [
-    [1.0, 0.0, 0.0],   # red
-    [1.0, 0.4, 0.0],   # orange
-    [1.0, 1.0, 0.0],   # yellow
-    [0.0, 1.0, 0.0],   # green
-    [0.0, 1.0, 1.0],   # cyan
-    [0.0, 0.2, 1.0],   # blue
+    [0.9556, 0.0000, 0.0000],   # red
+    [0.9556, 0.3185, 0.0000],   # orange
+    [0.9556, 0.7963, 0.0000],   # yellow
+    [0.0000, 0.7963, 0.0000],   # green
+    [0.0000, 0.7963, 1.4333],   # cyan
+    [0.0000, 0.1593, 1.4333],   # blue
 ]
 
 # Decomposition: which RGB channels a band requires (product). A band is
