@@ -180,9 +180,12 @@ class Renderer
 
                 # Another thread finished tracing. Send the results to the interactive thread's accumulator,
                 # and ask for an async render so we can see the results. Transfer ownership of the temporary
-                # array, so we can send it from rendering thread to interactive thread without copying it.
+                # per-band count buffers, so we can send them from rendering thread to interactive thread
+                # without copying it. msg.counts is an array of ArrayBuffers (one per active band); pass it
+                # directly as the transfer list (not [msg.counts], which would wrap the array and is not a
+                # valid transferable, causing postMessage to throw and batch results to never accumulate).
 
-                @interactive.postMessage($.extend(msg, {'job': 'accumulate'}), [msg.counts])
+                @interactive.postMessage($.extend(msg, {'job': 'accumulate'}), msg.counts)
                 @asyncRender()
 
             # Can we begin a firstTrace now?
