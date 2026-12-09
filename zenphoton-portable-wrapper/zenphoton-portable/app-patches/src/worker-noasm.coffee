@@ -732,44 +732,6 @@ renderLoopColor = (arrays, bands, d, b) ->
                             lensLocalX = px
                             lensLocalY = py
 
-                # Concave lens rim caps: the two flat vertical edges at
-                # x = ±_rimX (local), spanning the aperture |y| <= _a. These
-                # are the edge-thickness boundaries drawn by the renderer; a
-                # ray can enter or exit the glass through them. (Convex lenses
-                # have rimX=0, so the two caps coincide at the rim point and
-                # are skipped. Flat lenses are planes and have no caps.)
-                if !lens._flat and !lens._convex
-                    caps = [
-                        { capX: -lens._rimX, isFront: true },
-                        { capX:  lens._rimX, isFront: false }
-                    ]
-                    for cap in caps
-                        if Math.abs(dx) < 1e-12
-                            continue
-                        t = (cap.capX - ox) / dx
-                        if t <= 1e-6 or t >= closestLensDist
-                            continue
-                        px = ox + t*dx; py = oy + t*dy
-                        if py > lens._a or py < -lens._a
-                            continue
-                        # The cap is a vertical plane; its outward normal is
-                        # (-1,0) for the front cap (x=-rimX), (+1,0) for the
-                        # back cap (x=+rimX).
-                        nx = if cap.isFront then -1.0 else 1.0
-                        ny = 0.0
-                        wnx = nx*lens._cos - ny*lens._sin
-                        wny = nx*lens._sin + ny*lens._cos
-                        if rayDirX*wnx + rayDirY*wny < 0
-                            lensIsEntry = true
-                        else
-                            lensIsEntry = false
-                        closestLensDist = t
-                        closestLens = lens
-                        lensNormalX = wnx
-                        lensNormalY = wny
-                        lensLocalX = px
-                        lensLocalY = py
-
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)
                 hitDist = closestLensDist
