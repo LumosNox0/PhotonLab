@@ -105,13 +105,13 @@ class Renderer
         @lightX = null
         @lightY = null
 
-        # Light source color (RGB in [0,1]) and the dispersion toggle.
-        # Default to white light with dispersion ON so the multi-band rainbow
-        # is visible through lenses on load. Dispersion OFF keeps a single
-        # shared IOR for all bands (light still refracts/bends, but does not
-        # split into a spectrum). Refraction/Snell's law is always active.
+        # Light source color (RGB in [0,1]) and the dispersion band count.
+        # Default to white light with 6 bands (full rainbow) so the spectrum
+        # is visible through lenses on load. bandCount=1 keeps a single
+        # shared IOR (light still refracts/bends, but does not split into a
+        # spectrum). Refraction/Snell's law is always active.
         @lightColor = [1.0, 1.0, 1.0]
-        @dispersion = true
+        @bandCount = 6
 
         @resize()
 
@@ -273,7 +273,7 @@ class Renderer
             lightY: @lightY
             exposure: @exposure
             lightColor: @lightColor
-            dispersion: @dispersion
+            bandCount: @bandCount
             segments: @walls.concat(@segments)
             lenses: @lenses
             cookie: @latestCookie
@@ -374,12 +374,17 @@ class Renderer
         @lightColor = [rgb[0], rgb[1], rgb[2]]
         @clear()
 
-    setDispersion: (enabled) ->
-        # Toggle chromatic splitting. With dispersion ON each spectral band
-        # refracts at its own wavelength-dependent IOR (a rainbow through
-        # lenses); OFF all bands share the base IOR (light still bends, color
-        # preserved). Either way the ray paths change, so re-trace.
-        @dispersion = enabled
+    setDispersion: (bandCount) ->
+        # Set the number of spectral bands (1-10). With bandCount > 1 each
+        # spectral band refracts at its own wavelength-dependent IOR (a
+        # rainbow through lenses); bandCount=1 shares the base IOR for all
+        # light (still bends, color preserved). Either way the ray paths
+        # change, so re-trace.
+        if bandCount < 1
+            bandCount = 1
+        else if bandCount > 10
+            bandCount = 10
+        @bandCount = bandCount
         @clear()
 
     toDataURL: (mime) ->
@@ -609,7 +614,7 @@ class Renderer
             @lightX,
             @lightY,
             @lightColor,
-            @dispersion,
+            @bandCount,
         ]
 
     cloneSegment: (s) ->
@@ -639,12 +644,12 @@ class Renderer
             @lightX,
             @lightY,
             @lightColor,
-            @dispersion,
+            @bandCount,
         ] = record
-        # Backward-compat: older snapshots (5 elements) have no color/dispersion
-        # fields; default to white light with dispersion off.
+        # Backward-compat: older snapshots (5 elements) have no color/band-count
+        # fields; default to white light with dispersion off (bandCount=1).
         @lightColor = [1.0, 1.0, 1.0] unless @lightColor
-        @dispersion = false unless @dispersion
+        @bandCount = 1 unless @bandCount
         @clear()
 
     getStateBlob: ->
@@ -704,11 +709,11 @@ class Renderer
             push8F(lens.transmissive or 1.0)
 
         # v4 trailing fields: light color (R, G, B as 8-bit [0,1]) and the
-        # dispersion toggle (0 = off, 1 = on).
+        # dispersion band count (1-10, stored as a single byte).
         push8F(@lightColor[0])
         push8F(@lightColor[1])
         push8F(@lightColor[2])
-        push8(@dispersion ? 1 : 0)
+        push8(@bandCount ? 1 : 1)
 
         return bytes.join('')
 
@@ -729,11 +734,11 @@ class Renderer
             @setStateBlobV2(s)
         else if formatVersion == 3
             @setStateBlobV3(s)
-            # v0-v3 blobs have no light color / dispersion fields. Default to
-            # white light with dispersion off (faithful to the original
-            # grayscale, undispersed rendering).
+            # v0-v3 blobs have no light color / band-count fields. Default to
+            # white light with bandCount=1 (no dispersion, faithful to the
+            # original grayscale, undispersed rendering).
             @lightColor = [1.0, 1.0, 1.0]
-            @dispersion = false
+            @bandCount = 1
         else
             @setStateBlobV4(s)
         @clear()
@@ -1005,11 +1010,12 @@ class Renderer
                 transmissive: lt
             })
 
-        # Trailing v4 fields: light color RGB + dispersion toggle.
+        # Trailing v4 fields: light color RGB + dispersion band count (1-10).
         @lightColor = [
             @decode8F s, o+0
             @decode8F s, o+1
             @decode8F s, o+2
         ]
-        @dispersion = s.charCodeAt(o + 3) != 0
+        bc = s.charCodeAt(o + 3)
+        @bandCount = if bc >= 1 and bc <= 10 then bc else 1
 

@@ -566,7 +566,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 {
     const wk = makeWorker(SEED);
     const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
-    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: true });
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], bandCount: 6 });
     check('white + dispersion ON yields all 6 bands',
         c.bands.length === 6, 'bands=' + c.bands.length);
     let allNonZero = true;
@@ -583,11 +583,12 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 {
     const wk = makeWorker(SEED);
     const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
-    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 0], dispersion: true });
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 0], bandCount: 6 });
     const idxs = c.bands.map(b => b.idx);
-    // Yellow must not produce cyan (idx 4) or blue (idx 5).
-    check('yellow yields no cyan/blue band',
-        !idxs.includes(4) && !idxs.includes(5), 'idxs=' + idxs.join(','));
+    // Yellow must not produce cyan/azure/blue/violet (idx 6,7,8,9).
+    check('yellow yields no cyan/azure/blue/violet band',
+        !idxs.includes(6) && !idxs.includes(7) && !idxs.includes(8) && !idxs.includes(9),
+        'idxs=' + idxs.join(','));
     // Yellow must produce red, orange, yellow, green.
     check('yellow yields red/orange/yellow/green',
         idxs.includes(0) && idxs.includes(1) && idxs.includes(2) && idxs.includes(3),
@@ -606,7 +607,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 {
     const wk = makeWorker(SEED);
     const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
-    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 0, 0], dispersion: true });
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 0, 0], bandCount: 6 });
     const idxs = c.bands.map(b => b.idx);
     check('pure red yields only red+orange',
         idxs.length === 2 && idxs.includes(0) && idxs.includes(1),
@@ -619,9 +620,9 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 {
     const wk = makeWorker(SEED);
     const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
-    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: true });
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], bandCount: 10 });
     let redK = -1, blueK = -1;
-    c.bands.forEach((b, k) => { if (b.idx === 0) redK = k; if (b.idx === 5) blueK = k; });
+    c.bands.forEach((b, k) => { if (b.idx === 0) redK = k; if (b.idx === 8) blueK = k; });
     let differ = false;
     if (redK >= 0 && blueK >= 0) {
         const r = c.counts[redK], bl = c.counts[blueK];
@@ -635,7 +636,7 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 {
     const wk = makeWorker(SEED);
     const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
-    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 0, 0], dispersion: false });
+    const c = wk.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 0, 0], bandCount: 1 });
     check('dispersion OFF yields a single band',
         c.bands.length === 1, 'bands=' + c.bands.length);
     const b = c.bands[0];
@@ -650,10 +651,10 @@ function beamWidth(counts, width, x, yCenter, halfH) {
 {
     const wkOn = makeWorker(SEED);
     const line = makeSeg(200, 0, 200, H - 1, 0, 0, 1.0, 1.5);
-    const cOn = wkOn.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: false });
+    const cOn = wkOn.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H).concat([line]), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], bandCount: 1 });
     const sLine = stats(combine(cOn), W, 250, W - 1);
     const wkNone = makeWorker(SEED);
-    const cNone = wkNone.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], dispersion: false });
+    const cNone = wkNone.trace({ width: W, height: H, lightX: LIGHT.x, lightY: LIGHT.y, segments: walls(W, H), lenses: [], numRays: NUM_RAYS, lightColor: [1, 1, 1], bandCount: 1 });
     const sNone = stats(combine(cNone), W, 250, W - 1);
     // Bending redirects light, so the spread past the line differs from no line.
     check('dispersion OFF still refracts (spread changes vs no line)',

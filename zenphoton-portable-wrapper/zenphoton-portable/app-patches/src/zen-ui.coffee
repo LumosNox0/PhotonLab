@@ -349,24 +349,21 @@ class GardenUI
             picker.on 'change', => commitLightColor(picker.val())
             picker.on 'mousedown click', (e) -> e.stopPropagation()
 
-        # Dispersion toggle: gates chromatic splitting. ON = each spectral band
-        # refracts at its own wavelength-dependent IOR (a rainbow through
-        # lenses); OFF = all bands share the base IOR (light still bends, but
-        # does not split). Refraction/Snell's law is always active either way.
-        @syncDispersionButton = =>
-            btn = $('#dispersionButton')
-            if @renderer.dispersion
-                btn.removeClass('ui-inactive').addClass('ui-active')
-            else
-                btn.removeClass('ui-active').addClass('ui-inactive')
-
-        @syncDispersionButton()
-
-        $('#dispersionButton')
-            .click (e) =>
-                @undo.checkpoint()
-                @renderer.setDispersion(!@renderer.dispersion)
-                @syncDispersionButton()
+        # Dispersion amount slider (1-10 bands): controls how many spectral
+        # bands the light splits into. 1 = no dispersion (single band, base
+        # IOR, color preserved); higher = more bands, each refracting at its
+        # own wavelength-dependent IOR (a wider rainbow through lenses).
+        # Refraction/Snell's law is always active either way.
+        do (d = @dispersionSlider = new HSlider $('#dispersionSlider')) =>
+            # Map renderer bandCount (1-10) to slider value (0-1).
+            bandToSlider = (bc) -> (bc - 1) / 9.0
+            sliderToBand = (v) -> Math.max(1, Math.min(10, Math.round(v * 9 + 1)))
+            @setSliderValue(d, bandToSlider(@renderer.bandCount), @renderer.bandCount.toString())
+            d.valueChanged = (v) =>
+                @renderer.setDispersion(sliderToBand(v))
+                @showSliderValue(d, sliderToBand(v).toString())
+            d.beginChange = () => @undo.checkpoint()
+            d.endChange = () => @updateLink()
 
         # Show existing segments when hovering over undo/redo/clear
         $('.show-segments-on-hover')
@@ -394,7 +391,7 @@ class GardenUI
                 @undo.undo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
                 @syncLightColorInput()
-                @syncDispersionButton()
+                @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
                 @updateLink()
 
         $('#redoButton').button()
@@ -404,7 +401,7 @@ class GardenUI
                 @undo.redo()
                 @setSliderValue(@exposureSlider, @renderer.exposure)
                 @syncLightColorInput()
-                @syncDispersionButton()
+                @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
                 @updateLink()
 
         $('#pngButton').button()
@@ -440,7 +437,7 @@ class GardenUI
                 @renderer.setStateBlob(atob(saved))
                 @setSliderValue(@exposureSlider, @renderer.exposure)
                 @syncLightColorInput()
-                @syncDispersionButton()
+                @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
                 if @renderer.lenses.length
                     @syncCurvatureSlider(@renderer.lenses[0])
             catch
@@ -572,6 +569,7 @@ class GardenUI
     # columns had zero width, leaving every fill at 0px.
     refreshSliderFills: () ->
         @setSliderValue(@exposureSlider, @renderer.exposure)
+        @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
         @setSliderValue(@iorSlider, @ior - 1.0)
         # Curvature slider: f in [-2500, 2500] maps to slider value in [0,1]
         # via 0.5 + (f / 5000) * 0.5 (same formula as the constructor's fToSlider).
