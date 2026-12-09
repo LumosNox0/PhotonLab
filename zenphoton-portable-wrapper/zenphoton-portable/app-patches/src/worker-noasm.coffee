@@ -37,78 +37,96 @@
 # --- Multi-band spectral dispersion ---------------------------------------
 #
 # Light is traced as N independent spectral bands (1-10, controlled by the
-# dispersion slider). Each band has a wavelength (nm) and a display color.
+# dispersion slider). For bandCount=N, N wavelengths are selected EVENLY
+# SPACED across the full visible spectrum (700nm red -> 400nm violet), so
+# every band count covers the entire spectrum -- not just the warm end.
+# This ensures white light reconstructs to white at any band count, and the
+# rainbow always spans the full color range.
+#
 # The light's RGB color decomposes into band intensities via a PRODUCT scheme
-# that exactly preserves the guardrail that a color can only yield the
-# spectral bands it actually contains:
-#
-#   red    = R            (needs red channel)
-#   orange = R            (needs red channel)
-#   amber  = R * G        (needs red AND green)
-#   yellow = R * G        (needs red AND green)
-#   y-green = G           (needs green channel)
-#   green  = G            (needs green channel)
-#   cyan   = G * B        (needs green AND blue)
-#   azure  = G * B        (needs green AND blue)
-#   blue   = B            (needs blue channel)
-#   violet = B            (needs blue channel)
-#
-# A color with B=0 (e.g. yellow) yields cyan = G*B = 0 and blue = B = 0 --
-# it can never produce blue or cyan. White (1,1,1) yields all active bands.
-# This is exact, not approximate: the decomposition is a product, so any
-# missing primary zeros out every band that depends on it.
-#
-# The 10-entry table below is the full palette. The dispersion slider selects
-# how many of the first N entries are active (bandCount). bandCount=1 uses
-# the dispersion-off path (single band, light color, no IOR offset);
-# bandCount=10 uses the full spectrum.
+# that preserves the guardrail that a color can only yield the spectral bands
+# it actually contains:
+#   - bands in the red/orange range (>=620nm) need R
+#   - bands in the yellow range (580-620nm) need R*G
+#   - bands in the green range (520-580nm) need G
+#   - bands in the cyan range (480-520nm) need G*B
+#   - bands in the blue/violet range (<480nm) need B
+# A color with B=0 (e.g. yellow) yields no blue/violet bands. White (1,1,1)
+# yields all bands.
 
-# 10 wavelengths evenly spaced across the visible spectrum (700nm red -> 400nm violet).
-BAND_WAVELENGTHS = [700, 666, 633, 600, 567, 533, 500, 467, 433, 400]
-NUM_BANDS = BAND_WAVELENGTHS.length  # 10
+# Maximum number of spectral bands (dispersion slider range 1-10).
+NUM_BANDS = 10
 
-# Display color (RGB in [0,1]) for each band. Each channel is independently
-# scaled so the sum over all active bands is equal for R, G, and B: ΣR = ΣG = ΣB.
-# This makes dispersed white light reconstruct to a neutral white (R=G=B)
-# after luminance normalization. Individual band hues are preserved; only the
-# per-channel magnitudes are balanced. Values may exceed 1 -- they are display
-# weights, not final pixel values; renderLoopColor clamps via Uint8ClampedArray
-# and the luminance normalization compensates the total.
-BAND_COLORS = [
-    [1.0000, 0.0000, 0.0000],   # red       (700nm)
-    [1.0000, 0.3500, 0.0000],   # orange    (666nm)
-    [1.0000, 0.6000, 0.0000],   # amber     (633nm)
-    [1.0000, 0.8500, 0.0000],   # yellow    (600nm)
-    [0.4000, 1.0000, 0.0000],   # y-green   (567nm)
-    [0.0000, 1.0000, 0.3000],   # green     (533nm)
-    [0.0000, 0.9000, 0.7000],   # cyan      (500nm)
-    [0.2000, 0.5000, 1.0000],   # azure     (467nm)
-    [0.4000, 0.3000, 1.0000],   # blue      (433nm)
-    [0.5000, 0.2000, 0.8000],   # violet    (400nm)
-]
-
-# Decomposition: which RGB channels a band requires (product). A band is
-# active (intensity > 0) only when all its required channels are > 0.
-# bandIndex -> [needsR, needsG, needsB]
-BAND_NEEDS = [
-    [true,  false, false],  # red:       R
-    [true,  false, false],  # orange:    R
-    [true,  true,  false],  # amber:     R*G
-    [true,  true,  false],  # yellow:    R*G
-    [false, true,  false],  # y-green:   G
-    [false, true,  false],  # green:     G
-    [false, true,  true ],  # cyan:      G*B
-    [false, true,  true ],  # azure:     G*B
-    [false, false, true ],  # blue:      B
-    [false, false, true ],  # violet:    B
-]
+# Spectral range: red reference wavelength and shortest (violet) wavelength.
+LAMBDA_RED = 700    # red gets zero IOR offset
+LAMBDA_VIOLET = 400 # violet gets the maximum IOR offset
 
 # Wavelength-dependent IOR perturbation for dispersion. Shorter wavelengths
 # (violet) refract more than longer (red). The offset is added to the base IOR
 # of each lens/line at every Snell site. When bandCount=1, all offsets are
 # zero and the single band uses the base IOR -- no rainbow, color preserved.
 DISPERSION_COEFF = 0.0003  # per nm; red(700)->0, violet(400)->0.0003*300=0.09
-LAMBDA_RED = 700            # reference wavelength: red gets zero offset
+
+# Convert a wavelength (nm) to a display RGB color in [0,1].
+# Uses the standard CIE 1931 spectral color approximation with intensity
+# falloff at the edges of the visible spectrum.
+wavelengthToRGB = (w) ->
+    r = 0.0
+    g = 0.0
+    b = 0.0
+    if w >= 380 and w < 440
+        r = -(w - 440) / (440 - 380)
+        b = 1.0
+    else if w >= 440 and w < 490
+        g = (w - 440) / (490 - 440)
+        b = 1.0
+    else if w >= 490 and w < 510
+        g = 1.0
+        b = -(w - 510) / (510 - 490)
+    else if w >= 510 and w < 580
+        r = (w - 510) / (580 - 510)
+        g = 1.0
+    else if w >= 580 and w < 645
+        r = 1.0
+        g = -(w - 645) / (645 - 580)
+    else if w >= 645 and w <= 700
+        r = 1.0
+    # Intensity falloff at the spectrum edges
+    factor = 1.0
+    if w >= 380 and w < 420
+        factor = 0.3 + 0.7 * (w - 380) / (420 - 380)
+    else if w > 700 and w <= 780
+        factor = 0.3 + 0.7 * (780 - w) / (780 - 700)
+    return [r * factor, g * factor, b * factor]
+
+# Determine which RGB channels a band at a given wavelength requires
+# (product scheme). A band is active only when all its required channels are
+# > 0 in the light color.
+# Returns [needsR, needsG, needsB]
+needsForWavelength = (w) ->
+    if w >= 620
+        return [true, false, false]   # red/orange: needs R
+    else if w >= 580
+        return [true, true, false]    # yellow: needs R*G
+    else if w >= 520
+        return [false, true, false]   # green: needs G
+    else if w >= 480
+        return [false, true, true]    # cyan: needs G*B
+    else
+        return [false, false, true]   # blue/violet: needs B
+
+# Compute N evenly-spaced wavelengths across the visible spectrum.
+# For N=1, returns the midpoint (550nm green) -- though bandCount=1 uses
+# the no-dispersion path and doesn't call this.
+evenlySpacedWavelengths = (n) ->
+    wavelengths = []
+    if n <= 1
+        wavelengths.push(550)
+    else
+        span = LAMBDA_RED - LAMBDA_VIOLET
+        for i in [0...n]
+            wavelengths.push(Math.round(LAMBDA_RED - (i * span / (n - 1))))
+    return wavelengths
 
 
 lineLoop = (c, i, e, b, y, g, u, v) ->
@@ -336,13 +354,16 @@ renderLoopColor = (arrays, bands, d, b) ->
 
     activeBands = []
     if bandCount > 1
-        # Multi-band dispersion: decompose the light color into spectral bands
-        # (product scheme). Each band is traced independently and refracts at
-        # its own wavelength-dependent IOR, so the bands spread into a rainbow
-        # through refractive surfaces. A color only yields the bands it
-        # contains. Only the first `bandCount` entries of the palette are used.
+        # Multi-band dispersion: select N evenly-spaced wavelengths across the
+        # FULL visible spectrum (700nm -> 400nm), so every band count covers
+        # the entire color range -- not just the warm end. Each band is traced
+        # independently and refracts at its own wavelength-dependent IOR, so
+        # the bands spread into a rainbow through refractive surfaces. A color
+        # only yields the bands it contains (product scheme).
+        wavelengths = evenlySpacedWavelengths(bandCount)
         for k in [0...bandCount]
-            needs = BAND_NEEDS[k]
+            lambda = wavelengths[k]
+            needs = needsForWavelength(lambda)
             intensity = 1.0
             if needs[0]
                 intensity *= lr
@@ -354,12 +375,12 @@ renderLoopColor = (arrays, bands, d, b) ->
                 continue
             # Shorter wavelengths (violet) get a larger IOR offset and refract
             # more than longer (red).
-            offset = DISPERSION_COEFF * (LAMBDA_RED - BAND_WAVELENGTHS[k])
+            offset = DISPERSION_COEFF * (LAMBDA_RED - lambda)
             activeBands.push({
                 idx: k,
                 intensity: intensity,
                 offset: offset,
-                color: BAND_COLORS[k],
+                color: wavelengthToRGB(lambda),
                 counts: new Uint32Array(width * height),
             })
     else
@@ -387,6 +408,12 @@ renderLoopColor = (arrays, bands, d, b) ->
         # reconstructed to an orange tint because the orange band carried a
         # green component). Band hues are preserved; only per-channel
         # magnitudes are adjusted.
+        #
+        # For channels with zero sum (e.g. bandCount=2 with red+violet has no
+        # green), the scale would be undefined. In that case, distribute the
+        # light's channel value equally across all active bands so the
+        # aggregate still matches. Individual band hues shift slightly at
+        # very low band counts, but the aggregate is always correct.
         sumR = 0.0
         sumG = 0.0
         sumB = 0.0
@@ -394,13 +421,26 @@ renderLoopColor = (arrays, bands, d, b) ->
             sumR += band.intensity * band.color[0]
             sumG += band.intensity * band.color[1]
             sumB += band.intensity * band.color[2]
-        scaleR = if sumR > 0.0 then lr / sumR else 1.0
-        scaleG = if sumG > 0.0 then lg / sumG else 1.0
-        scaleB = if sumB > 0.0 then lb / sumB else 1.0
+        scaleR = if sumR > 0.0 then lr / sumR else 0.0
+        scaleG = if sumG > 0.0 then lg / sumG else 0.0
+        scaleB = if sumB > 0.0 then lb / sumB else 0.0
         for band in activeBands
             band.color[0] *= scaleR
             band.color[1] *= scaleG
             band.color[2] *= scaleB
+        # Fill in channels that had zero sum so the aggregate matches the light.
+        if sumR <= 0.0
+            fill = lr / activeBands.length
+            for band in activeBands
+                band.color[0] += fill
+        if sumG <= 0.0
+            fill = lg / activeBands.length
+            for band in activeBands
+                band.color[1] += fill
+        if sumB <= 0.0
+            fill = lb / activeBands.length
+            for band in activeBands
+                band.color[2] += fill
 
     if activeBands.length == 0
         # Black light: nothing to trace. Return empty band set.
