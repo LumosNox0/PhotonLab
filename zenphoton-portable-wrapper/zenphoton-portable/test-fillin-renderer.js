@@ -116,7 +116,7 @@ function makeRenderer(dispersion) {
     for (const w of r.batch) bind(w);
 
     r.resize();
-    r.dispersion = dispersion;
+    r.bandCount = dispersion ? 6 : 1;
     r.lightColor = [1.0, 1.0, 1.0];
     return { r, queue };
 }

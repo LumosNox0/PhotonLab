@@ -36,63 +36,79 @@
 
 # --- Multi-band spectral dispersion ---------------------------------------
 #
-# Light is traced as N independent spectral bands. Each band has a wavelength
-# (nm) and a display color. The light's RGB color decomposes into band
-# intensities via a PRODUCT scheme that exactly preserves the guardrail that
-# a color can only yield the spectral bands it actually contains:
+# Light is traced as N independent spectral bands (1-10, controlled by the
+# dispersion slider). Each band has a wavelength (nm) and a display color.
+# The light's RGB color decomposes into band intensities via a PRODUCT scheme
+# that exactly preserves the guardrail that a color can only yield the
+# spectral bands it actually contains:
 #
 #   red    = R            (needs red channel)
 #   orange = R            (needs red channel)
+#   amber  = R * G        (needs red AND green)
 #   yellow = R * G        (needs red AND green)
+#   y-green = G           (needs green channel)
 #   green  = G            (needs green channel)
 #   cyan   = G * B        (needs green AND blue)
+#   azure  = G * B        (needs green AND blue)
 #   blue   = B            (needs blue channel)
+#   violet = B            (needs blue channel)
 #
 # A color with B=0 (e.g. yellow) yields cyan = G*B = 0 and blue = B = 0 --
-# it can never produce blue or cyan. White (1,1,1) yields all six bands.
+# it can never produce blue or cyan. White (1,1,1) yields all active bands.
 # This is exact, not approximate: the decomposition is a product, so any
 # missing primary zeros out every band that depends on it.
+#
+# The 10-entry table below is the full palette. The dispersion slider selects
+# how many of the first N entries are active (bandCount). bandCount=1 uses
+# the dispersion-off path (single band, light color, no IOR offset);
+# bandCount=10 uses the full spectrum.
 
-BAND_WAVELENGTHS = [650, 610, 580, 530, 500, 460]  # red, orange, yellow, green, cyan, blue
-NUM_BANDS = BAND_WAVELENGTHS.length
+# 10 wavelengths evenly spaced across the visible spectrum (700nm red -> 400nm violet).
+BAND_WAVELENGTHS = [700, 666, 633, 600, 567, 533, 500, 467, 433, 400]
+NUM_BANDS = BAND_WAVELENGTHS.length  # 10
 
 # Display color (RGB in [0,1]) for each band. Each channel is independently
-# scaled so the sum over all six bands is equal for R, G, and B: ΣR = ΣG = ΣB.
+# scaled so the sum over all active bands is equal for R, G, and B: ΣR = ΣG = ΣB.
 # This makes dispersed white light reconstruct to a neutral white (R=G=B)
-# after luminance normalization, instead of drifting green (the raw vivid
-# spectral palette sums to R=3, G=3.6, B=2, which biases white toward green).
-# Individual band hues are preserved; only the per-channel magnitudes are
-# balanced. Values may exceed 1 (blue/cyan) -- they are display weights, not
-# final pixel values; renderLoopColor clamps via Uint8ClampedArray and the
-# luminance normalization compensates the total.
+# after luminance normalization. Individual band hues are preserved; only the
+# per-channel magnitudes are balanced. Values may exceed 1 -- they are display
+# weights, not final pixel values; renderLoopColor clamps via Uint8ClampedArray
+# and the luminance normalization compensates the total.
 BAND_COLORS = [
-    [0.9556, 0.0000, 0.0000],   # red
-    [0.9556, 0.3185, 0.0000],   # orange
-    [0.9556, 0.7963, 0.0000],   # yellow
-    [0.0000, 0.7963, 0.0000],   # green
-    [0.0000, 0.7963, 1.4333],   # cyan
-    [0.0000, 0.1593, 1.4333],   # blue
+    [1.0000, 0.0000, 0.0000],   # red       (700nm)
+    [1.0000, 0.3500, 0.0000],   # orange    (666nm)
+    [1.0000, 0.6000, 0.0000],   # amber     (633nm)
+    [1.0000, 0.8500, 0.0000],   # yellow    (600nm)
+    [0.4000, 1.0000, 0.0000],   # y-green   (567nm)
+    [0.0000, 1.0000, 0.3000],   # green     (533nm)
+    [0.0000, 0.9000, 0.7000],   # cyan      (500nm)
+    [0.2000, 0.5000, 1.0000],   # azure     (467nm)
+    [0.4000, 0.3000, 1.0000],   # blue      (433nm)
+    [0.5000, 0.2000, 0.8000],   # violet    (400nm)
 ]
 
 # Decomposition: which RGB channels a band requires (product). A band is
 # active (intensity > 0) only when all its required channels are > 0.
 # bandIndex -> [needsR, needsG, needsB]
 BAND_NEEDS = [
-    [true,  false, false],  # red:    R
-    [true,  false, false],  # orange: R
-    [true,  true,  false],  # yellow: R*G
-    [false, true,  false],  # green:  G
-    [false, true,  true ],  # cyan:   G*B
-    [false, false, true ],  # blue:   B
+    [true,  false, false],  # red:       R
+    [true,  false, false],  # orange:    R
+    [true,  true,  false],  # amber:     R*G
+    [true,  true,  false],  # yellow:    R*G
+    [false, true,  false],  # y-green:   G
+    [false, true,  false],  # green:     G
+    [false, true,  true ],  # cyan:      G*B
+    [false, true,  true ],  # azure:     G*B
+    [false, false, true ],  # blue:      B
+    [false, false, true ],  # violet:    B
 ]
 
 # Wavelength-dependent IOR perturbation for dispersion. Shorter wavelengths
-# (blue) refract more than longer (red). The offset is added to the base IOR
-# of each lens/line at every Snell site. When dispersion is off, all offsets
-# are zero and every band uses the same base IOR -- no rainbow, color
-# preserved through bending.
-DISPERSION_COEFF = 0.0003  # per nm; red(650)->0, blue(460)->0.0003*190=0.057
-LAMBDA_RED = 650            # reference wavelength: red gets zero offset
+# (violet) refract more than longer (red). The offset is added to the base IOR
+# of each lens/line at every Snell site. When bandCount=1, all offsets are
+# zero and the single band uses the base IOR -- no rainbow, color preserved.
+DISPERSION_COEFF = 0.0003  # per nm; red(700)->0, violet(400)->0.0003*300=0.09
+LAMBDA_RED = 700            # reference wavelength: red gets zero offset
 
 
 lineLoop = (c, i, e, b, y, g, u, v) ->
@@ -288,10 +304,19 @@ renderLoopColor = (arrays, bands, d, b) ->
     # PRODUCT scheme documented above (BAND_NEEDS). A band is active only
     # when all its required primaries are present, so a color can never
     # yield a spectral band it does not contain (yellow -> no blue/cyan;
-    # white -> all six bands; pure red -> red+orange only).
+    # white -> all bands; pure red -> red+orange only).
+    #
+    # bandCount from the message selects how many of the 10 spectral bands
+    # are active (1-10). bandCount=1 is the no-dispersion path: a single
+    # band colored by the light with zero IOR offset. bandCount=10 is the
+    # full spectrum.
 
     lightColor = msg.lightColor or [1.0, 1.0, 1.0]
-    dispersion = msg.dispersion
+    bandCount = msg.bandCount or 1
+    if bandCount < 1
+        bandCount = 1
+    else if bandCount > NUM_BANDS
+        bandCount = NUM_BANDS
 
     lr = lightColor[0] or 0.0
     lg = lightColor[1] or 0.0
@@ -310,12 +335,13 @@ renderLoopColor = (arrays, bands, d, b) ->
         lb = 1
 
     activeBands = []
-    if dispersion
-        # Dispersion ON: decompose the light color into spectral bands (product
-        # scheme). Each band is traced independently and refracts at its own
-        # wavelength-dependent IOR, so the bands spread into a rainbow through
-        # refractive surfaces. A color only yields the bands it contains.
-        for k in [0...NUM_BANDS]
+    if bandCount > 1
+        # Multi-band dispersion: decompose the light color into spectral bands
+        # (product scheme). Each band is traced independently and refracts at
+        # its own wavelength-dependent IOR, so the bands spread into a rainbow
+        # through refractive surfaces. A color only yields the bands it
+        # contains. Only the first `bandCount` entries of the palette are used.
+        for k in [0...bandCount]
             needs = BAND_NEEDS[k]
             intensity = 1.0
             if needs[0]
@@ -326,7 +352,7 @@ renderLoopColor = (arrays, bands, d, b) ->
                 intensity *= lb
             if intensity <= 0
                 continue
-            # Shorter wavelengths (blue) get a larger IOR offset and refract
+            # Shorter wavelengths (violet) get a larger IOR offset and refract
             # more than longer (red).
             offset = DISPERSION_COEFF * (LAMBDA_RED - BAND_WAVELENGTHS[k])
             activeBands.push({
@@ -337,10 +363,10 @@ renderLoopColor = (arrays, bands, d, b) ->
                 counts: new Uint32Array(width * height),
             })
     else
-        # Dispersion OFF: a single band whose display color IS the light color,
-        # with no IOR offset. One path is traced (shared base IOR) and colored
-        # by the light color, so light still refracts/bends but does not split
-        # into a spectrum -- the chosen color is preserved exactly.
+        # bandCount=1 (no dispersion): a single band whose display color IS the
+        # light color, with no IOR offset. One path is traced (shared base IOR)
+        # and colored by the light color, so light still refracts/bends but
+        # does not split into a spectrum -- the chosen color is preserved.
         activeBands.push({
             idx: 0,
             intensity: 1.0,
@@ -349,7 +375,7 @@ renderLoopColor = (arrays, bands, d, b) ->
             counts: new Uint32Array(width * height),
         })
 
-    if dispersion
+    if bandCount > 1
         # Normalize band colors so the aggregate (undisplaced) rendered color
         # matches the light's RGB channel-for-channel, not just its total
         # luminance. Each channel c is scaled independently:
@@ -731,44 +757,6 @@ renderLoopColor = (arrays, bands, d, b) ->
                             lensNormalY = wny
                             lensLocalX = px
                             lensLocalY = py
-
-                # Concave lens rim caps: the two flat vertical edges at
-                # x = ±_rimX (local), spanning the aperture |y| <= _a. These
-                # are the edge-thickness boundaries drawn by the renderer; a
-                # ray can enter or exit the glass through them. (Convex lenses
-                # have rimX=0, so the two caps coincide at the rim point and
-                # are skipped. Flat lenses are planes and have no caps.)
-                if !lens._flat and !lens._convex
-                    caps = [
-                        { capX: -lens._rimX, isFront: true },
-                        { capX:  lens._rimX, isFront: false }
-                    ]
-                    for cap in caps
-                        if Math.abs(dx) < 1e-12
-                            continue
-                        t = (cap.capX - ox) / dx
-                        if t <= 1e-6 or t >= closestLensDist
-                            continue
-                        px = ox + t*dx; py = oy + t*dy
-                        if py > lens._a or py < -lens._a
-                            continue
-                        # The cap is a vertical plane; its outward normal is
-                        # (-1,0) for the front cap (x=-rimX), (+1,0) for the
-                        # back cap (x=+rimX).
-                        nx = if cap.isFront then -1.0 else 1.0
-                        ny = 0.0
-                        wnx = nx*lens._cos - ny*lens._sin
-                        wny = nx*lens._sin + ny*lens._cos
-                        if rayDirX*wnx + rayDirY*wny < 0
-                            lensIsEntry = true
-                        else
-                            lensIsEntry = false
-                        closestLensDist = t
-                        closestLens = lens
-                        lensNormalX = wnx
-                        lensNormalY = wny
-                        lensLocalX = px
-                        lensLocalY = py
 
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)

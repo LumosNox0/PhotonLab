@@ -35,7 +35,7 @@ function scene(dispersion, cookie, job) {
     return {
         job: job,
         width: W, height: H, lightX: 100, lightY: 75, exposure: 0.5,
-        lightColor: [1.0, 1.0, 1.0], dispersion: dispersion,
+        lightColor: [1.0, 1.0, 1.0], bandCount: dispersion ? 6 : 1,
         segments: WALLS, lenses: [], numRays: 4000, cookie: cookie,
     };
 }

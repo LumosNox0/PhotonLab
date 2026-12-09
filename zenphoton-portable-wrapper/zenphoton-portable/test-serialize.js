@@ -42,7 +42,7 @@ function makeRenderer(segments, lenses, w, h, lightX, lightY, exposure, lightCol
     r.lightX = lightX; r.lightY = lightY;
     r.exposure = exposure;
     r.lightColor = lightColor || [1.0, 1.0, 1.0];
-    r.dispersion = dispersion === undefined ? true : dispersion;
+    r.bandCount = dispersion === undefined ? 6 : (dispersion ? 6 : 1);
     // Stub out the worker-driven clear() so serialization can be tested headless.
     r.clear = function () {};
     return r;
@@ -82,7 +82,7 @@ check('v3 round-trip: light', r2.lightX === 150 && r2.lightY === 100, r2.lightX 
 check('v4 round-trip: light color preserved',
     Math.abs(r2.lightColor[0] - 1.0) < 0.01 && Math.abs(r2.lightColor[1] - 0.5) < 0.01 && Math.abs(r2.lightColor[2] - 0.25) < 0.01,
     'rgb=' + r2.lightColor.join(','));
-check('v4 round-trip: dispersion flag preserved', r2.dispersion === true, 'dispersion=' + r2.dispersion);
+check('v4 round-trip: dispersion flag preserved', r2.bandCount === 6, 'bandCount=' + r2.bandCount);
 
 // --- Segment default ior when omitted ---
 const segNoIor = new Segment(0, 0, 1, 1, 0, 0, 0);
@@ -187,7 +187,7 @@ check('v3 blob decodes (version dispatch)', r5.segments.length === 2 && r5.lense
 check('v3 decode: defaults to white light',
     Math.abs(r5.lightColor[0] - 1.0) < 0.01 && Math.abs(r5.lightColor[1] - 1.0) < 0.01 && Math.abs(r5.lightColor[2] - 1.0) < 0.01,
     'rgb=' + r5.lightColor.join(','));
-check('v3 decode: defaults to dispersion off', r5.dispersion === false, 'dispersion=' + r5.dispersion);
+check('v3 decode: defaults to dispersion off', r5.bandCount === 1, 'bandCount=' + r5.bandCount);
 
 console.log('\n' + (failures === 0 ? 'ALL SERIALIZATION TESTS PASSED' : failures + ' TEST(S) FAILED'));
 process.exit(failures === 0 ? 0 : 1);

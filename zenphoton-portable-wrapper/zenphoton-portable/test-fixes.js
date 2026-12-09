@@ -37,7 +37,7 @@ const WALLS = [
 function scene(lightColor, dispersion) {
     return {
         width: W, height: H, lightX: 100, lightY: 75, exposure: 0.5,
-        lightColor: lightColor, dispersion: dispersion,
+        lightColor: lightColor, bandCount: dispersion ? 6 : 1,
         segments: WALLS, lenses: [], numRays: 4000, cookie: 1,
     };
 }

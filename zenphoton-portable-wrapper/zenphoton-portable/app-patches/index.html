@@ -181,6 +181,10 @@
             color: rgba(255, 255, 240, 0.5);
             font-family: 'Verdana', sans-serif;
             font-size: 11px;
+            /* Thin dark outline so the number stays readable over the bright
+               slider fill (#d79e43) instead of drowning in it. */
+            text-shadow: 0 0 2px rgba(0, 0, 0, 0.8), 0 0 1px rgba(0, 0, 0, 0.9);
+            -webkit-text-stroke: 0.5px rgba(0, 0, 0, 0.6);
         }
 
         /* Light color controls: a native color picker (GUI swatch) and a hex
@@ -294,7 +298,7 @@
             <div class='ui-box' id='exposureSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Exposure</div>
             <div class='sep'>•</div>
             <div class='ui-box' id='lightColorBox'>Light<input type='color' id='lightColorPicker' value='#ffffff' /><input type='text' id='lightColorInput' value='#ffffff' maxlength='7' spellcheck='false' autocomplete='off' /></div>
-            <div class='ui-box ui-inactive' id='dispersionButton'>Dispersion</div>
+            <div class='ui-box' id='dispersionSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Dispersion</div>
 
             <div id='colophon'>
                 <a target="_blank" href="http://scanlime.org/category/projects/zen-photon-garden/">blog</a>
