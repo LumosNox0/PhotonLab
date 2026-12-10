@@ -263,12 +263,19 @@ else
             return if j >= n
 
 
-renderLoopColor = (arrays, bands, d, b) ->
+renderLoopColor = (arrays, bands, d, b, accurate) ->
     # Render a colored RGBA image from per-band histograms. Each pixel's color
     # is the sum over active bands of (band display color * band intensity *
     # band histogram count), scaled by the brightness factor b. Inactive bands
     # (intensity 0) are skipped, so a color only contributes the spectral bands
     # it actually contains. Alpha is always fully opaque.
+    #
+    # When accurate=true, apply a 3-tap horizontal blur to each band's counts
+    # before combining. This spreads each band's color into adjacent pixels,
+    # so spatially separated bands (which refract at different angles) overlap
+    # and produce a smooth gradient instead of distinct stripes. The blur is
+    # applied per-band before color combination, so the aggregate color is
+    # preserved (each band's total count is the same, just spread wider).
     i = 0
     j = 0
     nb = bands.length
@@ -281,7 +288,15 @@ renderLoopColor = (arrays, bands, d, b) ->
         bl = 0
         for k in [0...nb]
             band = bands[k]
-            v = arrays[k][j] * band.intensity * b
+            if accurate and n > 1
+                # 3-tap horizontal blur: blend counts from left, center, right
+                # neighbors. Don't wrap across row boundaries.
+                vC = arrays[k][j]
+                vL = if (j % width_) > 0 then arrays[k][j - 1] else 0
+                vR = if (j % width_) < width_ - 1 then arrays[k][j + 1] else 0
+                v = (vL * 0.25 + vC * 0.5 + vR * 0.25) * band.intensity * b
+            else
+                v = arrays[k][j] * band.intensity * b
             if v != 0
                 cr = band.color[0]
                 cg = band.color[1]
@@ -661,6 +676,57 @@ renderLoopColor = (arrays, bands, d, b) ->
         lensLocalX = 0
         lensLocalY = 0
 
+        # If the ray originates inside a lens body (e.g. the light source is
+        # placed at or near the lens edge or interior), initialize the ray state
+        # as being inside that lens. Without this, the first surface hit would be
+        # treated as an ENTRY (air->glass, eta=1/ior) when it should be an EXIT
+        # (glass->air, eta=ior/1). The refraction would be backwards, bending
+        # the ray in the wrong direction and producing distorted focusing,
+        # light trapped inside the lens, and wild intensity anomalies.
+        for lens in lenses
+            continue if lens._invalid
+            # Transform origin to lens-local coordinates.
+            lox = (origX - lens._cx)*lens._cos + (origY - lens._cy)*lens._sin
+            loy = -(origX - lens._cx)*lens._sin + (origY - lens._cy)*lens._cos
+            # Must be within the aperture.
+            if Math.abs(loy) > lens._a
+                continue
+            if lens._flat
+                # Flat slab: between front (-h) and back (+h) planes.
+                if lox > lens._frontX and lox < lens._backX
+                    insideLens = lens
+                    currentMedium = lens.ior + bandOffset
+                    break
+            else if lens._convex
+                # Convex: glass is the intersection of the two disk interiors.
+                # Inside both circles means inside the glass body.
+                oc1x = lox - lens._frontCx
+                oc1y = loy
+                if oc1x*oc1x + oc1y*oc1y > lens._R * lens._R
+                    continue
+                oc2x = lox - lens._backCx
+                oc2y = loy
+                if oc2x*oc2x + oc2y*oc2y > lens._R * lens._R
+                    continue
+                insideLens = lens
+                currentMedium = lens.ior + bandOffset
+                break
+            else
+                # Concave: glass is outside both circles, between the rim planes.
+                if lox < -lens._rimX or lox > lens._rimX
+                    continue
+                oc1x = lox - lens._frontCx
+                oc1y = loy
+                if oc1x*oc1x + oc1y*oc1y < lens._R * lens._R
+                    continue
+                oc2x = lox - lens._backCx
+                oc2y = loy
+                if oc2x*oc2x + oc2y*oc2y < lens._R * lens._R
+                    continue
+                insideLens = lens
+                currentMedium = lens.ior + bandOffset
+                break
+
         bounces = 1000
         while bounces--
             closestDist = 1e38
@@ -831,6 +897,16 @@ renderLoopColor = (arrays, bands, d, b) ->
                             lensNormalY = wny
                             lensLocalX = px
                             lensLocalY = py
+
+            # If the ray started inside a lens and hits that same lens, the hit
+            # is an EXIT (glass->air), not an entry. The dot-product test alone
+            # can't tell them apart: a ray inside the glass going toward the
+            # exit surface points against the outward normal, just like a ray
+            # entering from outside. Without this override, the ray would be
+            # refracted as air->glass (wrong direction, wrong eta) instead of
+            # glass->air.
+            if insideLens and closestLens is insideLens
+                lensIsEntry = false
 
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)
@@ -1191,7 +1267,8 @@ renderLoopColor = (arrays, bands, d, b) ->
         n = ((@width or 0) * (@height or 0))
     pix = new Uint8ClampedArray(4 * n)
     br = Math.exp(1 + 10 * msg.exposure) / @raysTraced
-    renderLoopColor(@accumulator, @bandInfo or [], pix, br)
+    width_ = @width or 0
+    renderLoopColor(@accumulator, @bandInfo or [], pix, br, msg.accurateDispersion)
 
     @postMessage({
         'job': msg.job,
