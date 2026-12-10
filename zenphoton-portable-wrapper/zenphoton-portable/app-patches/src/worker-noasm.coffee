@@ -263,7 +263,7 @@ else
             return if j >= n
 
 
-renderLoopColor = (arrays, bands, d, b, accurate) ->
+renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
     # Render a colored RGBA image from per-band histograms. Each pixel's color
     # is the sum over active bands of (band display color * band intensity *
     # band histogram count), scaled by the brightness factor b. Inactive bands
@@ -292,8 +292,8 @@ renderLoopColor = (arrays, bands, d, b, accurate) ->
                 # 3-tap horizontal blur: blend counts from left, center, right
                 # neighbors. Don't wrap across row boundaries.
                 vC = arrays[k][j]
-                vL = if (j % width_) > 0 then arrays[k][j - 1] else 0
-                vR = if (j % width_) < width_ - 1 then arrays[k][j + 1] else 0
+                vL = if (j % imgWidth) > 0 then arrays[k][j - 1] else 0
+                vR = if (j % imgWidth) < imgWidth - 1 then arrays[k][j + 1] else 0
                 v = (vL * 0.25 + vC * 0.5 + vR * 0.25) * band.intensity * b
             else
                 v = arrays[k][j] * band.intensity * b
@@ -1268,7 +1268,7 @@ renderLoopColor = (arrays, bands, d, b, accurate) ->
     pix = new Uint8ClampedArray(4 * n)
     br = Math.exp(1 + 10 * msg.exposure) / @raysTraced
     width_ = @width or 0
-    renderLoopColor(@accumulator, @bandInfo or [], pix, br, msg.accurateDispersion)
+    renderLoopColor(@accumulator, @bandInfo or [], pix, br, msg.accurateDispersion, width_)
 
     @postMessage({
         'job': msg.job,
