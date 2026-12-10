@@ -676,6 +676,57 @@ renderLoopColor = (arrays, bands, d, b, accurate) ->
         lensLocalX = 0
         lensLocalY = 0
 
+        # If the ray originates inside a lens body (e.g. the light source is
+        # placed at or near the lens edge or interior), initialize the ray state
+        # as being inside that lens. Without this, the first surface hit would be
+        # treated as an ENTRY (air->glass, eta=1/ior) when it should be an EXIT
+        # (glass->air, eta=ior/1). The refraction would be backwards, bending
+        # the ray in the wrong direction and producing distorted focusing,
+        # light trapped inside the lens, and wild intensity anomalies.
+        for lens in lenses
+            continue if lens._invalid
+            # Transform origin to lens-local coordinates.
+            lox = (origX - lens._cx)*lens._cos + (origY - lens._cy)*lens._sin
+            loy = -(origX - lens._cx)*lens._sin + (origY - lens._cy)*lens._cos
+            # Must be within the aperture.
+            if Math.abs(loy) > lens._a
+                continue
+            if lens._flat
+                # Flat slab: between front (-h) and back (+h) planes.
+                if lox > lens._frontX and lox < lens._backX
+                    insideLens = lens
+                    currentMedium = lens.ior + bandOffset
+                    break
+            else if lens._convex
+                # Convex: glass is the intersection of the two disk interiors.
+                # Inside both circles means inside the glass body.
+                oc1x = lox - lens._frontCx
+                oc1y = loy
+                if oc1x*oc1x + oc1y*oc1y > lens._R * lens._R
+                    continue
+                oc2x = lox - lens._backCx
+                oc2y = loy
+                if oc2x*oc2x + oc2y*oc2y > lens._R * lens._R
+                    continue
+                insideLens = lens
+                currentMedium = lens.ior + bandOffset
+                break
+            else
+                # Concave: glass is outside both circles, between the rim planes.
+                if lox < -lens._rimX or lox > lens._rimX
+                    continue
+                oc1x = lox - lens._frontCx
+                oc1y = loy
+                if oc1x*oc1x + oc1y*oc1y < lens._R * lens._R
+                    continue
+                oc2x = lox - lens._backCx
+                oc2y = loy
+                if oc2x*oc2x + oc2y*oc2y < lens._R * lens._R
+                    continue
+                insideLens = lens
+                currentMedium = lens.ior + bandOffset
+                break
+
         bounces = 1000
         while bounces--
             closestDist = 1e38
@@ -846,6 +897,16 @@ renderLoopColor = (arrays, bands, d, b, accurate) ->
                             lensNormalY = wny
                             lensLocalX = px
                             lensLocalY = py
+
+            # If the ray started inside a lens and hits that same lens, the hit
+            # is an EXIT (glass->air), not an entry. The dot-product test alone
+            # can't tell them apart: a ray inside the glass going toward the
+            # exit surface points against the outward normal, just like a ray
+            # entering from outside. Without this override, the ray would be
+            # refracted as air->glass (wrong direction, wrong eta) instead of
+            # glass->air.
+            if insideLens and closestLens is insideLens
+                lensIsEntry = false
 
             # Choose the closer hit: a lens surface or a wall segment.
             if closestLens and (!closestSeg or closestLensDist < closestDist)
