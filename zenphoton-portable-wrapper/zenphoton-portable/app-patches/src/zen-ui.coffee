@@ -362,8 +362,32 @@ class GardenUI
             d.valueChanged = (v) =>
                 @renderer.setDispersion(sliderToBand(v))
                 @showSliderValue(d, sliderToBand(v).toString())
+                @syncAccurateDispersionButton()
             d.beginChange = () => @undo.checkpoint()
             d.endChange = () => @updateLink()
+
+        # Accurate dispersion toggle: only visible when dispersion is active
+        # (bandCount > 1). When on, adjacent band display colors are blended
+        # so dispersed light appears as a smooth gradient rather than distinct
+        # stripes. Default is on (matches the renderer default).
+        @syncAccurateDispersionButton = =>
+            btn = $('#accurateDispersionButton')
+            if @renderer.bandCount > 1
+                btn.show()
+                if @renderer.accurateDispersion
+                    btn.removeClass('ui-inactive').addClass('ui-active')
+                else
+                    btn.removeClass('ui-active').addClass('ui-inactive')
+            else
+                btn.hide()
+
+        @syncAccurateDispersionButton()
+
+        $('#accurateDispersionButton')
+            .click (e) =>
+                @undo.checkpoint()
+                @renderer.setAccurateDispersion(!@renderer.accurateDispersion)
+                @syncAccurateDispersionButton()
 
         # Show existing segments when hovering over undo/redo/clear
         $('.show-segments-on-hover')
@@ -392,6 +416,7 @@ class GardenUI
                 @setSliderValue(@exposureSlider, @renderer.exposure)
                 @syncLightColorInput()
                 @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
+                @syncAccurateDispersionButton()
                 @updateLink()
 
         $('#redoButton').button()
@@ -402,6 +427,7 @@ class GardenUI
                 @setSliderValue(@exposureSlider, @renderer.exposure)
                 @syncLightColorInput()
                 @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
+                @syncAccurateDispersionButton()
                 @updateLink()
 
         $('#pngButton').button()
@@ -438,6 +464,7 @@ class GardenUI
                 @setSliderValue(@exposureSlider, @renderer.exposure)
                 @syncLightColorInput()
                 @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
+                @syncAccurateDispersionButton()
                 if @renderer.lenses.length
                     @syncCurvatureSlider(@renderer.lenses[0])
             catch
@@ -570,6 +597,7 @@ class GardenUI
     refreshSliderFills: () ->
         @setSliderValue(@exposureSlider, @renderer.exposure)
         @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
+        @syncAccurateDispersionButton()
         @setSliderValue(@iorSlider, @ior - 1.0)
         # Curvature slider: f in [-2500, 2500] maps to slider value in [0,1]
         # via 0.5 + (f / 5000) * 0.5 (same formula as the constructor's fToSlider).

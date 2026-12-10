@@ -112,6 +112,10 @@ class Renderer
         # spectrum). Refraction/Snell's law is always active.
         @lightColor = [1.0, 1.0, 1.0]
         @bandCount = 6
+        # Accurate dispersion: when on, adjacent band display colors are
+        # blended so the dispersed light appears as a smooth gradient rather
+        # than distinct stripes. Only active when bandCount > 1.
+        @accurateDispersion = true
 
         @resize()
 
@@ -274,6 +278,7 @@ class Renderer
             exposure: @exposure
             lightColor: @lightColor
             bandCount: @bandCount
+            accurateDispersion: @accurateDispersion
             segments: @walls.concat(@segments)
             lenses: @lenses
             cookie: @latestCookie
@@ -385,6 +390,15 @@ class Renderer
         else if bandCount > 10
             bandCount = 10
         @bandCount = bandCount
+        @clear()
+
+    setAccurateDispersion: (enabled) ->
+        # Toggle accurate dispersion: when on, adjacent band display colors
+        # are blended so dispersed light appears as a smooth gradient rather
+        # than distinct stripes. Only has an effect when bandCount > 1.
+        # The ray paths don't change (only display colors), but the histogram
+        # colors are different, so a re-trace is needed.
+        @accurateDispersion = !!enabled
         @clear()
 
     toDataURL: (mime) ->
@@ -615,6 +629,7 @@ class Renderer
             @lightY,
             @lightColor,
             @bandCount,
+            @accurateDispersion,
         ]
 
     cloneSegment: (s) ->
@@ -645,21 +660,24 @@ class Renderer
             @lightY,
             @lightColor,
             @bandCount,
+            @accurateDispersion,
         ] = record
         # Backward-compat: older snapshots (5 elements) have no color/band-count
         # fields; default to white light with dispersion off (bandCount=1).
         @lightColor = [1.0, 1.0, 1.0] unless @lightColor
         @bandCount = 1 unless @bandCount
+        @accurateDispersion = true unless @accurateDispersion
         @clear()
 
     getStateBlob: ->
         bytes = []
-        # v4 adds the light color (3 bytes RGB) and the dispersion toggle
+        # v5 adds the accurate-dispersion toggle (1 byte) after the v4 fields.
+        # v4 adds the light color (3 bytes RGB) and the dispersion band count
         # (1 byte) AFTER the lenses, so v0-v3 decoders (which stop after the
-        # lens block) still parse v4 blobs cleanly. v3 adds per-lens material
+        # lens block) still parse v4/v5 blobs cleanly. v3 adds per-lens material
         # fields; v2 (per-segment IOR), v1 (lenses, no segment IOR) and v0
         # (segments only) are still decodable below.
-        formatVersion = 4
+        formatVersion = 5
 
         push8 = (v) ->
             bytes.push(String.fromCharCode(v|0))
@@ -714,6 +732,8 @@ class Renderer
         push8F(@lightColor[1])
         push8F(@lightColor[2])
         push8(@bandCount ? 1 : 1)
+        # v5 trailing field: accurate-dispersion toggle (0 = off, 1 = on).
+        push8(@accurateDispersion ? 1 : 0)
 
         return bytes.join('')
 
@@ -725,7 +745,7 @@ class Renderer
         return unless typeof s == 'string'
         return if s.length == 0
         formatVersion = s.charCodeAt(0)
-        return unless formatVersion == 0 or formatVersion == 1 or formatVersion == 2 or formatVersion == 3 or formatVersion == 4
+        return unless formatVersion == 0 or formatVersion == 1 or formatVersion == 2 or formatVersion == 3 or formatVersion == 4 or formatVersion == 5
         if formatVersion == 0
             @setStateBlobV0(s)
         else if formatVersion == 1
@@ -739,8 +759,16 @@ class Renderer
             # original grayscale, undispersed rendering).
             @lightColor = [1.0, 1.0, 1.0]
             @bandCount = 1
+            @accurateDispersion = true
         else
             @setStateBlobV4(s)
+            # v4/v5 blobs: setStateBlobV4 decodes the trailing light color and
+            # band count. For v5, it also reads the accurate-dispersion byte.
+            # For v4 (no accurate-dispersion byte), default to true.
+            if formatVersion == 5
+                @accurateDispersion = s.charCodeAt(@v4TrailingOffset + 4) != 0
+            else
+                @accurateDispersion = true
         @clear()
 
     decode16: (s, n) ->
@@ -953,7 +981,8 @@ class Renderer
 
     setStateBlobV4: (s) ->
         # v4 is v3 plus the trailing light color (3 bytes RGB) and dispersion
-        # toggle (1 byte), read after the lens block.
+        # band count (1 byte), read after the lens block. v5 adds one more
+        # trailing byte for the accurate-dispersion toggle.
         @width = @decode16 s, 1
         @height = @decode16 s, 3
         @lightX = @decode16 s, 5
@@ -1018,4 +1047,7 @@ class Renderer
         ]
         bc = s.charCodeAt(o + 3)
         @bandCount = if bc >= 1 and bc <= 10 then bc else 1
+        # Remember the trailing offset so setStateBlob can read the v5
+        # accurate-dispersion byte (at o+4) for v5 blobs.
+        @v4TrailingOffset = o
 
