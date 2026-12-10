@@ -335,6 +335,7 @@ renderLoopColor = (arrays, bands, d, b) ->
         bandCount = 1
     else if bandCount > NUM_BANDS
         bandCount = NUM_BANDS
+    accurateDispersion = msg.accurateDispersion
 
     lr = lightColor[0] or 0.0
     lg = lightColor[1] or 0.0
@@ -395,6 +396,39 @@ renderLoopColor = (arrays, bands, d, b) ->
             color: [lr, lg, lb],
             counts: new Uint32Array(width * height),
         })
+
+    # Accurate dispersion: blend each band's display color with its neighbors'
+    # colors so adjacent bands share color space, producing a smooth gradient
+    # instead of distinct stripes. Each band still traces independently with
+    # its own IOR, but the display colors overlap. The normalization below
+    # still runs on the blended colors, so the aggregate matches the light.
+    if accurateDispersion and bandCount > 1 and activeBands.length > 1
+        # Save raw spectral colors before blending, then compute blended colors.
+        rawColors = (band.color.slice() for band in activeBands)
+        nb = activeBands.length
+        for k in [0...nb]
+            r = 0.0
+            g = 0.0
+            b = 0.0
+            wSum = 0.0
+            # Triangular weight: each band blends with itself (weight 1.0)
+            # and up to 2 neighbors on each side (weight 0.5, 0.25).
+            for d in [-2...3]
+                j = k + d
+                if j < 0 or j >= nb
+                    continue
+                weight = 1.0 - Math.abs(d) * 0.5
+                if weight <= 0.0
+                    continue
+                src = rawColors[j]
+                r += weight * src[0]
+                g += weight * src[1]
+                b += weight * src[2]
+                wSum += weight
+            if wSum > 0.0
+                activeBands[k].color[0] = r / wSum
+                activeBands[k].color[1] = g / wSum
+                activeBands[k].color[2] = b / wSum
 
     if bandCount > 1
         # Normalize band colors so the aggregate (undisplaced) rendered color

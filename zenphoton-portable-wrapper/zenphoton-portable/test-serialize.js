@@ -43,6 +43,7 @@ function makeRenderer(segments, lenses, w, h, lightX, lightY, exposure, lightCol
     r.exposure = exposure;
     r.lightColor = lightColor || [1.0, 1.0, 1.0];
     r.bandCount = dispersion === undefined ? 6 : (dispersion ? 6 : 1);
+    r.accurateDispersion = true;
     // Stub out the worker-driven clear() so serialization can be tested headless.
     r.clear = function () {};
     return r;
@@ -56,9 +57,9 @@ const lenses = [{ x0: 60, y0: 100, x1: 140, y1: 100, r: 40, f: 30, ior: 1.5,
     diffuse: 0.1, reflective: 0.7, transmissive: 0.2 }];
 const r = makeRenderer(segs, lenses, 300, 200, 150, 100, 0.5, [1.0, 0.5, 0.25], true);
 
-// --- v4 round-trip preserves segment IOR + lens IOR + lens materials + light color + dispersion ---
+// --- v5 round-trip preserves segment IOR + lens IOR + lens materials + light color + dispersion ---
 const blob = r.getStateBlob();
-check('blob version byte is 4', blob.charCodeAt(0) === 4, 'got ' + blob.charCodeAt(0));
+check('blob version byte is 5', blob.charCodeAt(0) === 5, 'got ' + blob.charCodeAt(0));
 
 const r2 = makeRenderer([], [], 0, 0, 0, 0, 0);
 r2.setStateBlob(blob);
@@ -79,10 +80,11 @@ check('v3 round-trip: lens reflective', Math.abs(r2.lenses[0].reflective - 0.7) 
 check('v3 round-trip: lens transmissive', Math.abs(r2.lenses[0].transmissive - 0.2) < 0.01, 'got ' + r2.lenses[0].transmissive);
 check('v3 round-trip: dimensions', r2.width === 300 && r2.height === 200, r2.width + 'x' + r2.height);
 check('v3 round-trip: light', r2.lightX === 150 && r2.lightY === 100, r2.lightX + ',' + r2.lightY);
-check('v4 round-trip: light color preserved',
+check('v5 round-trip: light color preserved',
     Math.abs(r2.lightColor[0] - 1.0) < 0.01 && Math.abs(r2.lightColor[1] - 0.5) < 0.01 && Math.abs(r2.lightColor[2] - 0.25) < 0.01,
     'rgb=' + r2.lightColor.join(','));
-check('v4 round-trip: dispersion flag preserved', r2.bandCount === 6, 'bandCount=' + r2.bandCount);
+check('v5 round-trip: band count preserved', r2.bandCount === 6, 'bandCount=' + r2.bandCount);
+check('v5 round-trip: accurate dispersion preserved', r2.accurateDispersion === true, 'accurateDispersion=' + r2.accurateDispersion);
 
 // --- Segment default ior when omitted ---
 const segNoIor = new Segment(0, 0, 1, 1, 0, 0, 0);
