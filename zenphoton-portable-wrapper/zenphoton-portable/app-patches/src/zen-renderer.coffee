@@ -58,6 +58,11 @@ class Renderer
     kMaxBatchSeconds = 4.0          # Longest batch workload, in estimated seconds
     kBatchSizeFactor = 0.1          # Scale factor for total rays traced -> batch size
 
+    # Quality levels: 1 = low, 2 = medium, 3 = high. Each level scales the
+    # batch ray count and interactive target FPS. Lower quality = faster but
+    # coarser rendering; higher quality = slower but smoother.
+    kQualityFactors = [0.3, 1.0, 2.5]
+
     callback: () ->
 
     constructor: (canvasId) ->
@@ -117,6 +122,15 @@ class Renderer
         # than distinct stripes. Only active when bandCount > 1.
         @accurateDispersion = true
 
+        # Render quality: 1 = low, 2 = medium, 3 = high. Scales the number
+        # of rays per batch and the interactive target FPS.
+        @quality = 2
+
+        # Stats tracking: render timing for the stats panel.
+        @lastRenderTimeMs = 0
+        @lastFPS = 0
+        @lastRenderTimestamp = 0
+
         @resize()
 
     browserSupported: ->
@@ -161,9 +175,20 @@ class Renderer
         w = new Worker(@workerURI)
         w._numPending = 0
         w._cookie = 0
+        # Surface worker errors to the console. Without this, an exception in
+        # the worker silently terminates it, producing a black screen with no
+        # render response -- the same symptom as a render that never completes.
+        w.addEventListener 'error', (event) =>
+            console.error('Worker error:', event.message, event.filename, event.lineno, event.colno)
         w.addEventListener 'message', (event) =>
             w = event.target
             msg = event.data
+
+            # Worker posted an error (from the try/catch in onmessage).
+            if msg.job == 'error'
+                console.error('Worker job error:', msg.error, msg.stack)
+                w._numPending--
+                return
 
             # The worker just finished something!
             w._numPending--
@@ -175,6 +200,13 @@ class Renderer
                 @raysTraced = msg.raysTraced
                 @pixelImage.data.set new Uint8ClampedArray msg.pixels
                 @updateSpeedEstimate()
+
+                # Track render time and FPS for the stats panel.
+                now = Date.now()
+                @lastRenderTimeMs = now - @lastRenderTimestamp if @lastRenderTimestamp
+                @lastRenderTimestamp = now
+                if @lastRenderTimeMs > 0
+                    @lastFPS = Math.round(1000 / @lastRenderTimeMs)
 
                 # Redraw the canvas and update our UI.
                 @redraw()
@@ -295,9 +327,13 @@ class Renderer
         # work per ray), corrupting the speedEstimate feedback loop and stalling
         # the progressive fill-in -- batches grow ever larger and take ever
         # longer, so the image never fills in gradually.
-        numRays = 0 | Math.min(kMaxBatchSeconds * @speedEstimate,
-                      Math.max(kMinBatchRays,
-                      Math.max(kMinBatchSeconds * @speedEstimate, @raysTraced * kBatchSizeFactor)))
+        # Quality level scales the batch ray count, so higher quality gets
+        # longer batches (more rays per batch) and lower quality gets shorter
+        # batches for faster interactive updates.
+        qf = kQualityFactors[@quality - 1]
+        numRays = 0 | Math.min(kMaxBatchSeconds * @speedEstimate * qf,
+                      Math.max(kMinBatchRays * qf,
+                      Math.max(kMinBatchSeconds * @speedEstimate * qf, @raysTraced * kBatchSizeFactor * qf)))
 
         for w in @batch
             continue if w._numPending
@@ -344,8 +380,9 @@ class Renderer
         # band-count multiplier: the worker traces one path per active band per
         # ray and normalizes luminance, so the base count is correct. A
         # multiplier would make the first frame bandCount^2 times the work and
-        # stall interactivity.
-        numRays = 0 | Math.max(kMinBatchRays, @speedEstimate / kInteractiveTargetFPS)
+        # stall interactivity. Quality level scales the ray count.
+        qf = kQualityFactors[@quality - 1]
+        numRays = 0 | Math.max(kMinBatchRays * qf, (@speedEstimate / kInteractiveTargetFPS) * qf)
 
         @interactive._numPending++
         @interactive.postMessage @sceneMessage
@@ -400,6 +437,32 @@ class Renderer
         # colors are different, so a re-trace is needed.
         @accurateDispersion = !!enabled
         @clear()
+
+    setQuality: (level) ->
+        # Set render quality (1 = low, 2 = medium, 3 = high). Scales the
+        # number of rays per batch and the interactive target FPS. Lower
+        # quality renders faster but coarser; higher quality is slower but
+        # smoother. A re-trace is needed since the ray count changes.
+        if level < 1
+            level = 1
+        else if level > 3
+            level = 3
+        @quality = level
+        @clear()
+
+    getStats: ->
+        # Return a snapshot of current rendering statistics for the UI stats
+        # panel. Rays traced and speed are always meaningful; render time and
+        # FPS are 0 until the first render completes.
+        return {
+            raysTraced: @raysTraced
+            raySpeed: @raysPerSecond()
+            renderTimeMs: @lastRenderTimeMs
+            fps: @lastFPS
+            segmentCount: @segments.length
+            lensCount: @lenses.length
+            quality: @quality
+        }
 
     toDataURL: (mime) ->
         # Return rendered image data
@@ -630,6 +693,7 @@ class Renderer
             @lightColor,
             @bandCount,
             @accurateDispersion,
+            @quality,
         ]
 
     cloneSegment: (s) ->
@@ -661,23 +725,26 @@ class Renderer
             @lightColor,
             @bandCount,
             @accurateDispersion,
+            @quality,
         ] = record
         # Backward-compat: older snapshots (5 elements) have no color/band-count
         # fields; default to white light with dispersion off (bandCount=1).
         @lightColor = [1.0, 1.0, 1.0] unless @lightColor
         @bandCount = 1 unless @bandCount
         @accurateDispersion = true unless @accurateDispersion
+        @quality = 2 unless @quality
         @clear()
 
     getStateBlob: ->
         bytes = []
+        # v6 adds the render quality level (1 byte) after the v5 fields.
         # v5 adds the accurate-dispersion toggle (1 byte) after the v4 fields.
         # v4 adds the light color (3 bytes RGB) and the dispersion band count
         # (1 byte) AFTER the lenses, so v0-v3 decoders (which stop after the
-        # lens block) still parse v4/v5 blobs cleanly. v3 adds per-lens material
+        # lens block) still parse v4/v5/v6 blobs cleanly. v3 adds per-lens material
         # fields; v2 (per-segment IOR), v1 (lenses, no segment IOR) and v0
         # (segments only) are still decodable below.
-        formatVersion = 5
+        formatVersion = 6
 
         push8 = (v) ->
             bytes.push(String.fromCharCode(v|0))
@@ -734,6 +801,8 @@ class Renderer
         push8(@bandCount ? 1 : 1)
         # v5 trailing field: accurate-dispersion toggle (0 = off, 1 = on).
         push8(@accurateDispersion ? 1 : 0)
+        # v6 trailing field: render quality (1 = low, 2 = medium, 3 = high).
+        push8(@quality ? 2)
 
         return bytes.join('')
 
@@ -745,7 +814,7 @@ class Renderer
         return unless typeof s == 'string'
         return if s.length == 0
         formatVersion = s.charCodeAt(0)
-        return unless formatVersion == 0 or formatVersion == 1 or formatVersion == 2 or formatVersion == 3 or formatVersion == 4 or formatVersion == 5
+        return unless formatVersion == 0 or formatVersion == 1 or formatVersion == 2 or formatVersion == 3 or formatVersion == 4 or formatVersion == 5 or formatVersion == 6
         if formatVersion == 0
             @setStateBlobV0(s)
         else if formatVersion == 1
@@ -762,13 +831,20 @@ class Renderer
             @accurateDispersion = true
         else
             @setStateBlobV4(s)
-            # v4/v5 blobs: setStateBlobV4 decodes the trailing light color and
-            # band count. For v5, it also reads the accurate-dispersion byte.
+            # v4/v5/v6 blobs: setStateBlobV4 decodes the trailing light color and
+            # band count. For v5/v6, it also reads the accurate-dispersion byte.
             # For v4 (no accurate-dispersion byte), default to true.
-            if formatVersion == 5
+            if formatVersion == 5 or formatVersion == 6
                 @accurateDispersion = s.charCodeAt(@v4TrailingOffset + 4) != 0
             else
                 @accurateDispersion = true
+            # v6 adds a render quality byte after the accurate-dispersion byte.
+            # For v5/v4 (no quality byte), default to medium (2).
+            if formatVersion == 6
+                @quality = s.charCodeAt(@v4TrailingOffset + 5)
+                @quality = 2 if @quality < 1 or @quality > 3
+            else
+                @quality = 2
         @clear()
 
     decode16: (s, n) ->

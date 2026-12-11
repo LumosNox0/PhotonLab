@@ -300,6 +300,26 @@
             <div class='ui-box' id='lightColorBox'>Light<input type='color' id='lightColorPicker' value='#ffffff' /><input type='text' id='lightColorInput' value='#ffffff' maxlength='7' spellcheck='false' autocomplete='off' /></div>
             <div class='ui-box' id='dispersionSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Dispersion</div>
             <div class='ui-box ui-inactive' id='accurateDispersionButton' style='display:none'>Accurate Dispersion</div>
+            <div class='sep'>•</div>
+            <div class='ui-box ui-inactive' id='qualityLowButton'>Quality: Low</div>
+            <div class='ui-box ui-active' id='qualityMediumButton'>Quality: Medium</div>
+            <div class='ui-box ui-inactive' id='qualityHighButton'>Quality: High</div>
+
+            <div id='helpOverlay' style='display:none;margin-top:8px'>
+                <div class='ui-box' style='cursor:default'>
+                    <div style='font-weight:bold;margin-bottom:4px'>Help</div>
+                    <div style='font-size:11px;line-height:1.5'>
+                        Draw: click and drag<br/>
+                        Move light: shift-drag<br/>
+                        Place lens: ctrl-drag<br/>
+                        Undo: Ctrl+Z<br/>
+                        Redo: Ctrl+Y<br/>
+                        Fullscreen: F or click &#10218;<br/>
+                        Accurate dispersion: A<br/>
+                        Quality: Q (cycle)
+                    </div>
+                </div>
+            </div>
 
             <div id='colophon'>
                 <a target="_blank" href="http://scanlime.org/category/projects/zen-photon-garden/">blog</a>
@@ -307,9 +327,17 @@
             </div>
 
             <div id='stats'>
-                <span class='label'>Rays traced:</span><span id='raysTraced'>0</span>
+                <span class='label'>Rays:</span><span id='raysTraced'>0</span>
                 <span class='sep'>•</span>
-                <span class='label'>Speed:</span><span id='raySpeed'>0</span> rays/sec
+                <span class='label'>Speed:</span><span id='raySpeed'>0</span> r/s
+                <span class='sep'>•</span>
+                <span class='label'>FPS:</span><span id='statFPS'>0</span>
+                <span class='sep'>•</span>
+                <span class='label'>Render:</span><span id='statRenderTime'>0</span>ms
+                <span class='sep'>•</span>
+                <span class='label'>Segments:</span><span id='statSegments'>0</span>
+                <span class='sep'>•</span>
+                <span class='label'>Lenses:</span><span id='statLenses'>0</span>
             </div>
         </div>
 

@@ -168,8 +168,13 @@ class GardenUI
                 @setSliderValue(@curvatureSlider, fToSlider(f), f.toFixed(0))
 
         @renderer.callback = () =>
-            $('#raysTraced').text(@renderer.raysTraced)
-            $('#raySpeed').text(@renderer.raysPerSecond()|0)
+            stats = @renderer.getStats()
+            $('#raysTraced').text(stats.raysTraced)
+            $('#raySpeed').text(stats.raySpeed|0)
+            $('#statFPS').text(stats.fps)
+            $('#statRenderTime').text(stats.renderTimeMs)
+            $('#statSegments').text(stats.segmentCount)
+            $('#statLenses').text(stats.lensCount)
 
         $('#histogramImage')
             .bind 'contextmenu', (e) =>
@@ -389,6 +394,52 @@ class GardenUI
                 @renderer.setAccurateDispersion(!@renderer.accurateDispersion)
                 @syncAccurateDispersionButton()
 
+        # Quality buttons: Low / Medium / High. Sets the render quality level,
+        # which scales the number of rays per batch. Medium is the default.
+        @syncQualityButtons = =>
+            level = @renderer.quality
+            $('#qualityLowButton')
+                .toggleClass('ui-active', level == 1)
+                .toggleClass('ui-inactive', level != 1)
+            $('#qualityMediumButton')
+                .toggleClass('ui-active', level == 2)
+                .toggleClass('ui-inactive', level != 2)
+            $('#qualityHighButton')
+                .toggleClass('ui-active', level == 3)
+                .toggleClass('ui-inactive', level != 3)
+
+        @syncQualityButtons()
+
+        $('#qualityLowButton')
+            .click () =>
+                @undo.checkpoint()
+                @renderer.setQuality(1)
+                @syncQualityButtons()
+                @updateLink()
+        $('#qualityMediumButton')
+            .click () =>
+                @undo.checkpoint()
+                @renderer.setQuality(2)
+                @syncQualityButtons()
+                @updateLink()
+        $('#qualityHighButton')
+            .click () =>
+                @undo.checkpoint()
+                @renderer.setQuality(3)
+                @syncQualityButtons()
+                @updateLink()
+
+        # Help overlay: toggle a small documentation panel in the left column.
+        @syncHelpOverlay = (show) =>
+            if show == null
+                show = $('#helpOverlay').css('display') == 'none'
+            $('#helpOverlay').toggle(show)
+
+        # Click on the stats panel area to toggle help (subtle affordance).
+        $('#stats')
+            .click () =>
+                @syncHelpOverlay()
+
         # Show existing segments when hovering over undo/redo/clear
         $('.show-segments-on-hover')
             .mouseenter (e) =>
@@ -417,6 +468,7 @@ class GardenUI
                 @syncLightColorInput()
                 @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
                 @syncAccurateDispersionButton()
+                @syncQualityButtons()
                 @updateLink()
 
         $('#redoButton').button()
@@ -428,6 +480,7 @@ class GardenUI
                 @syncLightColorInput()
                 @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
                 @syncAccurateDispersionButton()
+                @syncQualityButtons()
                 @updateLink()
 
         $('#pngButton').button()
@@ -453,6 +506,30 @@ class GardenUI
             .click () =>
                 @toggleFullscreen()
 
+        # Keyboard shortcuts: Q cycles quality (Low -> Medium -> High -> Low),
+        # H toggles the help overlay. F toggles fullscreen. These are global
+        # shortcuts that work regardless of focus, but are ignored when the
+        # user is typing in a text input (e.g. the hex color field).
+        $(document).keydown (e) =>
+            return if e.target.tagName == 'INPUT'
+            key = String.fromCharCode(e.keyCode).toLowerCase()
+            if key == 'q'
+                e.preventDefault()
+                @undo.checkpoint()
+                nextQuality = switch @renderer.quality
+                    when 1 then 2
+                    when 2 then 3
+                    else 1
+                @renderer.setQuality(nextQuality)
+                @syncQualityButtons()
+                @updateLink()
+            else if key == 'h'
+                e.preventDefault()
+                @syncHelpOverlay()
+            else if key == 'f'
+                e.preventDefault()
+                @toggleFullscreen()
+
         # Load saved state, if any. The hash is user-controlled (from a shared
         # link), so a truncated or malformed value must not crash startup.
         # Wrap the decode in try/catch and fall back to a fresh scene, clearing
@@ -465,6 +542,7 @@ class GardenUI
                 @syncLightColorInput()
                 @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
                 @syncAccurateDispersionButton()
+                @syncQualityButtons()
                 if @renderer.lenses.length
                     @syncCurvatureSlider(@renderer.lenses[0])
             catch

@@ -1296,4 +1296,15 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
 
 @onmessage = (event) =>
     msg = event.data
-    this['job_' + msg.job](msg)
+    try
+        this['job_' + msg.job](msg)
+    catch e
+        # Surface worker-side exceptions to the main thread instead of
+        # silently terminating the worker. A crashed worker produces a black
+        # screen with no render response, which is indistinguishable from a
+        # render that never completes. The renderer logs this to the console.
+        @postMessage({
+            'job': 'error'
+            'error': e.message or String(e)
+            'stack': e.stack or ''
+        })
