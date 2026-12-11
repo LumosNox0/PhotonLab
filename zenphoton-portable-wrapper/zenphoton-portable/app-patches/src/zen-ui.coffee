@@ -71,6 +71,9 @@ class GardenUI
         @ior = 1.5
         @placingLens = null
 
+        # Selection state: @selected is null or {type: 'segment'|'lens', index: n}
+        @selected = null
+
         # First thing first, check compatibility. If we're good, hide the error message and show the help.
         # If not, bail out now.
         return unless @renderer.browserSupported()
@@ -89,9 +92,14 @@ class GardenUI
             # now that the columns have real dimensions so the fills render.
             @refreshSliderFills())
 
-        # Set up our 'exposure' slider. All sliders are horizontal HSliders,
-        # matching the material sliders. The numeric value is shown in a
-        # .slider-val label on the right side of each slider.
+        # ---- Collapsible sections ----
+        # Click a section header to toggle its body. Start with all expanded.
+        $('[data-section]').each (i, el) =>
+            $(el).click (e) =>
+                e.stopPropagation()
+                @toggleSection($(el).data('section'))
+
+        # ---- Exposure slider ----
         do (e = @exposureSlider = new HSlider $('#exposureSlider')) =>
             @setSliderValue(e, @renderer.exposure)
             e.valueChanged = (v) =>
@@ -100,18 +108,16 @@ class GardenUI
             e.beginChange = () => @undo.checkpoint()
             e.endChange = () => @updateLink()
 
-        # Set up the 'ior' (index of refraction) slider. The slider range [0,1]
-        # maps to ior [1.0, 2.0]. It sets the ior for whatever is being drawn or
-        # tuned: the lens currently being tuned, or the line currently being
-        # drawn. The ior only has an optical effect on transmissive lines/lenses
-        # (the worker refracts on the transmissive branch), so a non-transmissive
-        # line's ior is simply ignored.
-        #
-        # The slider is "static": valueChanged fires on every mousemove during a
-        # drag and only updates the target ior -- it does not re-trace the
-        # scene, which would drag the ior around and re-render on every pixel
-        # of movement. The ior is applied to the active lens or the segment
-        # being drawn on endChange, when the drag finishes.
+        # ---- Light intensity slider ----
+        do (li = @lightIntensitySlider = new HSlider $('#lightIntensitySlider')) =>
+            @setSliderValue(li, @renderer.lightIntensity / 3.0, @renderer.lightIntensity.toFixed(2))
+            li.valueChanged = (v) =>
+                @renderer.setLightIntensity(v * 3.0)
+                @showSliderValue(li, (v * 3.0).toFixed(2))
+            li.beginChange = () => @undo.checkpoint()
+            li.endChange = () => @updateLink()
+
+        # ---- IOR slider ----
         do (i = @iorSlider = new HSlider $('#iorSlider')) =>
             @setSliderValue(i, @ior - 1.0)
             i.valueChanged = (v) =>
@@ -119,54 +125,32 @@ class GardenUI
                 @showSliderValue(i, @ior.toFixed(2))
             i.beginChange = () => @undo.checkpoint()
             i.endChange = () =>
-                if @placingLens
-                    @placingLens.ior = @ior
-                    @renderer.clear()
-                    @renderer.redraw()
-                else if @drawingSegment
-                    s = @renderer.segments[@renderer.segments.length - 1]
-                    if s
-                        s.ior = @ior
-                        @renderer.clear()
+                @applyIorToTarget()
                 @updateLink()
 
-        # Set up the 'curvature' slider. The slider range [0,1] maps to a signed
-        # lens curvature f in [-2500, +2500]: the midpoint (0.5) is flat, the
-        # right half is convex (f>0, converging), the left half is concave
-        # (f<0, diverging). It sets the curvature for whatever lens is being
-        # tuned or placed. Curvature is what actually bends light -- a flat lens
-        # (f=0) has zero optical power and lets light pass straight through --
-        # so this slider is the primary, direct way to make a lens affect light.
-        # (Curvature is set only by this slider; there is no cursor-based tuning.)
-        #
-        # As with the ior slider, valueChanged fires on every mousemove and only
-        # updates the target curvature -- the scene is re-traced on endChange.
+        # ---- Curvature slider ----
         fMin = -2500.0
         fMax = 2500.0
         fToSlider = (f) -> 0.5 + (f - 0.0) / (fMax - fMin) * 0.5
         sliderToF = (v) -> (v - 0.5) * (fMax - fMin)
         do (c = @curvatureSlider = new HSlider $('#curvatureSlider')) =>
-            @curvature = 800.0   # default convex curvature so a placed lens bends light
+            @curvature = 800.0
             @setSliderValue(c, fToSlider(@curvature), @curvature.toFixed(0))
             c.valueChanged = (v) =>
                 @curvature = sliderToF(v)
                 @showSliderValue(c, @curvature.toFixed(0))
             c.beginChange = () => @undo.checkpoint()
             c.endChange = () =>
-                if @placingLens
-                    @placingLens.f = @curvature
-                    @renderer.clear()
-                    @renderer.redraw()
+                @applyCurvatureToTarget()
                 @updateLink()
 
-        # Reflect a lens's curvature in the curvature slider (used when a lens
-        # is selected for tuning.)
-        @syncCurvatureSlider = (lens) =>
+        @syncCurvatureSlider = (lens) ->
             if lens
                 f = lens.f or 0
                 @curvature = f
                 @setSliderValue(@curvatureSlider, fToSlider(f), f.toFixed(0))
 
+        # ---- Stats callback ----
         @renderer.callback = () =>
             stats = @renderer.getStats()
             $('#raysTraced').text(stats.raysTraced)
@@ -176,6 +160,7 @@ class GardenUI
             $('#statSegments').text(stats.segmentCount)
             $('#statLenses').text(stats.lensCount)
 
+        # ---- Canvas interaction: draw, place lens, move light, select ----
         $('#histogramImage')
             .bind 'contextmenu', (e) =>
                 e.preventDefault()
@@ -186,22 +171,14 @@ class GardenUI
                 xy = @mouseXY e
 
                 if e.shiftKey
-                    # Moving light! This is a semi-hidden feature until I design a multi-tool
-                    # UI that seems appropriately Zen. But anyway, how Zen is it to try and move
-                    # the sun anyway? In the mean-time, shift-drag will do it.
-
+                    # Moving light! Shift-drag to reposition the light source.
                     @undo.checkpoint()
                     @movingLight = true
                     @renderer.moveLight xy
                     @renderer.clear()
 
                 else if e.ctrlKey
-                    # Ctrl+drag: place a lens, created exactly like a line -- the
-                    # lens starts where the drag begins and ends where it ends,
-                    # and its axis is the drag direction (so its rotation follows
-                    # the drag). Ctrl+drag is used instead of a right-click
-                    # because button identity is unreliable across
-                    # platforms/wrappers, so a modifier key is a robust trigger.
+                    # Ctrl+drag: place a lens, created exactly like a line.
                     @undo.checkpoint()
                     @placingLens = {
                         x0: xy[0], y0: xy[1], x1: xy[0], y1: xy[1],
@@ -214,13 +191,10 @@ class GardenUI
                     @renderer.redraw()
 
                 else
-                    # Left button: start drawing a wall. A placed lens is
-                    # immutable -- its curvature, material and ior are fixed at
-                    # placement time -- so clicking on a lens does nothing (it
-                    # does not select the lens for tuning and does not start a
-                    # line through it). Only empty space starts a line.
-                    lens = @lensAt xy[0], xy[1]
-                    if not lens
+                    # Left button: try to select an existing object first.
+                    # If nothing is hit, start drawing a wall.
+                    @selectAt xy[0], xy[1]
+                    if not @selected
                         @lineToolBegin e
 
             .bind 'touchstart', (e) =>
@@ -263,12 +237,6 @@ class GardenUI
                 xy = @mouseXY e
 
                 if @placingLens
-                    # Update the in-progress lens: the drag defines the lens's
-                    # extent and rotation exactly like a line -- the lens starts
-                    # at the drag start (x0,y0) and ends at the current cursor
-                    # (x1,y1), so its axis (and therefore its rotation) follows
-                    # the drag direction. The half-thickness r stays fixed. The
-                    # curvature is set by the curvature slider, not by the cursor.
                     @placingLens.x1 = xy[0]
                     @placingLens.y1 = xy[1]
                     @renderer.previewLens = @placingLens
@@ -284,28 +252,15 @@ class GardenUI
                     @renderer.clear()
                     e.preventDefault()
 
-        # Material sliders default to a fully transmissive lens (diffuse=0,
-        # reflective=0, transmissive=1): a lens is meant to transmit light and
-        # bend it, not scatter it. A diffuse=1 default made every placed lens a
-        # diffuse scatterer (the material roll always hit the diffuse branch),
-        # so lenses never transmitted or reflected. Raise reflective to make a
-        # mirror lens, or diffuse to make a scatterer, before drawing.
+        # ---- Material sliders ----
         @material = [
             @initMaterialSlider('#diffuseSlider', 0.0),
             @initMaterialSlider('#reflectiveSlider', 0.0),
             @initMaterialSlider('#transmissiveSlider', 1.0),
         ]
 
-        # Light color picker: ANY color, hex input only. A plain text field
-        # accepting any #rrggbb value -- no native color widget, no swatches.
-        # On commit (change / Enter / blur) the hex is parsed to RGB [0,1] and
-        # the scene is re-traced, because the band decomposition depends on the
-        # color. Invalid hex is ignored (the field keeps its previous value).
-        # Both a native color picker (GUI swatch) and a hex text field accept
-        # any #rrggbb value and are kept in sync: picking a color rewrites the
-        # hex field, and typing a hex updates the picker's swatch.
+        # ---- Light color picker ----
         do (input = $('#lightColorInput'), picker = $('#lightColorPicker')) =>
-            # Hex -> RGB [0,1] for a valid #rrggbb (optional leading #).
             @parseHexColor = (hex) ->
                 m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex).trim())
                 return null unless m
@@ -316,14 +271,12 @@ class GardenUI
                     (n & 255) / 255.0
                 ]
 
-            # RGB [0,1] -> canonical #rrggbb for display.
             @rgbToHex = (rgb) ->
                 hex = '#'
                 for v in rgb
                     hex += ('00' + Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16)).slice(-2)
                 return hex
 
-            # Push the renderer's current color into BOTH controls.
             @syncLightColorInput = =>
                 hex = @rgbToHex(@renderer.lightColor)
                 input.val(hex)
@@ -331,7 +284,6 @@ class GardenUI
 
             @syncLightColorInput()
 
-            # Commit a hex string from either control: parse, checkpoint, re-trace.
             commitLightColor = (hex) =>
                 rgb = @parseHexColor(hex)
                 return unless rgb
@@ -341,26 +293,50 @@ class GardenUI
 
             input.on 'change', => commitLightColor(input.val())
             input.on 'keydown', (e) =>
-                # Enter commits the hex.
                 if e.keyCode == 13
                     e.preventDefault()
                     input.trigger('change')
-            # Keep clicks/drags on the field from bubbling to the ui-box (which
-            # would otherwise be treated as a button press).
             input.on 'mousedown click', (e) -> e.stopPropagation()
 
-            # Native color picker: fires 'change' with a #rrggbb value whenever
-            # the user picks a new color. Reuse the same commit path.
             picker.on 'change', => commitLightColor(picker.val())
             picker.on 'mousedown click', (e) -> e.stopPropagation()
 
-        # Dispersion amount slider (1-10 bands): controls how many spectral
-        # bands the light splits into. 1 = no dispersion (single band, base
-        # IOR, color preserved); higher = more bands, each refracting at its
-        # own wavelength-dependent IOR (a wider rainbow through lenses).
-        # Refraction/Snell's law is always active either way.
+        # ---- Segment color picker (visible when a segment is selected) ----
+        do (sInput = $('#segmentColorInput'), sPicker = $('#segmentColorPicker')) =>
+            commitSegmentColor = (hex) =>
+                rgb = @parseHexColor(hex)
+                return unless rgb
+                if @selected and @selected.type == 'segment'
+                    seg = @renderer.segments[@selected.index]
+                    return unless seg
+                    @undo.checkpoint()
+                    seg.color = [rgb[0], rgb[1], rgb[2]]
+                    @renderer.clear()
+                    @updateLink()
+
+            sInput.on 'change', => commitSegmentColor(sInput.val())
+            sInput.on 'keydown', (e) =>
+                if e.keyCode == 13
+                    e.preventDefault()
+                    sInput.trigger('change')
+            sInput.on 'mousedown click', (e) -> e.stopPropagation()
+
+            sPicker.on 'change', => commitSegmentColor(sPicker.val())
+            sPicker.on 'mousedown click', (e) -> e.stopPropagation()
+
+            @syncSegmentColorInput = =>
+                if @selected and @selected.type == 'segment'
+                    seg = @renderer.segments[@selected.index]
+                    if seg
+                        hex = @rgbToHex(seg.color or [1.0, 1.0, 1.0])
+                        sInput.val(hex)
+                        sPicker.val(hex)
+                        $('#segmentColorBox').show()
+                else
+                    $('#segmentColorBox').hide()
+
+        # ---- Dispersion slider ----
         do (d = @dispersionSlider = new HSlider $('#dispersionSlider')) =>
-            # Map renderer bandCount (1-10) to slider value (0-1).
             bandToSlider = (bc) -> (bc - 1) / 9.0
             sliderToBand = (v) -> Math.max(1, Math.min(10, Math.round(v * 9 + 1)))
             @setSliderValue(d, bandToSlider(@renderer.bandCount), @renderer.bandCount.toString())
@@ -371,10 +347,7 @@ class GardenUI
             d.beginChange = () => @undo.checkpoint()
             d.endChange = () => @updateLink()
 
-        # Accurate dispersion toggle: only visible when dispersion is active
-        # (bandCount > 1). When on, adjacent band display colors are blended
-        # so dispersed light appears as a smooth gradient rather than distinct
-        # stripes. Default is on (matches the renderer default).
+        # ---- Accurate dispersion toggle ----
         @syncAccurateDispersionButton = =>
             btn = $('#accurateDispersionButton')
             if @renderer.bandCount > 1
@@ -394,8 +367,7 @@ class GardenUI
                 @renderer.setAccurateDispersion(!@renderer.accurateDispersion)
                 @syncAccurateDispersionButton()
 
-        # Quality buttons: Low / Medium / High. Sets the render quality level,
-        # which scales the number of rays per batch. Medium is the default.
+        # ---- Quality buttons ----
         @syncQualityButtons = =>
             level = @renderer.quality
             $('#qualityLowButton')
@@ -429,18 +401,17 @@ class GardenUI
                 @syncQualityButtons()
                 @updateLink()
 
-        # Help overlay: toggle a small documentation panel in the left column.
+        # ---- Help overlay ----
         @syncHelpOverlay = (show) =>
             if show == null
                 show = $('#helpOverlay').css('display') == 'none'
             $('#helpOverlay').toggle(show)
 
-        # Click on the stats panel area to toggle help (subtle affordance).
         $('#stats')
             .click () =>
                 @syncHelpOverlay()
 
-        # Show existing segments when hovering over undo/redo/clear
+        # ---- Show segments on hover over undo/redo/clear ----
         $('.show-segments-on-hover')
             .mouseenter (e) =>
                 @renderer.showSegments++
@@ -449,6 +420,7 @@ class GardenUI
                 @renderer.showSegments--
                 @renderer.redraw()
 
+        # ---- Clear button ----
         $('#clearButton').button()
             .click (e) =>
                 return if !@renderer.segments.length and !@renderer.lenses.length and @renderer.isDefaultLightSource()
@@ -456,19 +428,17 @@ class GardenUI
                 @renderer.segments = []
                 @renderer.lenses = []
                 @renderer.setDefaultLightSource()
+                @clearSelection()
                 @renderer.clear()
                 @updateLink()
 
+        # ---- Undo / Redo ----
         $('#undoButton').button()
             .hotkey('ctrl+z')
             .hotkey('meta+z')
             .click (e) =>
                 @undo.undo()
-                @setSliderValue(@exposureSlider, @renderer.exposure)
-                @syncLightColorInput()
-                @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
-                @syncAccurateDispersionButton()
-                @syncQualityButtons()
+                @syncAllControls()
                 @updateLink()
 
         $('#redoButton').button()
@@ -476,21 +446,35 @@ class GardenUI
             .hotkey('meta+shift+z')
             .click (e) =>
                 @undo.redo()
-                @setSliderValue(@exposureSlider, @renderer.exposure)
-                @syncLightColorInput()
-                @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
-                @syncAccurateDispersionButton()
-                @syncQualityButtons()
+                @syncAllControls()
                 @updateLink()
 
+        # ---- Duplicate / Delete selected ----
+        $('#duplicateButton').button()
+            .click () =>
+                @duplicateSelected()
+
+        $('#deleteButton').button()
+            .click () =>
+                @deleteSelected()
+
+        # ---- New light button ----
+        $('#newLightButton').button()
+            .click () =>
+                @undo.checkpoint()
+                @renderer.lights = @renderer.lights or []
+                @renderer.lights.push({
+                    x: @renderer.width / 2 + (Math.random() - 0.5) * 100,
+                    y: @renderer.height / 2 + (Math.random() - 0.5) * 100,
+                    color: [1.0, 1.0, 1.0],
+                    intensity: @renderer.lightIntensity
+                })
+                @renderer.clear()
+                @updateLink()
+
+        # ---- PNG export ----
         $('#pngButton').button()
             .click () =>
-                # Export via an <a download> element rather than navigating to a
-                # data: URL. Electron's will-navigate handler blocks any
-                # navigation outside zenphoton://, which silently killed the old
-                # document.location.href = dataURL approach. A programmatic
-                # anchor click triggers a download (will-download) instead of a
-                # navigation, so it works in both browsers and Electron.
                 dataUrl = @renderer.toDataURL('image/png')
                 return unless dataUrl
                 link = document.createElement('a')
@@ -500,16 +484,12 @@ class GardenUI
                 link.click()
                 document.body.removeChild(link)
 
-        # Fullscreen: toggle the browser fullscreen on the light-sim screen so
-        # it fills the whole display. The button itself only appears on hover.
+        # ---- Fullscreen ----
         $('#fullscreenButton').button()
             .click () =>
                 @toggleFullscreen()
 
-        # Keyboard shortcuts: Q cycles quality (Low -> Medium -> High -> Low),
-        # H toggles the help overlay. F toggles fullscreen. These are global
-        # shortcuts that work regardless of focus, but are ignored when the
-        # user is typing in a text input (e.g. the hex color field).
+        # ---- Keyboard shortcuts ----
         $(document).keydown (e) =>
             return if e.target.tagName == 'INPUT'
             key = String.fromCharCode(e.keyCode).toLowerCase()
@@ -529,37 +509,39 @@ class GardenUI
             else if key == 'f'
                 e.preventDefault()
                 @toggleFullscreen()
+            else if key == 'a'
+                # Accurate dispersion toggle
+                if @renderer.bandCount > 1
+                    e.preventDefault()
+                    @undo.checkpoint()
+                    @renderer.setAccurateDispersion(!@renderer.accurateDispersion)
+                    @syncAccurateDispersionButton()
+            else if key == 'delete' or key == 'backspace'
+                if @selected
+                    e.preventDefault()
+                    @deleteSelected()
 
-        # Load saved state, if any. The hash is user-controlled (from a shared
-        # link), so a truncated or malformed value must not crash startup.
-        # Wrap the decode in try/catch and fall back to a fresh scene, clearing
-        # the bad hash so it isn't retried on every load.
+        # ---- Load saved state ----
         saved = document.location.hash.replace('#', '')
         if saved
             try
                 @renderer.setStateBlob(atob(saved))
-                @setSliderValue(@exposureSlider, @renderer.exposure)
-                @syncLightColorInput()
-                @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
-                @syncAccurateDispersionButton()
-                @syncQualityButtons()
-                if @renderer.lenses.length
-                    @syncCurvatureSlider(@renderer.lenses[0])
+                @syncAllControls()
             catch
                 document.location.hash = ''
         @renderer.clear()
 
-        # If the scene is empty, let our 'first run' help show through.
-        # This fades out when the first segment is drawn.
         if @renderer.segments.length or @renderer.lenses.length
             $('#help').hide()
+
+        # Initial UI state
+        @syncSelectionUI()
+        @refreshObjectList()
 
     updateLink: ->
         document.location.hash = btoa @renderer.getStateBlob()
 
     toggleFullscreen: ->
-        # Toggle browser fullscreen on the light-sim screen. Uses whichever
-        # fullscreen API the browser exposes, and falls back gracefully.
         el = document.getElementById('workspace')
         if not document.fullscreenElement and not document.webkitFullscreenElement
             if el.requestFullscreen
@@ -576,10 +558,194 @@ class GardenUI
         o = $(@renderer.canvas).offset()
         return [e.pageX - o.left, e.pageY - o.top]
 
+    toggleSection: (id) ->
+        $('[data-section="' + id + '"]').closest('.section').toggleClass('collapsed')
+
+    # ---- Selection ----
+
+    selectAt: (x, y) ->
+        # Try to select a lens first (lenses are on top), then a segment.
+        lens = @lensAt x, y
+        if lens
+            idx = @renderer.lenses.indexOf(lens)
+            @selected = {type: 'lens', index: idx} if idx >= 0
+            @syncSelectionUI()
+            @refreshObjectList()
+            return
+
+        # Hit-test segments: check distance from point to segment line.
+        for i in [0...@renderer.segments.length]
+            s = @renderer.segments[i]
+            if @pointToSegmentDist(x, y, s) < 5
+                @selected = {type: 'segment', index: i}
+                @syncSelectionUI()
+                @refreshObjectList()
+                return
+
+        @clearSelection()
+
+    clearSelection: ->
+        @selected = null
+        @syncSelectionUI()
+        @refreshObjectList()
+
+    syncSelectionUI: ->
+        if @selected
+            $('#selectionActions').show()
+            @syncSegmentColorInput()
+            # Sync IOR/curvature/material sliders to the selected object
+            if @selected.type == 'lens'
+                lens = @renderer.lenses[@selected.index]
+                if lens
+                    @ior = lens.ior or 1.5
+                    @setSliderValue(@iorSlider, @ior - 1.0, @ior.toFixed(2))
+                    @syncCurvatureSlider(lens)
+                    @syncMaterialSliders(lens.diffuse, lens.reflective, lens.transmissive)
+            else if @selected.type == 'segment'
+                seg = @renderer.segments[@selected.index]
+                if seg
+                    @ior = seg.ior or 1.5
+                    @setSliderValue(@iorSlider, @ior - 1.0, @ior.toFixed(2))
+                    @syncMaterialSliders(seg.diffuse, seg.reflective, seg.transmissive)
+        else
+            $('#selectionActions').hide()
+            @syncSegmentColorInput()
+
+    syncMaterialSliders: (diff, refl, trans) ->
+        @material[0].setValue(diff or 0)
+        @showSliderValue(@material[0], (diff or 0).toFixed(2))
+        @material[1].setValue(refl or 0)
+        @showSliderValue(@material[1], (refl or 0).toFixed(2))
+        @material[2].setValue(trans or 1)
+        @showSliderValue(@material[2], (trans or 1).toFixed(2))
+
+    # Apply the current IOR slider value to the selected object,
+    # the placing lens, or the segment being drawn.
+    applyIorToTarget: ->
+        if @selected and @selected.type == 'lens'
+            lens = @renderer.lenses[@selected.index]
+            if lens
+                lens.ior = @ior
+                @renderer.clear()
+                @renderer.redraw()
+        else if @selected and @selected.type == 'segment'
+            seg = @renderer.segments[@selected.index]
+            if seg
+                seg.ior = @ior
+                @renderer.clear()
+        else if @placingLens
+            @placingLens.ior = @ior
+            @renderer.clear()
+            @renderer.redraw()
+        else if @drawingSegment
+            s = @renderer.segments[@renderer.segments.length - 1]
+            if s
+                s.ior = @ior
+                @renderer.clear()
+
+    # Apply the current curvature slider value to the selected lens,
+    # the placing lens, or nothing (curvature only applies to lenses).
+    applyCurvatureToTarget: ->
+        if @selected and @selected.type == 'lens'
+            lens = @renderer.lenses[@selected.index]
+            if lens
+                lens.f = @curvature
+                @renderer.clear()
+                @renderer.redraw()
+        else if @placingLens
+            @placingLens.f = @curvature
+            @renderer.clear()
+            @renderer.redraw()
+
+    deleteSelected: ->
+        return unless @selected
+        @undo.checkpoint()
+        if @selected.type == 'lens'
+            @renderer.lenses.splice(@selected.index, 1)
+        else if @selected.type == 'segment'
+            @renderer.segments.splice(@selected.index, 1)
+        @clearSelection()
+        @renderer.clear()
+        @renderer.redraw()
+        @updateLink()
+
+    duplicateSelected: ->
+        return unless @selected
+        @undo.checkpoint()
+        if @selected.type == 'lens'
+            lens = @renderer.lenses[@selected.index]
+            newLens = {
+                x0: lens.x0, y0: lens.y0, x1: lens.x1, y1: lens.y1,
+                r: lens.r, f: lens.f, ior: lens.ior,
+                diffuse: lens.diffuse, reflective: lens.reflective, transmissive: lens.transmissive
+            }
+            @renderer.lenses.push(newLens)
+            @selected = {type: 'lens', index: @renderer.lenses.length - 1}
+        else if @selected.type == 'segment'
+            seg = @renderer.segments[@selected.index]
+            newSeg = new Segment(seg.x0, seg.y0, seg.x1, seg.y1,
+                seg.diffuse, seg.reflective, seg.transmissive, seg.ior,
+                seg.color or [1.0, 1.0, 1.0])
+            @renderer.segments.push(newSeg)
+            @selected = {type: 'segment', index: @renderer.segments.length - 1}
+        @syncSelectionUI()
+        @refreshObjectList()
+        @renderer.clear()
+        @renderer.redraw()
+        @updateLink()
+
+    # ---- Object list panel ----
+
+    refreshObjectList: ->
+        container = $('#objectList')
+        container.empty()
+        items = []
+
+        for i in [0...@renderer.segments.length]
+            s = @renderer.segments[i]
+            items.push({type: 'segment', index: i, label: 'Wall ' + (i + 1), obj: s})
+
+        for i in [0...@renderer.lenses.length]
+            l = @renderer.lenses[i]
+            items.push({type: 'lens', index: i, label: 'Lens ' + (i + 1), obj: l})
+
+        if items.length == 0
+            container.append('<div class="obj-empty">No objects yet</div>')
+            return
+
+        for item in items
+            div = $('<div class="obj-item"></div>')
+            if @selected and @selected.type == item.type and @selected.index == item.index
+                div.addClass('selected')
+            div.append($('<span class="obj-label">' + item.label + '</span>'))
+
+            actions = $('<span class="obj-actions"></span>')
+            dupBtn = $('<button class="obj-action-btn" title="Duplicate">⧉</button>')
+            delBtn = $('<button class="obj-action-btn" title="Delete">✕</button>')
+
+            dupBtn.click (e) =>
+                e.stopPropagation()
+                @selected = {type: item.type, index: item.index}
+                @duplicateSelected()
+
+            delBtn.click (e) =>
+                e.stopPropagation()
+                @selected = {type: item.type, index: item.index}
+                @deleteSelected()
+
+            actions.append(dupBtn, delBtn)
+            div.append(actions)
+
+            div.click =>
+                @selected = {type: item.type, index: item.index}
+                @syncSelectionUI()
+                @refreshObjectList()
+
+            container.append(div)
+
+    # ---- Hit testing ----
+
     lensAt: (x, y) ->
-        # Return the lens under (x,y), or null. Used to select a lens for
-        # tuning. Hit-tests the real (rotated) lens body: transform the point
-        # into the lens's local frame and check it falls within the body.
         for lens in @renderer.lenses
             dx = lens.x1 - lens.x0
             dy = lens.y1 - lens.y0
@@ -604,12 +770,20 @@ class GardenUI
                     return lens
         return null
 
+    pointToSegmentDist: (px, py, s) ->
+        dx = s.x1 - s.x0
+        dy = s.y1 - s.y0
+        lenSq = dx*dx + dy*dy
+        if lenSq == 0
+            return Math.sqrt((px - s.x0)**2 + (py - s.y0)**2)
+        t = Math.max(0, Math.min(1, ((px - s.x0)*dx + (py - s.y0)*dy) / lenSq))
+        closestX = s.x0 + t * dx
+        closestY = s.y0 + t * dy
+        return Math.sqrt((px - closestX)**2 + (py - closestY)**2)
+
+    # ---- Drawing tools ----
+
     commitPlacement: ->
-        # Finalize a ctrl-drag placement: add the lens to the scene. A placed
-        # lens is immutable -- its curvature, material and ior are fixed at
-        # placement time and cannot be tuned afterward. The lens inherits the
-        # current material (diffuse/reflective/transmissive) from the material
-        # sliders, so a reflective lens doubles as a mirror.
         @renderer.lenses.push({
             x0: @placingLens.x0,
             y0: @placingLens.y0,
@@ -632,21 +806,22 @@ class GardenUI
         @undo.checkpoint()
 
         [x, y] = @mouseXY e
+        segColor = [1.0, 1.0, 1.0]
+        if @selected and @selected.type == 'segment'
+            segColor = @renderer.segments[@selected.index].color or [1.0, 1.0, 1.0]
         @renderer.segments.push(new Segment(x, y, x, y,
-            @material[0].value, @material[1].value, @material[2].value, @ior))
+            @material[0].value, @material[1].value, @material[2].value, @ior, segColor))
 
         @drawingSegment = true
         @renderer.showSegments++
         @renderer.redraw()
 
     lineToolMove: (e) ->
-        # Update a line segment previously started with beginLine
-
         s = @renderer.segments[@renderer.segments.length - 1]
         [s.x1, s.y1] = @mouseXY e
 
-        @renderer.clear()   # Asynchronously start rendering the new scene
-        @renderer.redraw()  # Immediately draw the updated segments
+        @renderer.clear()
+        @renderer.redraw()
 
     lineToolEnd: (e) ->
         @renderer.trimSegments()
@@ -655,47 +830,46 @@ class GardenUI
         @updateLink()
         @drawingSegment = false
 
-    # Set a slider's value (and its fill bar) and refresh the numeric amount
-    # shown in its .slider-val label. HSlider.setValue only moves the fill bar
-    # -- it does not fire valueChanged -- so programmatic updates (lens
-    # selection, undo/redo, loading a saved link) must update the label here.
+    # ---- Slider helpers ----
+
     setSliderValue: (slider, value, display) ->
         slider.setValue(value)
         text = if display != null then display else value.toFixed(2)
         slider.button.find('.slider-val').text(text)
 
-    # Update just the numeric amount label on a slider.
     showSliderValue: (slider, text) ->
         slider.button.find('.slider-val').text(text)
 
-    # Re-apply every slider's current value so its orange fill bar is resized
-    # to value * track-width. Called after the UI columns transition from
-    # display:none to visible; the initial setSliderValue calls ran while the
-    # columns had zero width, leaving every fill at 0px.
     refreshSliderFills: () ->
         @setSliderValue(@exposureSlider, @renderer.exposure)
+        @setSliderValue(@lightIntensitySlider, @renderer.lightIntensity / 3.0, @renderer.lightIntensity.toFixed(2))
         @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
         @syncAccurateDispersionButton()
         @setSliderValue(@iorSlider, @ior - 1.0)
-        # Curvature slider: f in [-2500, 2500] maps to slider value in [0,1]
-        # via 0.5 + (f / 5000) * 0.5 (same formula as the constructor's fToSlider).
         @setSliderValue(@curvatureSlider, 0.5 + (@curvature / 5000.0) * 0.5)
         for m in @material
             m.setValue(m.value)
             @showSliderValue(m, m.value.toFixed(2))
+
+    # Sync all UI controls from the renderer's current state.
+    # Used after undo/redo and loading a saved link.
+    syncAllControls: ->
+        @setSliderValue(@exposureSlider, @renderer.exposure)
+        @setSliderValue(@lightIntensitySlider, @renderer.lightIntensity / 3.0, @renderer.lightIntensity.toFixed(2))
+        @syncLightColorInput()
+        @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
+        @syncAccurateDispersionButton()
+        @syncQualityButtons()
+        @clearSelection()
+        if @renderer.lenses.length
+            @syncCurvatureSlider(@renderer.lenses[0])
+        @refreshObjectList()
 
     initMaterialSlider: (sel, defaultValue) ->
         widget = new HSlider $(sel)
         widget.setValue(defaultValue)
         @showSliderValue(widget, defaultValue.toFixed(2))
 
-        # If the material properties add up to more than 1, rebalance them.
-        # The material sliders drive whatever is being drawn or tuned: a line
-        # currently being drawn, or the active lens. As with the ior slider,
-        # valueChanged fires on every mousemove during a drag and only updates
-        # the value and rebalances sibling sliders -- it does not re-trace the
-        # scene. The final material is propagated to the active lens and the
-        # scene is re-traced on endChange, when the drag finishes.
         widget.valueChanged = (v) =>
             @showSliderValue(widget, v.toFixed(2))
             total = 0
@@ -703,7 +877,6 @@ class GardenUI
                 total += m.value
 
             if total > 1
-                # Leave this one as-is, rescale all other material sliders.
                 for m in @material
                     continue if m == widget
                     if v == 1
@@ -716,7 +889,24 @@ class GardenUI
 
         widget.beginChange = () => @undo.checkpoint()
         widget.endChange = () =>
-            if @placingLens
+            if @selected and @selected.type == 'lens'
+                lens = @renderer.lenses[@selected.index]
+                if lens
+                    lens.diffuse = @material[0].value
+                    lens.reflective = @material[1].value
+                    lens.transmissive = @material[2].value
+                    @renderer.clear()
+                    @renderer.redraw()
+                    @updateLink()
+            else if @selected and @selected.type == 'segment'
+                seg = @renderer.segments[@selected.index]
+                if seg
+                    seg.diffuse = @material[0].value
+                    seg.reflective = @material[1].value
+                    seg.transmissive = @material[2].value
+                    @renderer.clear()
+                    @updateLink()
+            else if @placingLens
                 @placingLens.diffuse = @material[0].value
                 @placingLens.reflective = @material[1].value
                 @placingLens.transmissive = @material[2].value
