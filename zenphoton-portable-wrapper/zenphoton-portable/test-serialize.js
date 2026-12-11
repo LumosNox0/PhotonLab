@@ -59,7 +59,7 @@ const r = makeRenderer(segs, lenses, 300, 200, 150, 100, 0.5, [1.0, 0.5, 0.25], 
 
 // --- v5 round-trip preserves segment IOR + lens IOR + lens materials + light color + dispersion ---
 const blob = r.getStateBlob();
-check('blob version byte is 5', blob.charCodeAt(0) === 5, 'got ' + blob.charCodeAt(0));
+check('blob version byte is 6', blob.charCodeAt(0) === 6, 'got ' + blob.charCodeAt(0));
 
 const r2 = makeRenderer([], [], 0, 0, 0, 0, 0);
 r2.setStateBlob(blob);
@@ -85,6 +85,7 @@ check('v5 round-trip: light color preserved',
     'rgb=' + r2.lightColor.join(','));
 check('v5 round-trip: band count preserved', r2.bandCount === 6, 'bandCount=' + r2.bandCount);
 check('v5 round-trip: accurate dispersion preserved', r2.accurateDispersion === true, 'accurateDispersion=' + r2.accurateDispersion);
+check('v6 round-trip: quality preserved (default medium=2)', r2.quality === 2, 'quality=' + r2.quality);
 
 // --- Segment default ior when omitted ---
 const segNoIor = new Segment(0, 0, 1, 1, 0, 0, 0);
