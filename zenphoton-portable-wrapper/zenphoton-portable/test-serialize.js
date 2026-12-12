@@ -59,7 +59,7 @@ const r = makeRenderer(segs, lenses, 300, 200, 150, 100, 0.5, [1.0, 0.5, 0.25], 
 
 // --- v5 round-trip preserves segment IOR + lens IOR + lens materials + light color + dispersion ---
 const blob = r.getStateBlob();
-check('blob version byte is 6', blob.charCodeAt(0) === 6, 'got ' + blob.charCodeAt(0));
+check('blob version byte is 8', blob.charCodeAt(0) === 8, 'got ' + blob.charCodeAt(0));
 
 const r2 = makeRenderer([], [], 0, 0, 0, 0, 0);
 r2.setStateBlob(blob);

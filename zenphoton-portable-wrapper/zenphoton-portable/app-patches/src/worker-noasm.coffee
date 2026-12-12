@@ -351,6 +351,13 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
     else if bandCount > NUM_BANDS
         bandCount = NUM_BANDS
     accurateDispersion = msg.accurateDispersion
+    # Light intensity: scales the source brightness. Applied at band-generation
+    # time so every spectral band's intensity is scaled proportionally.
+    lightIntensity = msg.lightIntensity or 1.0
+    if lightIntensity < 0
+        lightIntensity = 0
+    else if lightIntensity > 3.0
+        lightIntensity = 3.0
 
     lr = lightColor[0] or 0.0
     lg = lightColor[1] or 0.0
@@ -380,7 +387,7 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
         for k in [0...bandCount]
             lambda = wavelengths[k]
             needs = needsForWavelength(lambda)
-            intensity = 1.0
+            intensity = lightIntensity
             if needs[0]
                 intensity *= lr
             if needs[1]
@@ -406,7 +413,7 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
         # does not split into a spectrum -- the chosen color is preserved.
         activeBands.push({
             idx: 0,
-            intensity: 1.0,
+            intensity: lightIntensity,
             offset: 0.0,
             color: [lr, lg, lb],
             counts: new Uint32Array(width * height),
@@ -511,6 +518,16 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
         s.d1 = s.diffuse
         s.r2 = s.d1 + s.reflective
         s.t3 = s.r2 + s.transmissive
+        # Segment color tint (RGB in [0,1]). White (1,1,1) means no tint.
+        # When a ray hits this segment, the ray's color multiplier is
+        # multiplied by this color, tinting scattered/transmitted light.
+        segColor = s.color or [1.0, 1.0, 1.0]
+        s.cr = segColor[0] or 1.0
+        s.cg = segColor[1] or 1.0
+        s.cb = segColor[2] or 1.0
+        if s.cr < 0 then s.cr = 0 else if s.cr > 1 then s.cr = 1
+        if s.cg < 0 then s.cg = 0 else if s.cg > 1 then s.cg = 1
+        if s.cb < 0 then s.cb = 0 else if s.cb > 1 then s.cb = 1
         # Index of refraction for this line. Only used on the transmissive
         # branch; a value of 1.0 (or a non-transmissive line) means no bending.
         # Default 1.5 matches the renderer's Segment class and the IOR slider's
@@ -658,16 +675,23 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
             lens._backCx = -cxF
             lens._rimX = et / 2.0
 
-    # Per-band ray tracer. All bands share the same emitted ray (direction +
-    # origin): dispersion only separates wavelengths at refractive surfaces,
-    # never in free space. Each band refracts at its own wavelength-dependent
+    # Per-band ray tracer. All bands share the same emitted ray (direction +\n    # origin): dispersion only separates wavelengths at refractive surfaces,\n    # never in free space. Each band refracts at its own wavelength-dependent
     # IOR (base + bandOffset) and accumulates hits into its own histogram
     # (bandCounts), so the final image is a sum of colored per-band images.
-    traceBand = (dirX, dirY, origX, origY, bandOffset, bandCounts) ->
+    #
+    # Segment color tinting: each ray carries an RGB color multiplier that
+    # starts at (1,1,1) and is multiplied by each segment's color when the
+    # ray hits it. The histogram contribution is scaled by the dot product
+    # of the ray color and the band's display color, so colored segments
+    # tint scattered/transmitted light proportionally.
+    traceBand = (dirX, dirY, origX, origY, bandOffset, bandCounts, bandColor) ->
         rayDirX = dirX
         rayDirY = dirY
         rayOriginX = origX
         rayOriginY = origY
+        rayCr = 1.0
+        rayCg = 1.0
+        rayCb = 1.0
         lastSeg = null
         insideLens = null
         currentMedium = 1.0   # refractive index of the medium the ray travels through
@@ -971,11 +995,19 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
             gradient = dy / dx
             br = 128 * sqrt(dx*dx + dy*dy) / dx
 
+            # Scale histogram contribution by the ray's accumulated color
+            # dotted with this band's display color. A colored segment that
+            # tinted the ray will boost bands matching its color and suppress
+            # bands that don't, producing proper spectral tinting.
+            colorScale = rayCr * (bandColor[0] or 0) + rayCg * (bandColor[1] or 0) + rayCb * (bandColor[2] or 0)
+            if colorScale < 0
+                colorScale = 0
+
             # First endpoint
             x05 = x0 + 0.5
             xend = x05|0
             yend = y0 + gradient * (xend - x0)
-            xgap = br * (1 - x05 + xend)
+            xgap = br * (1 - x05 + xend) * colorScale
             xpxl1 = xend + 1
             ypxl1 = yend|0
             i = hX * xend + hY * ypxl1
@@ -987,7 +1019,7 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
             x15 = x1 + 0.5
             xpxl2 = x15|0
             yend = y1 + gradient * (xpxl2- x1)
-            xgap = br * (x15 - xpxl2)
+            xgap = br * (x15 - xpxl2) * colorScale
             ypxl2 = yend|0
             i = hX * xpxl2 + hY * ypxl2
             bandCounts[i] += xgap * (1 - yend + ypxl2)
@@ -1123,7 +1155,16 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
             rayOriginX = intX
             rayOriginY = intY
             lastSeg = closestSeg
-        
+
+            # Tint the ray's color by the segment's color. This applies to
+            # all material branches (diffuse, reflective, transmissive):
+            # the segment's color multiplies whatever light interacts with it,
+            # so a red segment tints scattered, reflected, and transmitted
+            # light red. White segments (1,1,1) leave the color unchanged.
+            rayCr *= closestSeg.cr
+            rayCg *= closestSeg.cg
+            rayCb *= closestSeg.cb
+
             if r < closestSeg.d1
                 # Diffuse reflection. Angle randomized.
                 t = random() * 6.283185307179586
@@ -1193,15 +1234,31 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
 
         return
 
-    while numRays--
-        t = random() * 6.283185307179586
-        rayOriginX = lightX
-        rayOriginY = lightY
-        rayDirX = sin(t)
-        rayDirY = cos(t)
+    # Multiple light sources: trace rays from each light. Each light can have
+    # its own position, color, and intensity. Rays from all lights accumulate
+    # into the same per-band histograms, so multiple lights composite together.
+    allLights = msg.lights or []
+    if allLights.length == 0
+        allLights = [{x: lightX, y: lightY, color: lightColor, intensity: lightIntensity}]
 
-        for band in activeBands
-            traceBand(rayDirX, rayDirY, rayOriginX, rayOriginY, band.offset, band.counts)
+    # Spread the ray budget across lights proportionally.
+    numLights = allLights.length
+    raysPerLight = Math.max(1, Math.floor(numRays / numLights))
+
+    for light in allLights
+        lx = light.x
+        ly = light.y
+
+        localRays = raysPerLight
+        while localRays--
+            t = random() * 6.283185307179586
+            rayOriginX = lx
+            rayOriginY = ly
+            rayDirX = sin(t)
+            rayDirY = cos(t)
+
+            for band in activeBands
+                traceBand(rayDirX, rayDirY, rayOriginX, rayOriginY, band.offset, band.counts, band.color)
 
     return {
         counts: (band.counts for band in activeBands),
