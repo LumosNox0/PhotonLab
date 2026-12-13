@@ -23,7 +23,9 @@
             src: local('Roboto Regular'), local('Roboto-Regular'), url(roboto.ttf) format('truetype');
         }
 
-        /* ---- Color Themes ---- */
+        /* ---- Color Themes ----
+           Each theme defines CSS custom properties for the colors used across
+           the UI. This makes themes distinct, readable, and easy to maintain. */
 
         html, body {
             margin: 0;
@@ -32,48 +34,124 @@
             overflow: hidden;
         }
 
+        /* Base (no theme class): sensible defaults matching Midnight */
+        :root {
+            --bg: #0a0a12;
+            --bg-sidebar: #11111c;
+            --bg-surface: rgba(20, 20, 35, 0.6);
+            --bg-input: #1a1a2e;
+            --bg-hover: rgba(255, 255, 255, 0.08);
+            --text: rgba(220, 220, 255, 0.7);
+            --text-dim: rgba(220, 220, 255, 0.4);
+            --text-faint: rgba(220, 220, 255, 0.25);
+            --border: #2a2a40;
+            --accent: #6c8eff;
+            --accent-text: #0a0a12;
+            --slider-fill: #d79e43;
+        }
+
         body {
-            background: #111;
-            color: rgba(255, 255, 240, 0.4);
+            background: var(--bg);
+            color: var(--text);
             font-size: 16px;
             font-family: 'Roboto', sans-serif;
             transition: background-color 0.3s ease, color 0.3s ease;
         }
 
-        /* Midnight (default): deep dark blue-black */
+        /* Midnight (default): deep dark blue-black with cool blue accents */
         body.theme-midnight {
-            background: #0a0a12;
-            color: rgba(220, 220, 255, 0.4);
+            --bg: #0a0a12;
+            --bg-sidebar: #11111c;
+            --bg-surface: rgba(20, 20, 35, 0.6);
+            --bg-input: #1a1a2e;
+            --bg-hover: rgba(108, 142, 255, 0.12);
+            --text: rgba(220, 220, 255, 0.7);
+            --text-dim: rgba(220, 220, 255, 0.45);
+            --text-faint: rgba(220, 220, 255, 0.25);
+            --border: #2a2a40;
+            --accent: #6c8eff;
+            --accent-text: #0a0a12;
+            --slider-fill: #6c8eff;
         }
 
-        /* Dark: neutral near-black */
+        /* Dark: neutral near-black with warm gray accents */
         body.theme-dark {
-            background: #0c0c0c;
-            color: rgba(255, 255, 240, 0.4);
+            --bg: #0c0c0c;
+            --bg-sidebar: #161616;
+            --bg-surface: rgba(30, 30, 30, 0.6);
+            --bg-input: #1e1e1e;
+            --bg-hover: rgba(255, 255, 255, 0.08);
+            --text: rgba(255, 255, 240, 0.7);
+            --text-dim: rgba(255, 255, 240, 0.45);
+            --text-faint: rgba(255, 255, 240, 0.25);
+            --border: #333;
+            --accent: #e0a050;
+            --accent-text: #0c0c0c;
+            --slider-fill: #e0a050;
         }
 
-        /* Light: soft off-white */
+        /* Light: soft off-white with dark text and blue accents */
         body.theme-light {
-            background: #e8e8f0;
-            color: rgba(40, 40, 60, 0.5);
+            --bg: #e8e8f0;
+            --bg-sidebar: #dcdce4;
+            --bg-surface: rgba(255, 255, 255, 0.75);
+            --bg-input: #f5f5fa;
+            --bg-hover: rgba(60, 80, 160, 0.1);
+            --text: rgba(30, 30, 50, 0.85);
+            --text-dim: rgba(40, 40, 60, 0.6);
+            --text-faint: rgba(40, 40, 60, 0.4);
+            --border: #b0b0c0;
+            --accent: #3050c0;
+            --accent-text: #fff;
+            --slider-fill: #3050c0;
         }
 
-        /* Sunset: warm dark with amber accents */
+        /* Sunset: warm dark with amber/red accents */
         body.theme-sunset {
-            background: #1a0e0a;
-            color: rgba(255, 230, 200, 0.4);
+            --bg: #1a0e0a;
+            --bg-sidebar: #221410;
+            --bg-surface: rgba(45, 25, 18, 0.6);
+            --bg-input: #2a1a14;
+            --bg-hover: rgba(255, 150, 80, 0.12);
+            --text: rgba(255, 230, 210, 0.75);
+            --text-dim: rgba(255, 220, 190, 0.5);
+            --text-faint: rgba(255, 220, 190, 0.3);
+            --border: #4a2820;
+            --accent: #ff8a4c;
+            --accent-text: #1a0e0a;
+            --slider-fill: #ff8a4c;
         }
 
-        /* Ocean: deep teal-dark */
+        /* Ocean: deep teal with cyan accents */
         body.theme-ocean {
-            background: #06141a;
-            color: rgba(200, 240, 255, 0.4);
+            --bg: #06141a;
+            --bg-sidebar: #08181f;
+            --bg-surface: rgba(10, 35, 45, 0.6);
+            --bg-input: #0a2028;
+            --bg-hover: rgba(80, 220, 255, 0.12);
+            --text: rgba(200, 240, 255, 0.75);
+            --text-dim: rgba(180, 230, 250, 0.5);
+            --text-faint: rgba(180, 230, 250, 0.3);
+            --border: #1a3a44;
+            --accent: #4cd0ff;
+            --accent-text: #06141a;
+            --slider-fill: #4cd0ff;
         }
 
-        /* Forest: deep green-dark */
+        /* Forest: deep green with green accents */
         body.theme-forest {
-            background: #0a140a;
-            color: rgba(220, 255, 220, 0.4);
+            --bg: #0a140a;
+            --bg-sidebar: #0e1a0e;
+            --bg-surface: rgba(18, 35, 18, 0.6);
+            --bg-input: #122812;
+            --bg-hover: rgba(120, 220, 120, 0.12);
+            --text: rgba(220, 255, 220, 0.75);
+            --text-dim: rgba(200, 240, 200, 0.5);
+            --text-faint: rgba(200, 240, 200, 0.3);
+            --border: #1e3a1e;
+            --accent: #6cdc6c;
+            --accent-text: #0a140a;
+            --slider-fill: #6cdc6c;
         }
 
         h1 {
@@ -94,7 +172,8 @@
         #leftColumn {
             width: 244px;
             flex: 0 0 244px;
-            border-right: 1px solid #444;
+            border-right: 1px solid var(--border);
+            background: var(--bg-sidebar);
             overflow-y: auto;
             overflow-x: hidden;
             padding: 10px 8px 10px 10px;
@@ -180,25 +259,25 @@
             height: 32px;
             margin: 4px 0;
             border-radius: 3px;
-            background: rgba(0, 0, 0, 0.5);
-            border: 1px solid #222;
-            color: rgba(255, 255, 240, 0.7);
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
+            color: var(--text);
             font-size: 14px;
             cursor: pointer;
             transition: background 0.2s ease, color 0.2s ease;
         }
 
         #settingsButton:hover {
-            background: rgba(0, 0, 0, 0.7);
-            color: #fff;
+            background: var(--bg-hover);
+            color: var(--accent);
         }
 
         /* ---- Settings menu ---- */
 
         #settingsMenu {
             margin-top: 4px;
-            background: rgba(0, 0, 0, 0.4);
-            border: 1px solid #222;
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
             border-radius: 3px;
             padding: 8px;
             display: none;
@@ -209,7 +288,7 @@
             font-weight: bold;
             text-transform: uppercase;
             letter-spacing: 0.08em;
-            color: rgba(255, 255, 240, 0.5);
+            color: var(--text-dim);
             margin-bottom: 4px;
             margin-top: 6px;
         }
@@ -220,10 +299,10 @@
 
         #settingsMenu select {
             width: 100%;
-            background: #111;
-            border: 1px solid #333;
+            background: var(--bg-input);
+            border: 1px solid var(--border);
             border-radius: 2px;
-            color: #fff;
+            color: var(--text);
             font-size: 11px;
             font-family: 'Verdana', sans-serif;
             padding: 3px;
@@ -237,6 +316,7 @@
             padding: 3px 0;
             font-size: 11px;
             font-family: 'Verdana', sans-serif;
+            color: var(--text);
         }
 
         .settings-row input[type="checkbox"] {
@@ -245,10 +325,10 @@
 
         .settings-row select {
             width: auto;
-            background: #111;
-            border: 1px solid #333;
+            background: var(--bg-input);
+            border: 1px solid var(--border);
             border-radius: 2px;
-            color: #fff;
+            color: var(--text);
             font-size: 11px;
             font-family: 'Verdana', sans-serif;
             padding: 2px;
@@ -269,6 +349,7 @@
             font-family: 'Verdana', sans-serif;
             text-transform: uppercase;
             letter-spacing: 0.08em;
+            color: var(--text-dim);
             border-radius: 3px;
             -moz-user-select: none;
             -khtml-user-select: none;
@@ -277,7 +358,8 @@
         }
 
         .section-header:hover {
-            background: rgba(255, 255, 240, 0.06);
+            background: var(--bg-hover);
+            color: var(--text);
         }
 
         .section-header .arrow {
@@ -305,11 +387,12 @@
         .ui-box {
             position: relative;
             isolation: isolate;
-            background: rgba(0, 0, 0, 0.5);
-            border: 1px solid #222;
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
             border-radius: 3px;
             font-size: 12px;
             font-family: 'Verdana', sans-serif;
+            color: var(--text);
             margin: 0 0 1px 0;
             padding: 4px;
             cursor: pointer;
@@ -321,15 +404,15 @@
         }
 
         .ui-active {
-            background: #d79e43;
-            color: #000;
-            border: 1px solid #555;
+            background: var(--accent);
+            color: var(--accent-text);
+            border: 1px solid var(--accent);
             border-radius: 3px;
         }
 
         .ui-inactive:hover {
-            background: #222;
-            color: #fff;
+            background: var(--bg-hover);
+            color: var(--accent);
         }
 
         .ui-hslider {
@@ -338,17 +421,15 @@
             top: 0;
             height: 100%;
             width: 50px;
-            background: #d79e43;
+            background: var(--slider-fill);
             z-index: -1;
         }
 
         .slider-val {
             float: right;
-            color: rgba(255, 255, 240, 0.5);
+            color: var(--text-dim);
             font-family: 'Verdana', sans-serif;
             font-size: 11px;
-            text-shadow: 0 0 2px rgba(0, 0, 0, 0.8), 0 0 1px rgba(0, 0, 0, 0.9);
-            -webkit-text-stroke: 0.5px rgba(0, 0, 0, 0.6);
         }
 
         /* Light color controls */
@@ -358,19 +439,19 @@
             height: 18px;
             margin: 0 0 0 4px;
             padding: 0;
-            border: 1px solid #444;
+            border: 1px solid var(--border);
             border-radius: 2px;
-            background: #111;
+            background: var(--bg-input);
             cursor: pointer;
         }
         #lightColorInput {
             float: right;
             width: 72px;
             margin: 0 0 0 4px;
-            background: #111;
-            border: 1px solid #444;
+            background: var(--bg-input);
+            border: 1px solid var(--border);
             border-radius: 2px;
-            color: #fff;
+            color: var(--text);
             font-family: 'Verdana', sans-serif;
             font-size: 11px;
             padding: 1px 3px;
@@ -392,7 +473,7 @@
         .sep {
             display: block;
             text-align: center;
-            color: #444;
+            color: var(--text-faint);
             margin: 6px 0;
         }
 
@@ -413,37 +494,38 @@
         #stats {
             font-size: 11px;
             font-family: 'Verdana', sans-serif;
-            color: rgba(255, 255, 240, 0.3);
+            color: var(--text-dim);
             padding: 6px 2px 0 2px;
-            border-top: 1px solid #222;
+            border-top: 1px solid var(--border);
             margin-top: 8px;
             cursor: pointer;
         }
 
         #stats .label {
-            color: rgba(255, 255, 240, 0.2);
+            color: var(--text-faint);
         }
 
         #stats .sep {
             display: inline;
             margin: 0 0.4em;
-            color: rgba(255, 200, 200, 0.2);
+            color: var(--text-faint);
         }
 
         #colophon {
             padding: 4px 2px 0 2px;
             font-size: 11px;
             font-family: 'Verdana', sans-serif;
+            color: var(--text-dim);
         }
 
         a {
             text-decoration: none;
-            color: rgba(255, 255, 200, 0.2);
+            color: var(--text-dim);
         }
 
         a:hover {
             text-decoration: none;
-            color: rgba(255, 255, 200, 0.5);
+            color: var(--accent);
         }
 
         /* ---- Help overlay ---- */
@@ -459,22 +541,22 @@
         #helpOverlay .help-title {
             font-weight: bold;
             margin-bottom: 4px;
-            color: #d79e43;
+            color: var(--accent);
         }
 
         #helpOverlay .help-body {
             font-size: 11px;
             line-height: 1.6;
-            color: rgba(255, 255, 240, 0.5);
+            color: var(--text-dim);
         }
 
         #helpOverlay .help-body .kbd {
             display: inline-block;
             padding: 0 4px;
-            border: 1px solid #333;
+            border: 1px solid var(--border);
             border-radius: 2px;
-            background: rgba(0,0,0,0.4);
-            color: rgba(255,255,240,0.7);
+            background: var(--bg-input);
+            color: var(--text);
             font-size: 10px;
         }
 
@@ -520,75 +602,7 @@
             margin: 8px 0;
         }
 
-        /* Light theme overrides for UI elements */
-        body.theme-light #leftColumn {
-            background: #dcdce4;
-            border-right-color: #aaa;
-        }
 
-        body.theme-light .ui-box {
-            background: rgba(255, 255, 255, 0.6);
-            border-color: #bbb;
-            color: rgba(40, 40, 60, 0.8);
-        }
-
-        body.theme-light .ui-box:hover {
-            background: rgba(255, 255, 255, 0.8);
-        }
-
-        body.theme-light .ui-inactive:hover {
-            background: rgba(255, 255, 255, 0.8);
-            color: #222;
-        }
-
-        body.theme-light #lightColorInput,
-        body.theme-light #lightColorPicker {
-            background: #fff;
-            border-color: #999;
-            color: #222;
-        }
-
-        body.theme-light .section-header {
-            color: rgba(40, 40, 60, 0.5);
-        }
-
-        body.theme-light .section-header:hover {
-            background: rgba(0, 0, 0, 0.05);
-            color: rgba(40, 40, 60, 0.7);
-        }
-
-        body.theme-light .sep {
-            color: #999;
-        }
-
-        body.theme-light #settingsMenu {
-            background: rgba(255, 255, 255, 0.95);
-            border-color: #aaa;
-        }
-
-        body.theme-light #settingsButton {
-            background: rgba(255, 255, 255, 0.7);
-            border-color: #aaa;
-            color: rgba(40, 40, 60, 0.7);
-        }
-
-        body.theme-light #settingsMenu .settings-option:hover {
-            background: rgba(0, 0, 0, 0.05);
-        }
-
-        body.theme-light #settingsMenu .settings-row select {
-            background: #fff;
-            border-color: #999;
-            color: #222;
-        }
-
-        body.theme-light a {
-            color: rgba(40, 40, 60, 0.4);
-        }
-
-        body.theme-light a:hover {
-            color: rgba(40, 40, 60, 0.7);
-        }
     </style>
 </head>
 <body>

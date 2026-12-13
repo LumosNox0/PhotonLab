@@ -470,8 +470,8 @@ class GardenUI
                 document.webkitExitFullscreen()
 
     mouseXY: (e) ->
-        o = $(@renderer.canvas).offset()
-        return [e.pageX - o.left, e.pageY - o.top]
+        rect = @renderer.canvas.getBoundingClientRect()
+        return [e.clientX - rect.left, e.clientY - rect.top]
 
     toggleSection: (id) ->
         $('[data-section="' + id + '"]').closest('.section').toggleClass('collapsed')
@@ -502,6 +502,13 @@ class GardenUI
         $('body').addClass('ui-' + style)
         @settings.uiStyle = style
         @saveSettings()
+        # Sidebar width changes with UI style, which changes the canvas CSS
+        # display size. The canvas backing store must be resized to match,
+        # otherwise the drawing coordinates (in CSS pixels) won't align with
+        # the stretched backing store, causing an offset between the mouse
+        # position and where lines/lenses are drawn.
+        requestAnimationFrame =>
+            @renderer.resize()
         @refreshSliderFills()
 
     themeNames: {
