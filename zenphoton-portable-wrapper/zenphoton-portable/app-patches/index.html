@@ -23,6 +23,8 @@
             src: local('Roboto Regular'), local('Roboto-Regular'), url(roboto.ttf) format('truetype');
         }
 
+        /* ---- Color Themes ---- */
+
         html, body {
             margin: 0;
             padding: 0;
@@ -35,10 +37,46 @@
             color: rgba(255, 255, 240, 0.4);
             font-size: 16px;
             font-family: 'Roboto', sans-serif;
+            transition: background-color 0.3s ease, color 0.3s ease;
+        }
+
+        /* Midnight (default): deep dark blue-black */
+        body.theme-midnight {
+            background: #0a0a12;
+            color: rgba(220, 220, 255, 0.4);
+        }
+
+        /* Dark: neutral near-black */
+        body.theme-dark {
+            background: #0c0c0c;
+            color: rgba(255, 255, 240, 0.4);
+        }
+
+        /* Light: soft off-white */
+        body.theme-light {
+            background: #e8e8f0;
+            color: rgba(40, 40, 60, 0.5);
+        }
+
+        /* Sunset: warm dark with amber accents */
+        body.theme-sunset {
+            background: #1a0e0a;
+            color: rgba(255, 230, 200, 0.4);
+        }
+
+        /* Ocean: deep teal-dark */
+        body.theme-ocean {
+            background: #06141a;
+            color: rgba(200, 240, 255, 0.4);
+        }
+
+        /* Forest: deep green-dark */
+        body.theme-forest {
+            background: #0a140a;
+            color: rgba(220, 255, 220, 0.4);
         }
 
         h1 {
-            color: rgba(255, 255, 240, 1.0);
             font-size: 20px;
             padding: 0 0 0.25em 0;
             margin: 0;
@@ -60,7 +98,6 @@
             overflow-y: auto;
             overflow-x: hidden;
             padding: 10px 8px 10px 10px;
-            background: #0c0c0c;
             display: none;
         }
 
@@ -133,6 +170,105 @@
             opacity: 1;
         }
 
+        /* ---- Settings gear (bottom-left, floating over workspace) ---- */
+
+        #settingsButton {
+            position: absolute;
+            bottom: 12px;
+            left: 12px;
+            z-index: 10;
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            background: rgba(0, 0, 0, 0.6);
+            border: 1px solid #444;
+            color: rgba(255, 255, 240, 0.7);
+            font-size: 18px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: background 0.2s ease, color 0.2s ease;
+        }
+
+        #settingsButton:hover {
+            background: rgba(0, 0, 0, 0.8);
+            color: #fff;
+        }
+
+        /* ---- Floating settings menu ---- */
+
+        #settingsMenu {
+            position: absolute;
+            bottom: 56px;
+            left: 12px;
+            z-index: 11;
+            width: 280px;
+            background: rgba(20, 20, 28, 0.95);
+            border: 1px solid #333;
+            border-radius: 6px;
+            padding: 12px;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+            display: none;
+        }
+
+        #settingsMenu .settings-title {
+            font-size: 12px;
+            font-weight: bold;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: rgba(255, 255, 240, 0.6);
+            margin-bottom: 6px;
+            margin-top: 8px;
+        }
+
+        #settingsMenu .settings-title:first-child {
+            margin-top: 0;
+        }
+
+        .settings-option {
+            font-size: 12px;
+            font-family: 'Verdana', sans-serif;
+            padding: 4px 8px;
+            margin: 2px 0;
+            border-radius: 3px;
+            cursor: pointer;
+            border: 1px solid transparent;
+        }
+
+        .settings-option:hover {
+            background: rgba(255, 255, 240, 0.08);
+        }
+
+        .settings-option.active {
+            background: rgba(215, 158, 67, 0.25);
+            border-color: #d79e43;
+            color: #d79e43;
+        }
+
+        .settings-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 4px 0;
+            font-size: 12px;
+            font-family: 'Verdana', sans-serif;
+        }
+
+        .settings-row input[type="checkbox"] {
+            cursor: pointer;
+        }
+
+        .settings-row select {
+            background: #111;
+            border: 1px solid #333;
+            border-radius: 2px;
+            color: #fff;
+            font-size: 11px;
+            font-family: 'Verdana', sans-serif;
+            padding: 2px;
+        }
+
         /* ---- Collapsible sections ---- */
 
         .section {
@@ -146,7 +282,6 @@
             padding: 3px 4px;
             font-size: 11px;
             font-family: 'Verdana', sans-serif;
-            color: rgba(255, 255, 240, 0.35);
             text-transform: uppercase;
             letter-spacing: 0.08em;
             border-radius: 3px;
@@ -158,7 +293,6 @@
 
         .section-header:hover {
             background: rgba(255, 255, 240, 0.06);
-            color: rgba(255, 255, 240, 0.6);
         }
 
         .section-header .arrow {
@@ -181,7 +315,7 @@
             display: none;
         }
 
-        /* ---- UI boxes and sliders (unchanged base, minor polish) ---- */
+        /* ---- UI boxes and sliders ---- */
 
         .ui-box {
             position: relative;
@@ -263,37 +397,6 @@
             user-select: text;
         }
 
-        /* Segment color controls (same styling as light color, reused) */
-        #segmentColorPicker {
-            float: right;
-            width: 26px;
-            height: 18px;
-            margin: 0 0 0 4px;
-            padding: 0;
-            border: 1px solid #444;
-            border-radius: 2px;
-            background: #111;
-            cursor: pointer;
-        }
-        #segmentColorInput {
-            float: right;
-            width: 72px;
-            margin: 0 0 0 4px;
-            background: #111;
-            border: 1px solid #444;
-            border-radius: 2px;
-            color: #fff;
-            font-family: 'Verdana', sans-serif;
-            font-size: 11px;
-            padding: 1px 3px;
-            text-align: center;
-            cursor: text;
-            -moz-user-select: text;
-            -khtml-user-select: text;
-            -webkit-user-select: text;
-            user-select: text;
-        }
-
         .glyph {
             float: left;
             width: 16px;
@@ -306,87 +409,6 @@
             text-align: center;
             color: #444;
             margin: 6px 0;
-        }
-
-        /* ---- Object list panel ---- */
-
-        #objectList {
-            font-size: 11px;
-            font-family: 'Verdana', sans-serif;
-            max-height: 180px;
-            overflow-y: auto;
-            border: 1px solid #222;
-            border-radius: 3px;
-            background: rgba(0, 0, 0, 0.3);
-            padding: 2px;
-        }
-
-        .obj-item {
-            display: flex;
-            align-items: center;
-            padding: 2px 3px;
-            cursor: pointer;
-            border-radius: 2px;
-            white-space: nowrap;
-        }
-
-        .obj-item:hover {
-            background: rgba(255, 255, 240, 0.08);
-        }
-
-        .obj-item.selected {
-            background: rgba(215, 158, 67, 0.25);
-            color: #d79e43;
-        }
-
-        .obj-item .obj-label {
-            flex: 1 1 auto;
-            cursor: text;
-        }
-
-        .obj-item .obj-rename-input {
-            flex: 1 1 auto;
-            font-size: 12px;
-            font-family: inherit;
-            padding: 2px 4px;
-            border: 1px solid #555;
-            border-radius: 2px;
-            background: rgba(0,0,0,0.6);
-            color: #fff;
-            outline: none;
-        }
-
-        .obj-item .obj-actions {
-            display: flex;
-            gap: 2px;
-            opacity: 0;
-            transition: opacity 0.15s;
-        }
-
-        .obj-item:hover .obj-actions,
-        .obj-item.selected .obj-actions {
-            opacity: 1;
-        }
-
-        .obj-action-btn {
-            font-size: 11px;
-            padding: 0 3px;
-            border: 1px solid #333;
-            border-radius: 2px;
-            background: rgba(0,0,0,0.4);
-            color: rgba(255,255,240,0.6);
-            cursor: pointer;
-        }
-
-        .obj-action-btn:hover {
-            background: #333;
-            color: #fff;
-        }
-
-        .obj-empty {
-            color: rgba(255, 255, 240, 0.15);
-            padding: 4px;
-            text-align: center;
         }
 
         /* ---- Action buttons row ---- */
@@ -471,6 +493,117 @@
             font-size: 10px;
         }
 
+        /* ---- UI Style variants ---- */
+
+        body.ui-compact #leftColumn {
+            width: 200px;
+            flex: 0 0 200px;
+            padding: 6px 6px 6px 6px;
+        }
+
+        body.ui-compact .section-header {
+            padding: 2px 3px;
+            font-size: 10px;
+        }
+
+        body.ui-compact .ui-box {
+            font-size: 11px;
+            padding: 3px;
+        }
+
+        body.ui-compact .sep {
+            margin: 4px 0;
+        }
+
+        body.ui-large #leftColumn {
+            width: 280px;
+            flex: 0 0 280px;
+            padding: 14px 10px 14px 12px;
+        }
+
+        body.ui-large .section-header {
+            padding: 5px 6px;
+            font-size: 12px;
+        }
+
+        body.ui-large .ui-box {
+            font-size: 13px;
+            padding: 6px;
+        }
+
+        body.ui-large .sep {
+            margin: 8px 0;
+        }
+
+        /* Light theme overrides for UI elements */
+        body.theme-light #leftColumn {
+            background: #dcdce4;
+            border-right-color: #aaa;
+        }
+
+        body.theme-light .ui-box {
+            background: rgba(255, 255, 255, 0.6);
+            border-color: #bbb;
+            color: rgba(40, 40, 60, 0.8);
+        }
+
+        body.theme-light .ui-box:hover {
+            background: rgba(255, 255, 255, 0.8);
+        }
+
+        body.theme-light .ui-inactive:hover {
+            background: rgba(255, 255, 255, 0.8);
+            color: #222;
+        }
+
+        body.theme-light #lightColorInput,
+        body.theme-light #lightColorPicker {
+            background: #fff;
+            border-color: #999;
+            color: #222;
+        }
+
+        body.theme-light .section-header {
+            color: rgba(40, 40, 60, 0.5);
+        }
+
+        body.theme-light .section-header:hover {
+            background: rgba(0, 0, 0, 0.05);
+            color: rgba(40, 40, 60, 0.7);
+        }
+
+        body.theme-light .sep {
+            color: #999;
+        }
+
+        body.theme-light #settingsMenu {
+            background: rgba(255, 255, 255, 0.95);
+            border-color: #aaa;
+        }
+
+        body.theme-light #settingsButton {
+            background: rgba(255, 255, 255, 0.7);
+            border-color: #aaa;
+            color: rgba(40, 40, 60, 0.7);
+        }
+
+        body.theme-light #settingsMenu .settings-option:hover {
+            background: rgba(0, 0, 0, 0.05);
+        }
+
+        body.theme-light #settingsMenu .settings-row select {
+            background: #fff;
+            border-color: #999;
+            color: #222;
+        }
+
+        body.theme-light a {
+            color: rgba(40, 40, 60, 0.4);
+        }
+
+        body.theme-light a:hover {
+            color: rgba(40, 40, 60, 0.7);
+        }
     </style>
 </head>
 <body>
@@ -490,13 +623,6 @@
                         <div class='ui-box ui-inactive' id='redoButton'><span class='glyph'>↪</span>Redo</div>
                         <div class='ui-box ui-inactive' id='clearButton'><span class='glyph'>×</span>Clear</div>
                     </div>
-                    <div class='action-row' id='selectionActions' style='display:none'>
-                        <div class='ui-box ui-inactive' id='duplicateButton'>Duplicate</div>
-                        <div class='ui-box ui-inactive' id='deleteButton'>Delete</div>
-                    </div>
-                    <div class='sep'>•</div>
-                    <div class='ui-box ui-inactive' id='newLightButton'>+ Add Light</div>
-                    <div id='objectList'><div class='obj-empty'>No objects yet</div></div>
                 </div>
             </div>
 
@@ -505,7 +631,6 @@
                 <div class='section-header' data-section='lightSection'><span class='arrow'>▾</span>Light</div>
                 <div class='section-body'>
                     <div class='ui-box' id='exposureSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Exposure</div>
-                    <div class='ui-box' id='lightIntensitySlider'><div class='ui-hslider'></div><span class='slider-val'></span>Intensity</div>
                     <div class='ui-box' id='lightColorBox'>Light<input type='color' id='lightColorPicker' value='#ffffff' /><input type='text' id='lightColorInput' value='#ffffff' maxlength='7' spellcheck='false' autocomplete='off' /></div>
                     <div class='ui-box' id='dispersionSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Dispersion</div>
                     <div class='ui-box ui-inactive' id='accurateDispersionButton' style='display:none'>Accurate Dispersion</div>
@@ -519,7 +644,6 @@
                     <div class='ui-box' id='diffuseSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Diffuse</div>
                     <div class='ui-box' id='reflectiveSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Reflective</div>
                     <div class='ui-box' id='transmissiveSlider'><div class='ui-hslider'></div><span class='slider-val'></span>Transmissive</div>
-                    <div class='ui-box ui-inactive' id='segmentColorBox' style='display:none'>Color<input type='color' id='segmentColorPicker' value='#ffffff' /><input type='text' id='segmentColorInput' value='#ffffff' maxlength='7' spellcheck='false' autocomplete='off' /></div>
                 </div>
             </div>
 
@@ -551,14 +675,13 @@
                         <b>Draw:</b> click and drag<br/>
                         <b>Move light:</b> shift-drag<br/>
                         <b>Place lens:</b> ctrl-drag<br/>
-                        <b>Select object:</b> click on it<br/>
-                        <b>Delete:</b> <span class='kbd'>Del</span> or click ✕<br/>
                         <b>Undo:</b> <span class='kbd'>Ctrl+Z</span><br/>
                         <b>Redo:</b> <span class='kbd'>Ctrl+Y</span><br/>
                         <b>Fullscreen:</b> <span class='kbd'>F</span><br/>
                         <b>Accurate dispersion:</b> <span class='kbd'>A</span><br/>
                         <b>Quality:</b> <span class='kbd'>Q</span> (cycle)<br/>
-                        <b>Help:</b> <span class='kbd'>H</span>
+                        <b>Help:</b> <span class='kbd'>H</span><br/>
+                        <b>Settings:</b> gear icon (bottom-left)
                     </div>
                 </div>
             </div>
@@ -600,6 +723,38 @@
                 </div>
 
                 <div class='ui-box ui-inactive' id='fullscreenButton' title='Fullscreen'>⛶</div>
+
+                <!-- Settings gear -->
+                <div id='settingsButton' title='Settings'>⚙</div>
+
+                <!-- Floating settings menu -->
+                <div id='settingsMenu'>
+                    <div class='settings-title'>Color Theme</div>
+                    <div id='themeOptions'></div>
+
+                    <div class='settings-title'>UI Style</div>
+                    <div id='uiStyleOptions'></div>
+
+                    <div class='settings-title'>Display</div>
+                    <div class='settings-row'>
+                        <label for='toggleStats'>Show stats panel</label>
+                        <input type='checkbox' id='toggleStats' />
+                    </div>
+                    <div class='settings-row'>
+                        <label for='toggleLensOutlines'>Show lens outlines</label>
+                        <input type='checkbox' id='toggleLensOutlines' />
+                    </div>
+
+                    <div class='settings-title'>Rendering</div>
+                    <div class='settings-row'>
+                        <label for='defaultQualitySelect'>Default quality</label>
+                        <select id='defaultQualitySelect'>
+                            <option value='1'>Low</option>
+                            <option value='2'>Medium</option>
+                            <option value='3'>High</option>
+                        </select>
+                    </div>
+                </div>
             </div>
         </div>
 

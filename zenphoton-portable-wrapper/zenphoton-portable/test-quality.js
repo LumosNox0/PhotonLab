@@ -46,11 +46,9 @@ function makeRenderer(segments, lenses, w, h, lightX, lightY, exposure) {
     r.lightColor = [1.0, 1.0, 1.0];
     r.bandCount = 6;
     r.accurateDispersion = true;
-    r.lightIntensity = 1.0;
     r.histogram = new Float32Array(w * h * 3);
     r.imgData = { data: new Uint8ClampedArray(w * h * 4) };
     r.clear = function () {};
-    // Initialize quality (constructor doesn't run with Object.create).
     r.quality = 2;
     r.lastRenderTimeMs = 0;
     r.lastFPS = 0;
@@ -103,71 +101,62 @@ check('getStats: raysTraced', stats.raysTraced === 12345, 'rays=' + stats.raysTr
 check('getStats: renderTimeMs', stats.renderTimeMs === 42, 'time=' + stats.renderTimeMs);
 check('getStats: fps', stats.fps === 24, 'fps=' + stats.fps);
 
-// --- 4. getState returns 10 elements (lightIntensity added) ---
+// --- 4. getState returns 9 elements (no lightIntensity) ---
 const stateArr = r.getState();
-check('getState returns 10 elements', stateArr.length === 10, 'len=' + stateArr.length);
-check('getState[9] is quality', stateArr[9] === 2, 'quality=' + stateArr[9]);
+check('getState returns 9 elements', stateArr.length === 9, 'len=' + stateArr.length);
+check('getState[8] is quality', stateArr[8] === 2, 'quality=' + stateArr[8]);
 
 // --- 5. setState accepts 9 elements ---
 const r2 = makeRenderer([], [], 300, 200, 150, 100, 0.5);
 r2.setState(stateArr);
 check('setState sets quality', r2.quality === 2, 'quality=' + r2.quality);
 
-// --- 6. Blob v8 encodes/decodes quality ---
+// --- 6. Blob v6 encodes/decodes quality ---
 r.quality = 3;
 const blob = r.getStateBlob();
-check('blob version byte is 8', blob.charCodeAt(0) === 8, 'got ' + blob.charCodeAt(0));
+check('blob version byte is 6', blob.charCodeAt(0) === 6, 'got ' + blob.charCodeAt(0));
 
 const r3 = makeRenderer([], [], 300, 200, 0, 0, 0.5);
 r3.setStateBlob(blob);
-check('v8 blob decodes quality=3', r3.quality === 3, 'quality=' + r3.quality);
+check('v6 blob decodes quality=3', r3.quality === 3, 'quality=' + r3.quality);
 
 // --- 7. v0-v5 default quality to 2 ---
 check('v0-v5 default quality to 2',
     rendererSrc.indexOf('@quality = 2 unless @quality') !== -1);
 
-// --- 8. Worker error handling: renderer has error listener and error msg handler ---
+// --- 8. Worker error handling ---
 check('renderer handles error message', rendererSrc.indexOf("msg.job == 'error'") !== -1 || rendererSrc.indexOf("msg.job === 'error'") !== -1);
 check('renderer has worker error listener', rendererSrc.indexOf("addEventListener 'error'") !== -1);
 
-// --- 9. Worker-side try/catch in worker-noasm.coffee ---
 const workerSrc = fs.readFileSync(path.join(__dirname, 'app-patches', 'src', 'worker-noasm.coffee'), 'utf8');
 check('worker has try/catch in onmessage', workerSrc.indexOf('try') !== -1 && workerSrc.indexOf('catch e') !== -1);
 check('worker posts error message', workerSrc.indexOf("'job': 'error'") !== -1);
 
-// --- 10. Phase 2: Light intensity ---
-check('lightIntensity field exists', rendererSrc.indexOf('@lightIntensity') !== -1);
-check('setLightIntensity method exists', rendererSrc.indexOf('setLightIntensity:') !== -1);
-check('lightIntensity in sceneMessage', rendererSrc.indexOf('lightIntensity: @lightIntensity') !== -1);
-check('worker reads lightIntensity', workerSrc.indexOf('msg.lightIntensity') !== -1);
+// --- 9. Single light source (no multiple lights) ---
+check('renderer does NOT have lights array', rendererSrc.indexOf('@lights = []') === -1);
+check('sceneMessage does NOT include lights', rendererSrc.indexOf('lights: @lights') === -1);
+check('worker does NOT handle multiple lights', workerSrc.indexOf('msg.lights') === -1);
+check('worker does NOT loop over lights', workerSrc.indexOf('for light in allLights') === -1);
 
-// --- 11. Phase 2: Segment color ---
-check('Segment has color param', rendererSrc.indexOf('@color = [1.0, 1.0, 1.0]') !== -1);
-check('cloneSegment preserves color', rendererSrc.indexOf('s.color or [1.0, 1.0, 1.0]') !== -1);
-check('worker reads segment color', workerSrc.indexOf('s.color or [1.0, 1.0, 1.0]') !== -1);
-check('worker applies segment color tint', workerSrc.indexOf('rayCr *= closestSeg.cr') !== -1);
-check('worker scales histogram by ray color', workerSrc.indexOf('colorScale') !== -1);
+// --- 10. No light intensity ---
+check('lightIntensity field removed', rendererSrc.indexOf('@lightIntensity') === -1);
+check('setLightIntensity method removed', rendererSrc.indexOf('setLightIntensity:') === -1);
 
-// --- 12. Phase 2: Multiple lights ---
-check('renderer has lights array', rendererSrc.indexOf('@lights = []') !== -1);
-check('sceneMessage includes lights', rendererSrc.indexOf('lights: @lights') !== -1);
-check('worker handles multiple lights', workerSrc.indexOf('msg.lights') !== -1);
-check('worker loops over lights', workerSrc.indexOf('for light in allLights') !== -1);
-
-// --- 13. Phase 2: Blob v8 with segment color ---
-check('blob format is v8', rendererSrc.indexOf('formatVersion = 8') !== -1);
-check('v8 segment color encoding', rendererSrc.indexOf('push8F(segColor[0] or 1.0)') !== -1);
-check('v8 decoder handles segment color', rendererSrc.indexOf('segStride') !== -1);
-
-// --- 14. Phase 2: Selection helpers ---
+// --- 11. UI: collapsible sections and A key ---
 const uiSrc = fs.readFileSync(path.join(__dirname, 'app-patches', 'src', 'zen-ui.coffee'), 'utf8');
-check('UI has selectAt method', uiSrc.indexOf('selectAt:') !== -1);
-check('UI has pointToSegmentDist', uiSrc.indexOf('pointToSegmentDist:') !== -1);
-check('UI has deleteSelected', uiSrc.indexOf('deleteSelected:') !== -1);
-check('UI has duplicateSelected', uiSrc.indexOf('duplicateSelected:') !== -1);
-check('UI has refreshObjectList', uiSrc.indexOf('refreshObjectList:') !== -1);
 check('UI has collapsible sections', uiSrc.indexOf('toggleSection:') !== -1);
 check('UI has A key for accurate dispersion', uiSrc.indexOf("key == 'a'") !== -1);
+
+// --- 12. Settings menu ---
+check('UI has settings menu init', uiSrc.indexOf('initSettingsMenu:') !== -1);
+check('UI has applyTheme', uiSrc.indexOf('applyTheme:') !== -1);
+check('UI has applyUIStyle', uiSrc.indexOf('applyUIStyle:') !== -1);
+
+// --- 13. Removed features ---
+check('UI does NOT have selectAt', uiSrc.indexOf('selectAt:') === -1);
+check('UI does NOT have refreshObjectList', uiSrc.indexOf('refreshObjectList:') === -1);
+check('UI does NOT have deleteSelected', uiSrc.indexOf('deleteSelected:') === -1);
+check('UI does NOT have duplicateSelected', uiSrc.indexOf('duplicateSelected:') === -1);
 
 console.log('');
 console.log(pass + ' passed, ' + fail + ' failed');

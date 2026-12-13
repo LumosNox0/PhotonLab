@@ -32,9 +32,6 @@ class UndoTracker
         @redoQueue = []
 
     checkpoint: ->
-        # A new edit invalidates any redo history: clear the redo queue before
-        # recording this checkpoint, so Redo cannot restore an obsolete state
-        # after the user undoes and then makes a different edit.
         @redoQueue.length = 0
         @undoQueue.push(@checkpointData())
 
@@ -51,9 +48,6 @@ class UndoTracker
 
     redo: ->
         if @redoQueue.length
-            # Push current state onto the undo stack directly (not via
-            # checkpoint(), which would wipe the redo queue we're about to
-            # pop from), then restore the redo entry.
             @undoQueue.push(@checkpointData())
             @restore(@redoQueue.pop())
 
@@ -65,35 +59,31 @@ class GardenUI
         @undo = new UndoTracker(@renderer)
 
         # Lens state: @ior is the index of refraction for the lens being drawn
-        # or placed; @placingLens is an in-progress ctrl-drag placement
-        # (x0,y0 start). A placed lens is immutable -- it is never selected or
-        # tuned after placement.
+        # or placed; @placingLens is an in-progress ctrl-drag placement.
         @ior = 1.5
         @placingLens = null
 
-        # Selection state: @selected is null or {type: 'segment'|'lens', index: n}
-        @selected = null
+        # Settings state
+        @settings = {
+            theme: 'midnight'
+            uiStyle: 'default'
+            showStats: true
+            defaultQuality: 2
+            showLensOutlines: true
+            defaultDispersion: 6
+        }
+        @loadSettings()
 
-        # First thing first, check compatibility. If we're good, hide the error message and show the help.
-        # If not, bail out now.
+        # First thing first, check compatibility.
         return unless @renderer.browserSupported()
         $('#notsupported').hide()
         $('#help').show()
-        # Reveal the two-pane layout, then size the canvas to the now-visible
-        # workspace. The Renderer constructor skipped resize() because the
-        # columns were still display:none (zero dimensions); once fadeIn makes
-        # them visible, run a real resize to set up the canvas and kick off the
-        # initial trace.
         $('#leftColumn, #rightColumn').fadeIn(1000, () =>
             @renderer.resize()
-            # The slider fill widths are value * innerWidth(). At setup time the
-            # columns were still display:none (innerWidth()==0), so every orange
-            # fill bar was set to 0px wide. Re-apply each slider's current value
-            # now that the columns have real dimensions so the fills render.
+            @applyTheme(@settings.theme)
             @refreshSliderFills())
 
         # ---- Collapsible sections ----
-        # Click a section header to toggle its body. Start with all expanded.
         $('[data-section]').each (i, el) =>
             $(el).click (e) =>
                 e.stopPropagation()
@@ -107,15 +97,6 @@ class GardenUI
                 @showSliderValue(e, v.toFixed(2))
             e.beginChange = () => @undo.checkpoint()
             e.endChange = () => @updateLink()
-
-        # ---- Light intensity slider ----
-        do (li = @lightIntensitySlider = new HSlider $('#lightIntensitySlider')) =>
-            @setSliderValue(li, @renderer.lightIntensity / 3.0, @renderer.lightIntensity.toFixed(2))
-            li.valueChanged = (v) =>
-                @renderer.setLightIntensity(v * 3.0)
-                @showSliderValue(li, (v * 3.0).toFixed(2))
-            li.beginChange = () => @undo.checkpoint()
-            li.endChange = () => @updateLink()
 
         # ---- IOR slider ----
         do (i = @iorSlider = new HSlider $('#iorSlider')) =>
@@ -144,12 +125,6 @@ class GardenUI
                 @applyCurvatureToTarget()
                 @updateLink()
 
-        @syncCurvatureSlider = (lens) ->
-            if lens
-                f = lens.f or 0
-                @curvature = f
-                @setSliderValue(@curvatureSlider, fToSlider(f), f.toFixed(0))
-
         # ---- Stats callback ----
         @renderer.callback = () =>
             stats = @renderer.getStats()
@@ -160,7 +135,7 @@ class GardenUI
             $('#statSegments').text(stats.segmentCount)
             $('#statLenses').text(stats.lensCount)
 
-        # ---- Canvas interaction: draw, place lens, move light, select ----
+        # ---- Canvas interaction: draw, place lens, move light ----
         $('#histogramImage')
             .bind 'contextmenu', (e) =>
                 e.preventDefault()
@@ -171,7 +146,7 @@ class GardenUI
                 xy = @mouseXY e
 
                 if e.shiftKey
-                    # Moving light! Shift-drag to reposition the light source.
+                    # Shift-drag to reposition the light source.
                     @undo.checkpoint()
                     @movingLight = true
                     @renderer.moveLight xy
@@ -190,19 +165,9 @@ class GardenUI
                     @renderer.clear()
                     @renderer.redraw()
 
-                else if e.altKey or @tabSelect
-                    # Alt+click or Tab-hold: select an object without drawing.
-                    # This lets the user select segments, lenses, and lights
-                    # without accidentally starting a new wall.
-                    @selectAt xy[0], xy[1]
-                    @renderer.redraw()
-
                 else
-                    # Left button: try to select an existing object first.
-                    # If nothing is hit, start drawing a wall.
-                    @selectAt xy[0], xy[1]
-                    if not @selected
-                        @lineToolBegin e
+                    # Left button: start drawing a wall.
+                    @lineToolBegin e
 
             .bind 'touchstart', (e) =>
                 e.preventDefault()
@@ -259,7 +224,7 @@ class GardenUI
                     @renderer.clear()
                     e.preventDefault()
 
-        # ---- Material sliders ----
+        # ---- Material sliders (apply to placing lens only) ----
         @material = [
             @initMaterialSlider('#diffuseSlider', 0.0),
             @initMaterialSlider('#reflectiveSlider', 0.0),
@@ -295,15 +260,6 @@ class GardenUI
                 rgb = @parseHexColor(hex)
                 return unless rgb
                 @undo.checkpoint()
-                # If a light is selected, update that specific light's color.
-                # Otherwise, update the primary light via the renderer.
-                if @selected and @selected.type == 'light'
-                    light = @renderer.lights[@selected.index]
-                    if light
-                        light.color = [rgb[0], rgb[1], rgb[2]]
-                        @renderer.clear()
-                        @updateLink()
-                        return
                 @renderer.setLightColor(rgb)
                 @syncLightColorInput()
 
@@ -316,40 +272,6 @@ class GardenUI
 
             picker.on 'change', => commitLightColor(picker.val())
             picker.on 'mousedown click', (e) -> e.stopPropagation()
-
-        # ---- Segment color picker (visible when a segment is selected) ----
-        do (sInput = $('#segmentColorInput'), sPicker = $('#segmentColorPicker')) =>
-            commitSegmentColor = (hex) =>
-                rgb = @parseHexColor(hex)
-                return unless rgb
-                if @selected and @selected.type == 'segment'
-                    seg = @renderer.segments[@selected.index]
-                    return unless seg
-                    @undo.checkpoint()
-                    seg.color = [rgb[0], rgb[1], rgb[2]]
-                    @renderer.clear()
-                    @updateLink()
-
-            sInput.on 'change', => commitSegmentColor(sInput.val())
-            sInput.on 'keydown', (e) =>
-                if e.keyCode == 13
-                    e.preventDefault()
-                    sInput.trigger('change')
-            sInput.on 'mousedown click', (e) -> e.stopPropagation()
-
-            sPicker.on 'change', => commitSegmentColor(sPicker.val())
-            sPicker.on 'mousedown click', (e) -> e.stopPropagation()
-
-            @syncSegmentColorInput = =>
-                if @selected and @selected.type == 'segment'
-                    seg = @renderer.segments[@selected.index]
-                    if seg
-                        hex = @rgbToHex(seg.color or [1.0, 1.0, 1.0])
-                        sInput.val(hex)
-                        sPicker.val(hex)
-                        $('#segmentColorBox').show()
-                else
-                    $('#segmentColorBox').hide()
 
         # ---- Dispersion slider ----
         do (d = @dispersionSlider = new HSlider $('#dispersionSlider')) =>
@@ -444,7 +366,6 @@ class GardenUI
                 @renderer.segments = []
                 @renderer.lenses = []
                 @renderer.setDefaultLightSource()
-                @clearSelection()
                 @renderer.clear()
                 @updateLink()
 
@@ -465,31 +386,6 @@ class GardenUI
                 @syncAllControls()
                 @updateLink()
 
-        # ---- Duplicate / Delete selected ----
-        $('#duplicateButton').button()
-            .click () =>
-                @duplicateSelected()
-
-        $('#deleteButton').button()
-            .click () =>
-                @deleteSelected()
-
-        # ---- New light button ----
-        $('#newLightButton').button()
-            .click () =>
-                @undo.checkpoint()
-                @renderer.lights = @renderer.lights or []
-                @renderer.lights.push({
-                    x: @renderer.width / 2 + (Math.random() - 0.5) * 100,
-                    y: @renderer.height / 2 + (Math.random() - 0.5) * 100,
-                    color: [1.0, 1.0, 1.0],
-                    intensity: @renderer.lightIntensity,
-                    name: null
-                })
-                @setSelected({type: 'light', index: @renderer.lights.length - 1})
-                @renderer.clear()
-                @updateLink()
-
         # ---- PNG export ----
         $('#pngButton').button()
             .click () =>
@@ -507,51 +403,36 @@ class GardenUI
             .click () =>
                 @toggleFullscreen()
 
+        # ---- Settings menu ----
+        @initSettingsMenu()
+
         # ---- Keyboard shortcuts ----
-        # Tab-hold sets @tabSelect, which makes mouse clicks select objects
-        # instead of drawing. This lets the user select segments, lenses,
-        # and lights without accidentally starting a new wall.
-        @tabSelect = false
         $(document)
             .keydown (e) =>
-                if e.keyCode == 9  # Tab
-                    @tabSelect = true
-                    e.preventDefault()
-                    return
                 return if e.target.tagName == 'INPUT'
                 key = String.fromCharCode(e.keyCode).toLowerCase()
-            if key == 'q'
-                e.preventDefault()
-                @undo.checkpoint()
-                nextQuality = switch @renderer.quality
-                    when 1 then 2
-                    when 2 then 3
-                    else 1
-                @renderer.setQuality(nextQuality)
-                @syncQualityButtons()
-                @updateLink()
-            else if key == 'h'
-                e.preventDefault()
-                @syncHelpOverlay()
-            else if key == 'f'
-                e.preventDefault()
-                @toggleFullscreen()
-            else if key == 'a'
-                # Accurate dispersion toggle
-                if @renderer.bandCount > 1
+                if key == 'q'
                     e.preventDefault()
                     @undo.checkpoint()
-                    @renderer.setAccurateDispersion(!@renderer.accurateDispersion)
-                    @syncAccurateDispersionButton()
-            else if key == 'delete' or key == 'backspace'
-                if @selected
+                    nextQuality = switch @renderer.quality
+                        when 1 then 2
+                        when 2 then 3
+                        else 1
+                    @renderer.setQuality(nextQuality)
+                    @syncQualityButtons()
+                    @updateLink()
+                else if key == 'h'
                     e.preventDefault()
-                    @deleteSelected()
-
-        $(document)
-            .keyup (e) =>
-                if e.keyCode == 9  # Tab released
-                    @tabSelect = false
+                    @syncHelpOverlay()
+                else if key == 'f'
+                    e.preventDefault()
+                    @toggleFullscreen()
+                else if key == 'a'
+                    if @renderer.bandCount > 1
+                        e.preventDefault()
+                        @undo.checkpoint()
+                        @renderer.setAccurateDispersion(!@renderer.accurateDispersion)
+                        @syncAccurateDispersionButton()
 
         # ---- Load saved state ----
         saved = document.location.hash.replace('#', '')
@@ -566,9 +447,11 @@ class GardenUI
         if @renderer.segments.length or @renderer.lenses.length
             $('#help').hide()
 
-        # Initial UI state
-        @syncSelectionUI()
-        @refreshObjectList()
+        # Apply settings
+        @applyTheme(@settings.theme)
+        @applyUIStyle(@settings.uiStyle)
+        $('#stats').toggle(@settings.showStats)
+        @syncQualityButtons()
 
     updateLink: ->
         document.location.hash = btoa @renderer.getStateBlob()
@@ -593,110 +476,125 @@ class GardenUI
     toggleSection: (id) ->
         $('[data-section="' + id + '"]').closest('.section').toggleClass('collapsed')
 
-    # ---- Selection ----
+    # ---- Settings ----
 
-    selectAt: (x, y) ->
-        # Try to select a lens first (lenses are on top), then a light,
-        # then a segment. Lights are point sources, so hit-test by distance.
-        lens = @lensAt x, y
-        if lens
-            idx = @renderer.lenses.indexOf(lens)
-            @setSelected({type: 'lens', index: idx}) if idx >= 0
-            return
+    loadSettings: ->
+        try
+            saved = localStorage.getItem('zenphoton-settings')
+            if saved
+                @settings = $.extend(@settings, JSON.parse(saved))
+        catch
 
-        # Hit-test lights: nearest light within 16px.
-        if @renderer.lights and @renderer.lights.length > 0
-            bestIdx = -1
-            bestDist = 16
-            for i in [0...@renderer.lights.length]
-                light = @renderer.lights[i]
-                d = Math.sqrt((x - light.x)**2 + (y - light.y)**2)
-                if d < bestDist
-                    bestDist = d
-                    bestIdx = i
-            if bestIdx >= 0
-                @setSelected({type: 'light', index: bestIdx})
-                return
+    saveSettings: ->
+        try
+            localStorage.setItem('zenphoton-settings', JSON.stringify(@settings))
+        catch
 
-        # Hit-test segments: check distance from point to segment line.
-        for i in [0...@renderer.segments.length]
-            s = @renderer.segments[i]
-            if @pointToSegmentDist(x, y, s) < 6
-                @setSelected({type: 'segment', index: i})
-                return
+    applyTheme: (theme) ->
+        # Remove all theme classes from body
+        $('body').removeClass('theme-midnight theme-dark theme-light theme-sunset theme-ocean theme-forest')
+        $('body').addClass('theme-' + theme)
+        @settings.theme = theme
+        @saveSettings()
 
-        @clearSelection()
+    applyUIStyle: (style) ->
+        $('body').removeClass('ui-default ui-compact ui-large')
+        $('body').addClass('ui-' + style)
+        @settings.uiStyle = style
+        @saveSettings()
+        @refreshSliderFills()
 
-    setSelected: (sel) ->
-        @selected = sel
-        @renderer.selectedObject = sel
-        @syncSelectionUI()
-        @refreshObjectList()
-        @renderer.redraw()
+    themeNames: {
+        midnight: 'Midnight'
+        dark: 'Dark'
+        light: 'Light'
+        sunset: 'Sunset'
+        ocean: 'Ocean'
+        forest: 'Forest'
+    }
 
-    clearSelection: ->
-        @selected = null
-        @renderer.selectedObject = null
-        @syncSelectionUI()
-        @refreshObjectList()
-        @renderer.redraw()
+    initSettingsMenu: ->
+        # Settings gear icon in bottom-left corner
+        @settingsOpen = false
 
-    syncSelectionUI: ->
-        if @selected
-            $('#selectionActions').show()
-            @syncSegmentColorInput()
-            # Sync IOR/curvature/material sliders to the selected object
-            if @selected.type == 'lens'
-                lens = @renderer.lenses[@selected.index]
-                if lens
-                    @ior = lens.ior or 1.5
-                    @setSliderValue(@iorSlider, @ior - 1.0, @ior.toFixed(2))
-                    @syncCurvatureSlider(lens)
-                    @syncMaterialSliders(lens.diffuse, lens.reflective, lens.transmissive)
-            else if @selected.type == 'segment'
-                seg = @renderer.segments[@selected.index]
-                if seg
-                    @ior = seg.ior or 1.5
-                    @setSliderValue(@iorSlider, @ior - 1.0, @ior.toFixed(2))
-                    @syncMaterialSliders(seg.diffuse, seg.reflective, seg.transmissive)
-            else if @selected.type == 'light'
-                # Sync light color and intensity to the selected light
-                light = @renderer.lights[@selected.index]
-                if light
-                    @syncLightColorToSelected(light)
+        $('#settingsButton').click (e) =>
+            e.stopPropagation()
+            @toggleSettingsMenu()
+
+        # Close settings menu when clicking outside
+        $(document).click (e) =>
+            return if @settingsOpen
+            return if $(e.target).closest('#settingsMenu, #settingsButton').length
+            if @settingsOpen
+                @toggleSettingsMenu()
+
+    toggleSettingsMenu: ->
+        if @settingsOpen
+            $('#settingsMenu').hide()
+            @settingsOpen = false
         else
-            $('#selectionActions').hide()
-            @syncSegmentColorInput()
+            $('#settingsMenu').show()
+            @settingsOpen = true
 
-    syncLightColorToSelected: (light) ->
-        # When a light is selected, push its color into the light color input
-        hex = @rgbToHex(light.color or [1.0, 1.0, 1.0])
-        $('#lightColorInput').val(hex)
-        $('#lightColorPicker').val(hex)
+        # ---- Build theme options ----
+        themeContainer = $('#themeOptions')
+        themeContainer.empty()
+        for key, name of @themeNames
+            div = $('<div class="settings-option"></div>')
+            div.text(name)
+            if @settings.theme == key
+                div.addClass('active')
+            div.click (e) =>
+                e.stopPropagation()
+                themeContainer.find('.settings-option').removeClass('active')
+                div.addClass('active')
+                @applyTheme(key)
+            themeContainer.append(div)
 
-    syncMaterialSliders: (diff, refl, trans) ->
-        @material[0].setValue(diff or 0)
-        @showSliderValue(@material[0], (diff or 0).toFixed(2))
-        @material[1].setValue(refl or 0)
-        @showSliderValue(@material[1], (refl or 0).toFixed(2))
-        @material[2].setValue(trans or 1)
-        @showSliderValue(@material[2], (trans or 1).toFixed(2))
+        # ---- Build UI style options ----
+        styleContainer = $('#uiStyleOptions')
+        styleContainer.empty()
+        styles = [
+            {key: 'default', name: 'Default'},
+            {key: 'compact', name: 'Compact'},
+            {key: 'large', name: 'Large'},
+        ]
+        for s in styles
+            div = $('<div class="settings-option"></div>')
+            div.text(s.name)
+            if @settings.uiStyle == s.key
+                div.addClass('active')
+            div.click (e) =>
+                e.stopPropagation()
+                styleContainer.find('.settings-option').removeClass('active')
+                div.addClass('active')
+                @applyUIStyle(s.key)
+            styleContainer.append(div)
 
-    # Apply the current IOR slider value to the selected object,
-    # the placing lens, or the segment being drawn.
+        # ---- Toggle: Show stats panel ----
+        $('#toggleStats').prop('checked', @settings.showStats)
+        $('#toggleStats').on 'change', (e) =>
+            @settings.showStats = e.target.checked
+            $('#stats').toggle(@settings.showStats)
+            @saveSettings()
+
+        # ---- Toggle: Show lens outlines ----
+        $('#toggleLensOutlines').prop('checked', @settings.showLensOutlines)
+        $('#toggleLensOutlines').on 'change', (e) =>
+            @settings.showLensOutlines = e.target.checked
+            @renderer.showLensOutlines = @settings.showLensOutlines
+            @renderer.redraw()
+            @saveSettings()
+
+        # ---- Default quality ----
+        $('#defaultQualitySelect').val(String(@settings.defaultQuality))
+        $('#defaultQualitySelect').on 'change', (e) =>
+            @settings.defaultQuality = parseInt(e.target.val())
+            @saveSettings()
+
+    # Apply the current IOR slider value to the placing lens or drawing segment.
     applyIorToTarget: ->
-        if @selected and @selected.type == 'lens'
-            lens = @renderer.lenses[@selected.index]
-            if lens
-                lens.ior = @ior
-                @renderer.clear()
-                @renderer.redraw()
-        else if @selected and @selected.type == 'segment'
-            seg = @renderer.segments[@selected.index]
-            if seg
-                seg.ior = @ior
-                @renderer.clear()
-        else if @placingLens
+        if @placingLens
             @placingLens.ior = @ior
             @renderer.clear()
             @renderer.redraw()
@@ -706,248 +604,12 @@ class GardenUI
                 s.ior = @ior
                 @renderer.clear()
 
-    # Apply the current curvature slider value to the selected lens,
-    # the placing lens, or nothing (curvature only applies to lenses).
+    # Apply the current curvature slider value to the placing lens.
     applyCurvatureToTarget: ->
-        if @selected and @selected.type == 'lens'
-            lens = @renderer.lenses[@selected.index]
-            if lens
-                lens.f = @curvature
-                @renderer.clear()
-                @renderer.redraw()
-        else if @placingLens
+        if @placingLens
             @placingLens.f = @curvature
             @renderer.clear()
             @renderer.redraw()
-
-    deleteSelected: ->
-        return unless @selected
-        @undo.checkpoint()
-        if @selected.type == 'lens'
-            @renderer.lenses.splice(@selected.index, 1)
-        else if @selected.type == 'segment'
-            @renderer.segments.splice(@selected.index, 1)
-        else if @selected.type == 'light'
-            @renderer.lights.splice(@selected.index, 1)
-            # If we deleted the primary light, reset lightX/lightY to default
-            if @renderer.lights.length == 0
-                @renderer.setDefaultLightSource()
-        @clearSelection()
-        @renderer.clear()
-        @renderer.redraw()
-        @updateLink()
-
-    duplicateSelected: ->
-        return unless @selected
-        @undo.checkpoint()
-        if @selected.type == 'lens'
-            lens = @renderer.lenses[@selected.index]
-            newLens = {
-                x0: lens.x0, y0: lens.y0, x1: lens.x1, y1: lens.y1,
-                r: lens.r, f: lens.f, ior: lens.ior,
-                diffuse: lens.diffuse, reflective: lens.reflective, transmissive: lens.transmissive,
-                name: @duplicateName(lens.name, 'Lens')
-            }
-            @renderer.lenses.push(newLens)
-            @setSelected({type: 'lens', index: @renderer.lenses.length - 1})
-        else if @selected.type == 'segment'
-            seg = @renderer.segments[@selected.index]
-            newSeg = new Segment(seg.x0, seg.y0, seg.x1, seg.y1,
-                seg.diffuse, seg.reflective, seg.transmissive, seg.ior,
-                seg.color or [1.0, 1.0, 1.0], @duplicateName(seg.name, 'Wall'))
-            @renderer.segments.push(newSeg)
-            @setSelected({type: 'segment', index: @renderer.segments.length - 1})
-        else if @selected.type == 'light'
-            light = @renderer.lights[@selected.index]
-            newLight = {
-                x: light.x + 20, y: light.y + 20,
-                color: (light.color or [1.0, 1.0, 1.0]).slice(),
-                intensity: light.intensity or @renderer.lightIntensity,
-                name: @duplicateName(light.name, 'Light')
-            }
-            @renderer.lights.push(newLight)
-            @setSelected({type: 'light', index: @renderer.lights.length - 1})
-        @renderer.clear()
-        @renderer.redraw()
-        @updateLink()
-
-    # ---- Object list panel ----
-
-    refreshObjectList: ->
-        container = $('#objectList')
-        container.empty()
-        items = []
-
-        for i in [0...@renderer.segments.length]
-            s = @renderer.segments[i]
-            items.push({type: 'segment', index: i, label: 'Wall ' + (i + 1), obj: s})
-
-        for i in [0...@renderer.lenses.length]
-            l = @renderer.lenses[i]
-            items.push({type: 'lens', index: i, label: 'Lens ' + (i + 1), obj: l})
-
-        for i in [0...(@renderer.lights ? []).length]
-            light = @renderer.lights[i]
-            items.push({type: 'light', index: i, label: 'Light ' + (i + 1), obj: light})
-
-        if items.length == 0
-            container.append('<div class="obj-empty">No objects yet</div>')
-            return
-
-        for item in items
-            div = $('<div class="obj-item"></div>')
-            if @selected and @selected.type == item.type and @selected.index == item.index
-                div.addClass('selected')
-
-            displayName = item.obj.name or item.label
-            labelSpan = $('<span class="obj-label" title="Double-click to rename"></span>').text(displayName)
-
-            # Double-click to rename inline
-            labelSpan.dblclick (e) =>
-                e.stopPropagation()
-                @beginRename(div, item)
-
-            div.append(labelSpan)
-
-            actions = $('<span class="obj-actions"></span>')
-            dupBtn = $('<button class="obj-action-btn" title="Duplicate">⧉</button>')
-            delBtn = $('<button class="obj-action-btn" title="Delete">✕</button>')
-
-            dupBtn.click (e) =>
-                e.stopPropagation()
-                @selected = {type: item.type, index: item.index}
-                @duplicateSelected()
-
-            delBtn.click (e) =>
-                e.stopPropagation()
-                @selected = {type: item.type, index: item.index}
-                @deleteSelected()
-
-            actions.append(dupBtn, delBtn)
-            div.append(actions)
-
-            div.click =>
-                @selected = {type: item.type, index: item.index}
-                @syncSelectionUI()
-                @refreshObjectList()
-
-            container.append(div)
-
-    beginRename: (div, item) ->
-        labelSpan = div.find('.obj-label')
-        originalText = labelSpan.text()
-        $('<input class="obj-rename-input" type="text" />')
-            .val(originalText)
-            .insertAfter(labelSpan)
-        labelSpan.hide()
-        input = div.find('.obj-rename-input')
-        input.focus()
-        input.select()
-
-        committed = false
-        commit = (cancel) =>
-            return if committed
-            committed = true
-            newName = input.val().trim()
-            if not cancel and newName and newName != originalText
-                @renameObject(item, newName)
-            else
-                @refreshObjectList()
-
-        input.keydown (e) =>
-            if e.keyCode == 13  # Enter
-                e.preventDefault()
-                commit(false)
-            else if e.keyCode == 27  # Escape
-                e.preventDefault()
-                commit(true)
-
-        input.blur =>
-            commit(false)
-
-    renameObject: (item, newName) ->
-        # Reject if the name is already used by another object in the list.
-        existing = @findNamedObject(newName)
-        if existing and (existing.type != item.type or existing.index != item.index)
-            # Name already in use — keep the old name (do nothing).
-            @refreshObjectList()
-            return
-
-        @undo.checkpoint()
-        @renderer.clear()
-        if item.type == 'segment'
-            @renderer.segments[item.index].name = newName
-        else if item.type == 'lens'
-            @renderer.lenses[item.index].name = newName
-        else if item.type == 'light'
-            @renderer.lights[item.index].name = newName
-        @updateLink()
-        @refreshObjectList()
-
-    findNamedObject: (name) ->
-        # Returns the first object (segment, lens, or light) whose custom name
-        # matches the given name, or null if none found.
-        for i in [0...@renderer.segments.length]
-            s = @renderer.segments[i]
-            return {type: 'segment', index: i} if s.name == name
-        for i in [0...@renderer.lenses.length]
-            l = @renderer.lenses[i]
-            return {type: 'lens', index: i} if l.name == name
-        for i in [0...(@renderer.lights ? []).length]
-            light = @renderer.lights[i]
-            return {type: 'light', index: i} if light.name == name
-        return null
-
-    duplicateName: (name, defaultPrefix) ->
-        # Returns a name for a duplicate: if the original has a custom name,
-        # try "Name (copy)", then "Name (copy 2)", etc. Otherwise use default.
-        if not name
-            return null
-        base = name + ' (copy)'
-        candidate = base
-        n = 2
-        while @findNamedObject(candidate)
-            candidate = name + ' (copy ' + n + ')'
-            n++
-        return candidate
-
-    # ---- Hit testing ----
-
-    lensAt: (x, y) ->
-        for lens in @renderer.lenses
-            dx = lens.x1 - lens.x0
-            dy = lens.y1 - lens.y0
-            L = Math.sqrt(dx*dx + dy*dy)
-            continue if L <= 0
-            cx = (lens.x0 + lens.x1) * 0.5
-            cy = (lens.y0 + lens.y1) * 0.5
-            cos = dx / L; sin = dy / L
-            lx = (x - cx)*cos + (y - cy)*sin
-            ly = -(x - cx)*sin + (y - cy)*cos
-            h = L * 0.5
-            r = lens.r or 0
-            f = lens.f or 0
-            t = Math.min(5.0, Math.abs(f) / 500.0)
-            if f >= 0
-                tt = Math.min(Math.max(r*t, 0.5), h)
-                if Math.abs(lx) <= h + r and Math.abs(ly) <= tt + r
-                    return lens
-            else
-                a = Math.min(Math.max(r*t, 1.0), h)
-                if Math.abs(lx) <= h + r and Math.abs(ly) <= a + r
-                    return lens
-        return null
-
-    pointToSegmentDist: (px, py, s) ->
-        dx = s.x1 - s.x0
-        dy = s.y1 - s.y0
-        lenSq = dx*dx + dy*dy
-        if lenSq == 0
-            return Math.sqrt((px - s.x0)**2 + (py - s.y0)**2)
-        t = Math.max(0, Math.min(1, ((px - s.x0)*dx + (py - s.y0)*dy) / lenSq))
-        closestX = s.x0 + t * dx
-        closestY = s.y0 + t * dy
-        return Math.sqrt((px - closestX)**2 + (py - closestY)**2)
 
     # ---- Drawing tools ----
 
@@ -962,8 +624,7 @@ class GardenUI
             ior: @placingLens.ior,
             diffuse: @placingLens.diffuse,
             reflective: @placingLens.reflective,
-            transmissive: @placingLens.transmissive,
-            name: null
+            transmissive: @placingLens.transmissive
         })
         @renderer.previewLens = null
         @placingLens = null
@@ -975,11 +636,8 @@ class GardenUI
         @undo.checkpoint()
 
         [x, y] = @mouseXY e
-        segColor = [1.0, 1.0, 1.0]
-        if @selected and @selected.type == 'segment'
-            segColor = @renderer.segments[@selected.index].color or [1.0, 1.0, 1.0]
         @renderer.segments.push(new Segment(x, y, x, y,
-            @material[0].value, @material[1].value, @material[2].value, @ior, segColor))
+            @material[0].value, @material[1].value, @material[2].value, @ior))
 
         @drawingSegment = true
         @renderer.showSegments++
@@ -1011,7 +669,6 @@ class GardenUI
 
     refreshSliderFills: () ->
         @setSliderValue(@exposureSlider, @renderer.exposure)
-        @setSliderValue(@lightIntensitySlider, @renderer.lightIntensity / 3.0, @renderer.lightIntensity.toFixed(2))
         @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
         @syncAccurateDispersionButton()
         @setSliderValue(@iorSlider, @ior - 1.0)
@@ -1024,15 +681,12 @@ class GardenUI
     # Used after undo/redo and loading a saved link.
     syncAllControls: ->
         @setSliderValue(@exposureSlider, @renderer.exposure)
-        @setSliderValue(@lightIntensitySlider, @renderer.lightIntensity / 3.0, @renderer.lightIntensity.toFixed(2))
         @syncLightColorInput()
         @setSliderValue(@dispersionSlider, (@renderer.bandCount - 1) / 9.0, @renderer.bandCount.toString())
         @syncAccurateDispersionButton()
         @syncQualityButtons()
-        @clearSelection()
         if @renderer.lenses.length
             @syncCurvatureSlider(@renderer.lenses[0])
-        @refreshObjectList()
 
     initMaterialSlider: (sel, defaultValue) ->
         widget = new HSlider $(sel)
@@ -1058,24 +712,7 @@ class GardenUI
 
         widget.beginChange = () => @undo.checkpoint()
         widget.endChange = () =>
-            if @selected and @selected.type == 'lens'
-                lens = @renderer.lenses[@selected.index]
-                if lens
-                    lens.diffuse = @material[0].value
-                    lens.reflective = @material[1].value
-                    lens.transmissive = @material[2].value
-                    @renderer.clear()
-                    @renderer.redraw()
-                    @updateLink()
-            else if @selected and @selected.type == 'segment'
-                seg = @renderer.segments[@selected.index]
-                if seg
-                    seg.diffuse = @material[0].value
-                    seg.reflective = @material[1].value
-                    seg.transmissive = @material[2].value
-                    @renderer.clear()
-                    @updateLink()
-            else if @placingLens
+            if @placingLens
                 @placingLens.diffuse = @material[0].value
                 @placingLens.reflective = @material[1].value
                 @placingLens.transmissive = @material[2].value
