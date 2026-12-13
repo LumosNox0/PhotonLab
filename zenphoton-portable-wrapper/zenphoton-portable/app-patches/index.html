@@ -170,88 +170,72 @@
             opacity: 1;
         }
 
-        /* ---- Settings gear (bottom-left, floating over workspace) ---- */
+        /* ---- Settings gear (in sidebar) ---- */
 
         #settingsButton {
-            position: absolute;
-            bottom: 12px;
-            left: 12px;
-            z-index: 10;
-            width: 36px;
-            height: 36px;
-            border-radius: 50%;
-            background: rgba(0, 0, 0, 0.6);
-            border: 1px solid #444;
-            color: rgba(255, 255, 240, 0.7);
-            font-size: 18px;
             display: flex;
             align-items: center;
             justify-content: center;
+            width: 100%;
+            height: 32px;
+            margin: 4px 0;
+            border-radius: 3px;
+            background: rgba(0, 0, 0, 0.5);
+            border: 1px solid #222;
+            color: rgba(255, 255, 240, 0.7);
+            font-size: 14px;
             cursor: pointer;
             transition: background 0.2s ease, color 0.2s ease;
         }
 
         #settingsButton:hover {
-            background: rgba(0, 0, 0, 0.8);
+            background: rgba(0, 0, 0, 0.7);
             color: #fff;
         }
 
-        /* ---- Floating settings menu ---- */
+        /* ---- Settings menu ---- */
 
         #settingsMenu {
-            position: absolute;
-            bottom: 56px;
-            left: 12px;
-            z-index: 11;
-            width: 280px;
-            background: rgba(20, 20, 28, 0.95);
-            border: 1px solid #333;
-            border-radius: 6px;
-            padding: 12px;
-            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+            margin-top: 4px;
+            background: rgba(0, 0, 0, 0.4);
+            border: 1px solid #222;
+            border-radius: 3px;
+            padding: 8px;
             display: none;
         }
 
         #settingsMenu .settings-title {
-            font-size: 12px;
+            font-size: 11px;
             font-weight: bold;
             text-transform: uppercase;
             letter-spacing: 0.08em;
-            color: rgba(255, 255, 240, 0.6);
-            margin-bottom: 6px;
-            margin-top: 8px;
+            color: rgba(255, 255, 240, 0.5);
+            margin-bottom: 4px;
+            margin-top: 6px;
         }
 
         #settingsMenu .settings-title:first-child {
             margin-top: 0;
         }
 
-        .settings-option {
-            font-size: 12px;
+        #settingsMenu select {
+            width: 100%;
+            background: #111;
+            border: 1px solid #333;
+            border-radius: 2px;
+            color: #fff;
+            font-size: 11px;
             font-family: 'Verdana', sans-serif;
-            padding: 4px 8px;
-            margin: 2px 0;
-            border-radius: 3px;
+            padding: 3px;
             cursor: pointer;
-            border: 1px solid transparent;
-        }
-
-        .settings-option:hover {
-            background: rgba(255, 255, 240, 0.08);
-        }
-
-        .settings-option.active {
-            background: rgba(215, 158, 67, 0.25);
-            border-color: #d79e43;
-            color: #d79e43;
         }
 
         .settings-row {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            padding: 4px 0;
-            font-size: 12px;
+            padding: 3px 0;
+            font-size: 11px;
             font-family: 'Verdana', sans-serif;
         }
 
@@ -260,6 +244,7 @@
         }
 
         .settings-row select {
+            width: auto;
             background: #111;
             border: 1px solid #333;
             border-radius: 2px;
@@ -704,6 +689,47 @@
                 <span class='sep'>•</span>
                 <span class='label'>Lens:</span><span id='statLenses'>0</span>
             </div>
+
+            <!-- Settings gear and menu (in sidebar) -->
+            <div id='settingsButton' title='Settings'>⚙ Settings</div>
+            <div id='settingsMenu'>
+                <div class='settings-title'>Color Theme</div>
+                <select id='themeSelect'>
+                    <option value='midnight'>Midnight</option>
+                    <option value='dark'>Dark</option>
+                    <option value='light'>Light</option>
+                    <option value='sunset'>Sunset</option>
+                    <option value='ocean'>Ocean</option>
+                    <option value='forest'>Forest</option>
+                </select>
+
+                <div class='settings-title'>UI Style</div>
+                <select id='uiStyleSelect'>
+                    <option value='default'>Default</option>
+                    <option value='compact'>Compact</option>
+                    <option value='large'>Large</option>
+                </select>
+
+                <div class='settings-title'>Display</div>
+                <div class='settings-row'>
+                    <label for='toggleStats'>Show stats panel</label>
+                    <input type='checkbox' id='toggleStats' />
+                </div>
+                <div class='settings-row'>
+                    <label for='toggleLensOutlines'>Show lens outlines</label>
+                    <input type='checkbox' id='toggleLensOutlines' />
+                </div>
+
+                <div class='settings-title'>Rendering</div>
+                <div class='settings-row'>
+                    <label for='defaultQualitySelect'>Default quality</label>
+                    <select id='defaultQualitySelect'>
+                        <option value='1'>Low</option>
+                        <option value='2'>Medium</option>
+                        <option value='3'>High</option>
+                    </select>
+                </div>
+            </div>
         </div>
 
         <div id='rightColumn'>
@@ -723,38 +749,6 @@
                 </div>
 
                 <div class='ui-box ui-inactive' id='fullscreenButton' title='Fullscreen'>⛶</div>
-
-                <!-- Settings gear -->
-                <div id='settingsButton' title='Settings'>⚙</div>
-
-                <!-- Floating settings menu -->
-                <div id='settingsMenu'>
-                    <div class='settings-title'>Color Theme</div>
-                    <div id='themeOptions'></div>
-
-                    <div class='settings-title'>UI Style</div>
-                    <div id='uiStyleOptions'></div>
-
-                    <div class='settings-title'>Display</div>
-                    <div class='settings-row'>
-                        <label for='toggleStats'>Show stats panel</label>
-                        <input type='checkbox' id='toggleStats' />
-                    </div>
-                    <div class='settings-row'>
-                        <label for='toggleLensOutlines'>Show lens outlines</label>
-                        <input type='checkbox' id='toggleLensOutlines' />
-                    </div>
-
-                    <div class='settings-title'>Rendering</div>
-                    <div class='settings-row'>
-                        <label for='defaultQualitySelect'>Default quality</label>
-                        <select id='defaultQualitySelect'>
-                            <option value='1'>Low</option>
-                            <option value='2'>Medium</option>
-                            <option value='3'>High</option>
-                        </select>
-                    </div>
-                </div>
             </div>
         </div>
 

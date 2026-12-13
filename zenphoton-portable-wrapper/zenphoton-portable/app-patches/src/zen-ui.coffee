@@ -514,19 +514,18 @@ class GardenUI
     }
 
     initSettingsMenu: ->
-        # Settings gear icon in bottom-left corner
+        # Settings gear button in the sidebar
         @settingsOpen = false
 
         $('#settingsButton').click (e) =>
             e.stopPropagation()
             @toggleSettingsMenu()
 
-        # Close settings menu when clicking outside
+        # Close settings menu when clicking outside of it
         $(document).click (e) =>
-            return if @settingsOpen
+            return unless @settingsOpen
             return if $(e.target).closest('#settingsMenu, #settingsButton').length
-            if @settingsOpen
-                @toggleSettingsMenu()
+            @toggleSettingsMenu()
 
     toggleSettingsMenu: ->
         if @settingsOpen
@@ -536,51 +535,26 @@ class GardenUI
             $('#settingsMenu').show()
             @settingsOpen = true
 
-        # ---- Build theme options ----
-        themeContainer = $('#themeOptions')
-        themeContainer.empty()
-        for key, name of @themeNames
-            div = $('<div class="settings-option"></div>')
-            div.text(name)
-            if @settings.theme == key
-                div.addClass('active')
-            div.click (e) =>
-                e.stopPropagation()
-                themeContainer.find('.settings-option').removeClass('active')
-                div.addClass('active')
-                @applyTheme(key)
-            themeContainer.append(div)
+        # ---- Set current theme dropdown ----
+        $('#themeSelect').val(@settings.theme)
+        $('#themeSelect').off('change').on 'change', (e) =>
+            @applyTheme(e.target.val())
 
-        # ---- Build UI style options ----
-        styleContainer = $('#uiStyleOptions')
-        styleContainer.empty()
-        styles = [
-            {key: 'default', name: 'Default'},
-            {key: 'compact', name: 'Compact'},
-            {key: 'large', name: 'Large'},
-        ]
-        for s in styles
-            div = $('<div class="settings-option"></div>')
-            div.text(s.name)
-            if @settings.uiStyle == s.key
-                div.addClass('active')
-            div.click (e) =>
-                e.stopPropagation()
-                styleContainer.find('.settings-option').removeClass('active')
-                div.addClass('active')
-                @applyUIStyle(s.key)
-            styleContainer.append(div)
+        # ---- Set current UI style dropdown ----
+        $('#uiStyleSelect').val(@settings.uiStyle)
+        $('#uiStyleSelect').off('change').on 'change', (e) =>
+            @applyUIStyle(e.target.val())
 
         # ---- Toggle: Show stats panel ----
         $('#toggleStats').prop('checked', @settings.showStats)
-        $('#toggleStats').on 'change', (e) =>
+        $('#toggleStats').off('change').on 'change', (e) =>
             @settings.showStats = e.target.checked
             $('#stats').toggle(@settings.showStats)
             @saveSettings()
 
         # ---- Toggle: Show lens outlines ----
         $('#toggleLensOutlines').prop('checked', @settings.showLensOutlines)
-        $('#toggleLensOutlines').on 'change', (e) =>
+        $('#toggleLensOutlines').off('change').on 'change', (e) =>
             @settings.showLensOutlines = e.target.checked
             @renderer.showLensOutlines = @settings.showLensOutlines
             @renderer.redraw()
