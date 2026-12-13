@@ -538,12 +538,12 @@ class GardenUI
         # ---- Set current theme dropdown ----
         $('#themeSelect').val(@settings.theme)
         $('#themeSelect').off('change').on 'change', (e) =>
-            @applyTheme(e.target.val())
+            @applyTheme(e.target.value)
 
         # ---- Set current UI style dropdown ----
         $('#uiStyleSelect').val(@settings.uiStyle)
         $('#uiStyleSelect').off('change').on 'change', (e) =>
-            @applyUIStyle(e.target.val())
+            @applyUIStyle(e.target.value)
 
         # ---- Toggle: Show stats panel ----
         $('#toggleStats').prop('checked', @settings.showStats)
@@ -562,8 +562,8 @@ class GardenUI
 
         # ---- Default quality ----
         $('#defaultQualitySelect').val(String(@settings.defaultQuality))
-        $('#defaultQualitySelect').on 'change', (e) =>
-            @settings.defaultQuality = parseInt(e.target.val())
+        $('#defaultQualitySelect').off('change').on 'change', (e) =>
+            @settings.defaultQuality = parseInt(e.target.value)
             @saveSettings()
 
     # Apply the current IOR slider value to the placing lens or drawing segment.
