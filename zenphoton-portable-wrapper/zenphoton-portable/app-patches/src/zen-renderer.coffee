@@ -133,6 +133,11 @@ class Renderer
         @lastFPS = 0
         @lastRenderTimestamp = 0
 
+        # Whether to draw lens outline strokes. When false, only the faint
+        # glass tint is drawn (lenses still refract light — this only affects
+        # the visible outline). Toggled from the settings menu.
+        @showLensOutlines = true
+
         @resize()
 
     browserSupported: ->
@@ -500,23 +505,18 @@ class Renderer
                 @ctx.lineTo(s.x1, s.y1)
                 @ctx.stroke()
 
-        # Draw lens bodies as clear glass: no border, no material color. The
-        # lens is visible only through its faint neutral glass tint, and the
-        # material is conveyed by the light (reflection/scatter/transmission),
-        # not by color.
-        #
-        # Curvature is shown by the body shape, since a plain circle cannot
-        # distinguish a converging lens from a diverging one: a convex lens
-        # (f>0) is a solid filled circle (thick middle), a concave lens (f<0)
-        # is a ring (hollow, caved-in middle). The light bending through each
-        # lens is already drawn in the histogram (entry/exit segments), so the
-        # optical curvature is visible alongside the shape.
-        for lens in @lenses
-            @drawLensBody lens
+        # Draw lens bodies as clear glass. When showLensOutlines is on, draw
+        # a faint outline so the user can see where lenses are. When off, skip
+        # the outline entirely — lenses still refract light (that is in the
+        # rendered image) but no visible outline stroke is drawn.
+        if @showLensOutlines
+            for lens in @lenses
+                @drawLensBody lens
 
         # In-progress placement preview (drawn while dragging to create a new
         # lens, before it is committed to the scene). This is a transient
-        # placement aid, not a committed lens, so it keeps a subtle stroke.
+        # placement aid, not a committed lens, so it keeps a subtle stroke
+        # regardless of the outline toggle.
         if @previewLens
             @drawLensBody @previewLens, stroke: true
 
@@ -586,11 +586,11 @@ class Renderer
             ctx.lineWidth = 1.5
             ctx.setLineDash([])
         else
-            # No fill: the lens body is clear glass. Drawn only as a faint
-            # outline so the user can see where it is. The dark edge from a
-            # semi-transparent fill is avoided entirely.
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)'
-            ctx.lineWidth = 1.0
+            # Lens body outline: a visible but subtle stroke so the user can
+            # see where lenses are placed. Drawn without fill so the lens
+            # body itself stays clear glass.
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)'
+            ctx.lineWidth = 1.2
         ctx.beginPath()
         if isFlat
             # Flat slab: a thin rectangle centred on the optical axis, spanning
