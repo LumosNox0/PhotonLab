@@ -31,7 +31,7 @@ class Segment
     # Default 1.5 matches the IOR slider's midpoint; 1.0 would mean no bending.
     # @color is the segment's RGB tint [0,1]. White (default) means no tint;
     # colored segments tint the light that scatters off or passes through them.
-    constructor: (@x0, @y0, @x1, @y1, @diffuse, @reflective, @transmissive, @ior = 1.5, @color = [1.0, 1.0, 1.0], @name = null) ->
+    constructor: (@x0, @y0, @x1, @y1, @diffuse, @reflective, @transmissive, @ior = 1.5, @color = [1.0, 1.0, 1.0]) ->
 
     length: ->
         dx = @x1 - @x0
@@ -44,9 +44,9 @@ class Renderer
     # the results on a Canvas. Uses worker threads for everything.
 
     # How many threads to use? Performance will suffer if this is higher than the
-    # actual number of CPU cores available, and we'll be underutilizing the CPU if it's lower.
-    # Aside from tuning this based on runtime profiling, there's not much we can do. Currently
-    # hardcoding to 2 as a conservative default.
+    # actual number of CPU cores available, and we'll be underutilizing the CPU if
+    # it's lower. Aside from tuning this based on runtime profiling, there's not
+    # much we can do. Currently hardcoding to 2 as a conservative default.
 
     kNumBatchWorkers = 2
 
@@ -112,16 +112,6 @@ class Renderer
         @lightX = null
         @lightY = null
 
-        # Multiple light sources. Each light is {x, y, color, intensity}.
-        # The primary light (index 0) mirrors @lightX/@lightY/@lightColor/
-        # @lightIntensity for backward compatibility with the single-light UI.
-        @lights = []
-
-        # Selection highlight: the currently selected object, or null.
-        # {type: 'segment'|'lens'|'light', index: n} — used by redraw() to
-        # draw a highlight outline over the selected object.
-        @selectedObject = null
-
         # Light source color (RGB in [0,1]) and the dispersion band count.
         # Default to white light with 6 bands (full rainbow) so the spectrum
         # is visible through lenses on load. bandCount=1 keeps a single
@@ -129,9 +119,6 @@ class Renderer
         # spectrum). Refraction/Snell's law is always active.
         @lightColor = [1.0, 1.0, 1.0]
         @bandCount = 6
-        # Light intensity: multiplies the source brightness, independent of
-        # exposure. 1.0 = normal; values below darken, above brighten.
-        @lightIntensity = 1.0
         # Accurate dispersion: when on, adjacent band display colors are
         # blended so the dispersed light appears as a smooth gradient rather
         # than distinct stripes. Only active when bandCount > 1.
@@ -152,7 +139,7 @@ class Renderer
         # Does this browser have the features we need?
 
         # Canvas
-        return false unless @canvas   
+        return false unless @canvas
         return false unless @canvas.getContext
         return false unless @canvas.getContext('2d')
 
@@ -300,18 +287,13 @@ class Renderer
     setDefaultLightSource: ->
         @lightX = @width / 2
         @lightY = @height / 2
-        @lights = [{x: @lightX, y: @lightY, color: @lightColor, intensity: @lightIntensity, name: null}]
 
     isDefaultLightSource: ->
         return @lightX == @width / 2 and @lightY == @height / 2
 
-    moveLight: (xy, lightIndex) ->
-        i = lightIndex or 0
+    moveLight: (xy) ->
         @lightX = Math.min( @width - 2, Math.max( 1, xy[0] ))
         @lightY = Math.min( @height - 2, Math.max( 1, xy[1] ))
-        if @lights.length > i
-            @lights[i].x = @lightX
-            @lights[i].y = @lightY
 
     setDefaultWalls: ->
         @walls = [
@@ -329,8 +311,6 @@ class Renderer
             lightY: @lightY
             exposure: @exposure
             lightColor: @lightColor
-            lightIntensity: @lightIntensity
-            lights: @lights
             bandCount: @bandCount
             accurateDispersion: @accurateDispersion
             segments: @walls.concat(@segments)
@@ -438,14 +418,6 @@ class Renderer
         @lightColor = [rgb[0], rgb[1], rgb[2]]
         @clear()
 
-    setLightIntensity: (v) ->
-        # Set the light's intensity multiplier (0 to ~3.0). Unlike exposure,
-        # which applies a post-render tone curve, this scales the source
-        # brightness at ray-generation time, so the spectral band
-        # decomposition is affected proportionally.
-        @lightIntensity = Math.max(0, Math.min(3.0, v))
-        @clear()
-
     setDispersion: (bandCount) ->
         # Set the number of spectral bands (1-10). With bandCount > 1 each
         # spectral band refracts at its own wavelength-dependent IOR (a
@@ -547,40 +519,6 @@ class Renderer
         # placement aid, not a committed lens, so it keeps a subtle stroke.
         if @previewLens
             @drawLensBody @previewLens, stroke: true
-
-        # Draw a highlight outline over the currently selected object so the
-        # user can see which object is selected. Segments get a thick orange
-        # stroke; lenses get a dashed orange outline; lights get a glowing
-        # ring at their position.
-        if @selectedObject
-            if @selectedObject.type == 'segment'
-                s = @segments[@selectedObject.index]
-                if s
-                    @ctx.strokeStyle = '#ff6600'
-                    @ctx.lineWidth = 4
-                    @ctx.beginPath()
-                    @ctx.moveTo(s.x0, s.y0)
-                    @ctx.lineTo(s.x1, s.y1)
-                    @ctx.stroke()
-            else if @selectedObject.type == 'lens'
-                lens = @lenses[@selectedObject.index]
-                if lens
-                    @ctx.strokeStyle = '#ff6600'
-                    @ctx.lineWidth = 3
-                    @ctx.setLineDash([6, 4])
-                    @drawLensBody lens, stroke: true
-                    @ctx.setLineDash([])
-            else if @selectedObject.type == 'light'
-                light = @lights[@selectedObject.index]
-                if light
-                    @ctx.strokeStyle = '#ff6600'
-                    @ctx.lineWidth = 2
-                    @ctx.beginPath()
-                    @ctx.arc(light.x, light.y, 14, 0, Math.PI * 2)
-                    @ctx.stroke()
-                    @ctx.beginPath()
-                    @ctx.arc(light.x, light.y, 6, 0, Math.PI * 2)
-                    @ctx.stroke()
 
     drawLensBody: (lens, opts = {}) ->
         # Draw the lens as a clear-glass body with no border and no material
@@ -756,7 +694,6 @@ class Renderer
             @lightX,
             @lightY,
             @lightColor,
-            @lightIntensity,
             @bandCount,
             @accurateDispersion,
             @quality,
@@ -765,7 +702,7 @@ class Renderer
     cloneSegment: (s) ->
         # Preserve the Segment class (it has the length() method used by
         # trimSegments), but copy every field so it is independent.
-        return new Segment(s.x0, s.y0, s.x1, s.y1, s.diffuse, s.reflective, s.transmissive, s.ior, s.color or [1.0, 1.0, 1.0], s.name)
+        return new Segment(s.x0, s.y0, s.x1, s.y1, s.diffuse, s.reflective, s.transmissive, s.ior, s.color or [1.0, 1.0, 1.0])
 
     cloneLens: (lens) ->
         return {
@@ -779,7 +716,6 @@ class Renderer
             diffuse: lens.diffuse
             reflective: lens.reflective
             transmissive: lens.transmissive
-            name: lens.name
         }
 
     setState: (record) ->
@@ -790,7 +726,6 @@ class Renderer
             @lightX,
             @lightY,
             @lightColor,
-            @lightIntensity,
             @bandCount,
             @accurateDispersion,
             @quality,
@@ -798,7 +733,6 @@ class Renderer
         # Backward-compat: older snapshots (5-8 elements) have no color/band-count
         # fields; default to white light with dispersion off (bandCount=1).
         @lightColor = [1.0, 1.0, 1.0] unless @lightColor
-        @lightIntensity = 1.0 unless @lightIntensity
         @bandCount = 1 unless @bandCount
         @accurateDispersion = true unless @accurateDispersion
         @quality = 2 unless @quality
@@ -806,16 +740,14 @@ class Renderer
 
     getStateBlob: ->
         bytes = []
-        # v8 adds per-segment color (3 bytes RGB) to each segment block.
-        # v7 adds the light intensity (1 byte) after the v6 fields.
         # v6 adds the render quality level (1 byte) after the v5 fields.
         # v5 adds the accurate-dispersion toggle (1 byte) after the v4 fields.
         # v4 adds the light color (3 bytes RGB) and the dispersion band count
         # (1 byte) AFTER the lenses, so v0-v3 decoders (which stop after the
-        # lens block) still parse v4-v8 blobs cleanly. v3 adds per-lens material
+        # lens block) still parse v4-v6 blobs cleanly. v3 adds per-lens material
         # fields; v2 (per-segment IOR), v1 (lenses, no segment IOR) and v0
         # (segments only) are still decodable below.
-        formatVersion = 8
+        formatVersion = 6
 
         push8 = (v) ->
             bytes.push(String.fromCharCode(v|0))
@@ -845,11 +777,6 @@ class Renderer
             push8F(s.reflective)
             push8F(s.transmissive)
             push8F(s.ior - 1.0)
-            # v8: segment color tint (R, G, B as 8-bit [0,1]). White = no tint.
-            segColor = s.color or [1.0, 1.0, 1.0]
-            push8F(segColor[0] or 1.0)
-            push8F(segColor[1] or 1.0)
-            push8F(segColor[2] or 1.0)
 
         # Lenses: drag endpoints (x0,y0,x1,y1), radius (half-thickness,
         # unsigned), signed curvature f (sag, not focal length; larger |f|
@@ -879,9 +806,6 @@ class Renderer
         push8(@accurateDispersion ? 1 : 0)
         # v6 trailing field: render quality (1 = low, 2 = medium, 3 = high).
         push8(@quality ? 2)
-        # v7 trailing field: light intensity (0 to 3.0, stored as 8-bit scaled:
-        # intensity * 255 / 3.0 so 0 -> 0, 1.0 -> 85, 3.0 -> 255).
-        push8(Math.max(0, Math.min(255, Math.round((@lightIntensity or 1.0) * 255 / 3.0))))
 
         return bytes.join('')
 
@@ -924,12 +848,6 @@ class Renderer
                 @quality = 2 if @quality < 1 or @quality > 3
             else
                 @quality = 2
-            # v7 adds a light intensity byte after the quality byte.
-            # For v4-v6 (no intensity byte), default to 1.0.
-            if formatVersion >= 7
-                @lightIntensity = s.charCodeAt(@v4TrailingOffset + 6) * 3.0 / 255.0
-            else
-                @lightIntensity = 1.0
         @clear()
 
     decode16: (s, n) ->
@@ -1143,8 +1061,7 @@ class Renderer
     setStateBlobV4: (s, fmtVersion) ->
         # v4 is v3 plus the trailing light color (3 bytes RGB) and dispersion
         # band count (1 byte), read after the lens block. v5 adds one more
-        # trailing byte for the accurate-dispersion toggle. v8 adds per-segment
-        # color (3 bytes RGB) to each segment block (15 bytes instead of 12).
+        # trailing byte for the accurate-dispersion toggle.
         @width = @decode16 s, 1
         @height = @decode16 s, 3
         @lightX = @decode16 s, 5
@@ -1154,7 +1071,7 @@ class Renderer
 
         o = 12
         @segments = []
-        segStride = if fmtVersion and fmtVersion >= 8 then 15 else 12
+        segStride = 12
         while numSegments > 0
             numSegments--
 
@@ -1166,17 +1083,10 @@ class Renderer
             reflective = @decode8F s, o+9
             transmissive = @decode8F s, o+10
             ior = 1.0 + @decode8F s, o+11
-            color = [1.0, 1.0, 1.0]
-            if segStride == 15
-                color = [
-                    @decode8F s, o+12
-                    @decode8F s, o+13
-                    @decode8F s, o+14
-                ]
 
-            o += segStride
+            o += 12
             @segments.push(new Segment(
-                x0, y0, x1, y1, diffuse, reflective, transmissive, ior, color))
+                x0, y0, x1, y1, diffuse, reflective, transmissive, ior))
 
         numLenses = @decode16 s, o
         o += 2
@@ -1220,4 +1130,3 @@ class Renderer
         # Remember the trailing offset so setStateBlob can read the v5
         # accurate-dispersion byte (at o+4) for v5 blobs.
         @v4TrailingOffset = o
-
