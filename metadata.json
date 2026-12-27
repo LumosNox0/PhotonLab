@@ -1,0 +1,6 @@
+{
+  "name": "Photon Lab",
+  "description": "An interactive 2D raytracing toy with lenses, IOR refraction, spectral dispersion, and customizable themes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

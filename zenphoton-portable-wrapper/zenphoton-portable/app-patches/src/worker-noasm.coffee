@@ -978,8 +978,12 @@ renderLoopColor = (arrays, bands, d, b, accurate, imgWidth) ->
 
             dx = x1 - x0
             dy = y1 - y0
-            gradient = dy / dx
-            br = 128 * sqrt(dx*dx + dy*dy) / dx
+            if dx > 1e-6
+                gradient = dy / dx
+                br = 128 * sqrt(dx*dx + dy*dy) / dx
+            else
+                gradient = 0
+                br = 0
 
             # First endpoint
             x05 = x0 + 0.5

@@ -73,6 +73,9 @@ class GardenUI
             defaultDispersion: 6
         }
         @loadSettings()
+        @renderer.quality = @settings.defaultQuality if @settings.defaultQuality
+        @renderer.bandCount = @settings.defaultDispersion if @settings.defaultDispersion
+        @renderer.showLensOutlines = @settings.showLensOutlines if @settings.showLensOutlines?
 
         # First thing first, check compatibility.
         return unless @renderer.browserSupported()
@@ -262,6 +265,7 @@ class GardenUI
                 @undo.checkpoint()
                 @renderer.setLightColor(rgb)
                 @syncLightColorInput()
+                @updateLink()
 
             input.on 'change', => commitLightColor(input.val())
             input.on 'keydown', (e) =>
@@ -304,6 +308,7 @@ class GardenUI
                 @undo.checkpoint()
                 @renderer.setAccurateDispersion(!@renderer.accurateDispersion)
                 @syncAccurateDispersionButton()
+                @updateLink()
 
         # ---- Quality buttons ----
         @syncQualityButtons = =>
@@ -668,6 +673,13 @@ class GardenUI
         @syncQualityButtons()
         if @renderer.lenses.length
             @syncCurvatureSlider(@renderer.lenses[0])
+
+    syncCurvatureSlider: (lens) ->
+        return unless lens
+        f = lens.f or 0
+        @curvature = f
+        val = Math.max(0, Math.min(1, 0.5 + (f / 5000.0) * 0.5))
+        @setSliderValue(@curvatureSlider, val, f.toFixed(0))
 
     initMaterialSlider: (sel, defaultValue) ->
         widget = new HSlider $(sel)

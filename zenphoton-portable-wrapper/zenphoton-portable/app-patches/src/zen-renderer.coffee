@@ -732,10 +732,10 @@ class Renderer
         ] = record
         # Backward-compat: older snapshots (5-8 elements) have no color/band-count
         # fields; default to white light with dispersion off (bandCount=1).
-        @lightColor = [1.0, 1.0, 1.0] unless @lightColor
-        @bandCount = 1 unless @bandCount
-        @accurateDispersion = true unless @accurateDispersion
-        @quality = 2 unless @quality
+        @lightColor = [1.0, 1.0, 1.0] unless @lightColor?
+        @bandCount = 1 unless @bandCount?
+        @accurateDispersion = true unless @accurateDispersion?
+        @quality = 2 unless @quality?
         @clear()
 
     getStateBlob: ->
@@ -801,11 +801,11 @@ class Renderer
         push8F(@lightColor[0])
         push8F(@lightColor[1])
         push8F(@lightColor[2])
-        push8(@bandCount ? 1 : 1)
+        push8(if @bandCount? then @bandCount else 1)
         # v5 trailing field: accurate-dispersion toggle (0 = off, 1 = on).
-        push8(@accurateDispersion ? 1 : 0)
+        push8(if @accurateDispersion then 1 else 0)
         # v6 trailing field: render quality (1 = low, 2 = medium, 3 = high).
-        push8(@quality ? 2)
+        push8(if @quality? then @quality else 2)
 
         return bytes.join('')
 
