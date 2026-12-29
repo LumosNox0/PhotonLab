@@ -19,6 +19,7 @@ import {
   buildBands,
   compileScenePrimitives,
   pointInLens,
+  findContainingPrism,
   schlickFresnel,
   clamp,
 } from './optics.js';
@@ -36,7 +37,7 @@ let scratchWork = null;
 let scratchBloom = null;
 
 // Fast Liang-Barsky clip to viewport [0, w-1] x [0, h-1] before Wu pixel stepping
-function wuLineRGB(buf, width, height, x0, y0, x1, y1, rr, rg, rb) {
+function wuLineRGB(buf, width, height, x0, y0, x1, y1, rr, rg, rb, extDR = 0, extDG = 0, extDB = 0) {
   if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return;
   const maxW = width - 1;
   const maxH = height - 1;
@@ -82,6 +83,7 @@ function wuLineRGB(buf, width, height, x0, y0, x1, y1, rr, rg, rb) {
   if (x0 > x1) {
     let t = x0; x0 = x1; x1 = t;
     t = y0; y0 = y1; y1 = t;
+    const tt = t0; t0 = t1; t1 = tt;
   }
 
   const dx = x1 - x0;
@@ -89,16 +91,41 @@ function wuLineRGB(buf, width, height, x0, y0, x1, y1, rr, rg, rb) {
   const dy = y1 - y0;
   const gradient = dy / dx;
   const invLen = Math.hypot(dx, dy) / dx;
-  const brR = rr * invLen;
-  const brG = rg * invLen;
-  const brB = rb * invLen;
+  let brR = rr * invLen;
+  let brG = rg * invLen;
+  let brB = rb * invLen;
 
   const size = width * height;
   const xStart = Math.max(0, Math.round(x0));
   const xEnd = Math.min(maxX + 1, Math.round(x1));
   let y = y0 + gradient * (xStart - x0);
 
+  const hasExt = extDR > 0 || extDG > 0 || extDB > 0;
+  let useStepExp = false;
+  let dt = 0;
+  let stepR = 1, stepG = 1, stepB = 1;
+  const origR = brR, origG = brG, origB = brB;
+  if (hasExt) {
+    dt = (t1 - t0) / dx;
+    const maxStepExp = Math.max(extDR, extDG, extDB) * Math.abs(dt);
+    // Avoid exp(+large) overflow to Infinity on clipped 1-2px reversed segments
+    if (dx >= 0.5 && maxStepExp <= 10) {
+      useStepExp = true;
+      const ts = clamp(t0 + (xStart - x0) * dt, 0, 1);
+      if (extDR > 0) { brR *= exp(-extDR * ts); stepR = exp(-extDR * dt); }
+      if (extDG > 0) { brG *= exp(-extDG * ts); stepG = exp(-extDG * dt); }
+      if (extDB > 0) { brB *= exp(-extDB * ts); stepB = exp(-extDB * dt); }
+    }
+  }
+
   for (let ix = xStart; ix <= xEnd; ix++) {
+    let curR = brR, curG = brG, curB = brB;
+    if (hasExt && !useStepExp) {
+      const ts = clamp(t0 + (ix - x0) * dt, 0, 1);
+      curR = extDR > 0 ? origR * exp(-extDR * ts) : origR;
+      curG = extDG > 0 ? origG * exp(-extDG * ts) : origG;
+      curB = extDB > 0 ? origB * exp(-extDB * ts) : origB;
+    }
     const iy = Math.floor(y);
     if (iy >= 0 && iy <= maxY) {
       const f = y - iy;
@@ -107,16 +134,21 @@ function wuLineRGB(buf, width, height, x0, y0, x1, y1, rr, rg, rb) {
       const p1 = p0 + hY;
       if (p0 >= 0 && p0 < size) {
         const o0 = p0 * 3;
-        buf[o0] += brR * w0;
-        buf[o0 + 1] += brG * w0;
-        buf[o0 + 2] += brB * w0;
+        buf[o0] += curR * w0;
+        buf[o0 + 1] += curG * w0;
+        buf[o0 + 2] += curB * w0;
       }
       if (p1 >= 0 && p1 < size) {
         const o1 = p1 * 3;
-        buf[o1] += brR * f;
-        buf[o1 + 1] += brG * f;
-        buf[o1 + 2] += brB * f;
+        buf[o1] += curR * f;
+        buf[o1 + 1] += curG * f;
+        buf[o1 + 2] += curB * f;
       }
+    }
+    if (useStepExp) {
+      brR *= stepR;
+      brG *= stepG;
+      brB *= stepB;
     }
     y += gradient;
   }
@@ -136,6 +168,13 @@ function traceScene(msg) {
   const vx = view ? view.x : 0;
   const vy = view ? view.y : 0;
   const vz = view ? view.zoom : 1;
+  const vRot = view && view.rot ? view.rot : 0;
+  const vCos = Math.cos(vRot);
+  const vSin = Math.sin(vRot);
+  const hw = width * 0.5;
+  const hh = height * 0.5;
+  const wcx = vx + hw / vz;
+  const wcy = vy + hh / vz;
   const sensorOnly = !!msg.sensorOnly;
   const rgbBuf = sensorOnly ? null : new Float32Array(width * height * 3);
   const lights = scene.lights && scene.lights.length ? scene.lights : [];
@@ -149,12 +188,13 @@ function traceScene(msg) {
     return { rgbBuf, sensorOut, width, height, zoom: vz };
   }
 
-  const { segments, lenses, circles, parabolas } = compileScenePrimitives(scene, width, height, bounds);
-  const prisms = scene.prisms || [];
+  const { segments, lenses, circles, parabolas, prisms } = compileScenePrimitives(scene, width, height, bounds);
   const bandCount = clamp(Math.round(scene.bandCount || 1), 1, 12);
   const continuousSpectrum = scene.continuousSpectrum !== false && bandCount > 1;
   const accurateDispersion = !!scene.accurateDispersion;
   const dispersionStrength = scene.dispersionStrength ?? 0.65;
+  const bgIor = clamp(scene.bgIor ?? 1.0, 1.0, 2.5);
+  const bgDispersion = clamp(scene.bgDispersion ?? 0.0, 0.0, 2.0);
   const useFresnel = !!scene.fresnel;
 
   const bands = continuousSpectrum
@@ -166,7 +206,7 @@ function traceScene(msg) {
   const normB = SPECTRUM_NORM[2] || 0.33;
 
   // Beer-Lambert extinction coefficients for tinted volumetric glass bodies
-  const INV_BEER_DIST = 1 / 120;
+  const INV_BEER_DIST = 1 / 72;
   for (const l of lenses) {
     l.extR = l.cr < 0.999 ? -Math.log(Math.max(0.02, l.cr)) * INV_BEER_DIST : 0;
     l.extG = l.cg < 0.999 ? -Math.log(Math.max(0.02, l.cg)) * INV_BEER_DIST : 0;
@@ -178,11 +218,13 @@ function traceScene(msg) {
     c.extB = c.cb < 0.999 ? -Math.log(Math.max(0.02, c.cb)) * INV_BEER_DIST : 0;
   }
   const prismExt = prisms.map((p) => {
-    const col = p.color || [1, 1, 1];
+    const cr = p.cr ?? p.color?.[0] ?? 1;
+    const cg = p.cg ?? p.color?.[1] ?? 1;
+    const cb = p.cb ?? p.color?.[2] ?? 1;
     return [
-      col[0] < 0.999 ? -Math.log(Math.max(0.02, col[0])) * INV_BEER_DIST : 0,
-      col[1] < 0.999 ? -Math.log(Math.max(0.02, col[1])) * INV_BEER_DIST : 0,
-      col[2] < 0.999 ? -Math.log(Math.max(0.02, col[2])) * INV_BEER_DIST : 0,
+      cr < 0.999 ? -Math.log(Math.max(0.02, cr)) * INV_BEER_DIST : 0,
+      cg < 0.999 ? -Math.log(Math.max(0.02, cg)) * INV_BEER_DIST : 0,
+      cb < 0.999 ? -Math.log(Math.max(0.02, cb)) * INV_BEER_DIST : 0,
     ];
   });
 
@@ -204,9 +246,10 @@ function traceScene(msg) {
     const lWeight = Math.max(0.05, light.intensity ?? 1);
     const lRays = Math.max(1, Math.round((numRays * lWeight) / totalWeight));
     const lCol = light.color || [1, 1, 1];
-    const lr = clamp(lCol[0], 0, 1) * lWeight;
-    const lg = clamp(lCol[1], 0, 1) * lWeight;
-    const lb = clamp(lCol[2], 0, 1) * lWeight;
+    // Rays are already importance-sampled by lWeight/totalWeight, so scale energy by totalWeight (matches GPU)
+    const lr = clamp(lCol[0], 0, 1) * totalWeight;
+    const lg = clamp(lCol[1], 0, 1) * totalWeight;
+    const lb = clamp(lCol[2], 0, 1) * totalWeight;
     if (lr <= 0 && lg <= 0 && lb <= 0) continue;
 
     const angRad = ((light.angle ?? 0) * Math.PI) / 180;
@@ -258,6 +301,11 @@ function traceScene(msg) {
         }
       }
 
+      let initPrismId = -1;
+      if (!initLens && !initCircle) {
+        initPrismId = findContainingPrism(emitX, emitY, prisms);
+      }
+
       for (let bi = 0; bi < nBands; bi++) {
         let lambda = 550;
         let bOffset = 0;
@@ -283,6 +331,7 @@ function traceScene(msg) {
         }
         if (rayR + rayG + rayB < 1e-4) continue;
 
+        const bgN = bgIor + dispersionOffset(lambda, bgDispersion);
         let rx = emitX;
         let ry = emitY;
         let rdx = emitDX;
@@ -291,8 +340,14 @@ function traceScene(msg) {
         let lastParabola = null;
         let insideLens = initLens;
         let insideCircle = initCircle;
-        let currentMedium = initLens ? initLens.ior + bOffset : initCircle ? initCircle.ior + bOffset : 1.0;
-        let insidePrismId = -1;
+        let insidePrismId = initPrismId;
+        let currentMedium = initLens
+          ? initLens.ior + bOffset
+          : initCircle
+          ? initCircle.ior + bOffset
+          : initPrismId >= 0
+          ? prisms[initPrismId].ior + bOffset
+          : bgN;
 
         let bounces = 64;
         while (bounces-- > 0) {
@@ -302,7 +357,6 @@ function traceScene(msg) {
           let bestNX = 0;
           let bestNY = 0;
           let bestU = 0;
-          let lensIsEntry = false;
 
           // Segments
           for (let si = 0; si < segLen; si++) {
@@ -321,8 +375,16 @@ function traceScene(msg) {
             bestDist = t;
             bestType = 1;
             bestObj = s;
-            bestNX = s.xn;
-            bestNY = s.yn;
+            if (s.smoothN) {
+              const ix = s.nx0 + (s.nx1 - s.nx0) * u;
+              const iy = s.ny0 + (s.ny1 - s.ny0) * u;
+              const invL = 1 / (sqrt(ix * ix + iy * iy) || 1);
+              bestNX = ix * invL;
+              bestNY = iy * invL;
+            } else {
+              bestNX = s.xn;
+              bestNY = s.yn;
+            }
             bestU = u;
           }
 
@@ -355,7 +417,6 @@ function traceScene(msg) {
                 bestObj = l;
                 bestNX = wnx;
                 bestNY = wny;
-                lensIsEntry = insideLens === l ? false : rdx * wnx + rdy * wny < 0;
                 continue;
               }
               const scx = isFront ? l.frontCx : l.backCx;
@@ -386,7 +447,6 @@ function traceScene(msg) {
                 bestObj = l;
                 bestNX = wnx;
                 bestNY = wny;
-                lensIsEntry = insideLens === l ? false : rdx * wnx + rdy * wny < 0;
               }
             }
             if (!l.convex && !l.flat && (dy > 1e-12 || dy < -1e-12)) {
@@ -404,7 +464,6 @@ function traceScene(msg) {
                 bestObj = l;
                 bestNX = wnx;
                 bestNY = wny;
-                lensIsEntry = insideLens === l ? false : rdx * wnx + rdy * wny < 0;
               }
             }
           }
@@ -429,7 +488,6 @@ function traceScene(msg) {
               bestObj = c;
               bestNX = (hx - c.cx) / c.r;
               bestNY = (hy - c.cy) / c.r;
-              lensIsEntry = insideCircle === c ? false : rdx * bestNX + rdy * bestNY < 0;
             }
           }
 
@@ -490,38 +548,48 @@ function traceScene(msg) {
           const hx = rx + bestDist * rdx;
           const hy = ry + bestDist * rdy;
 
-          if (!sensorOnly) {
-            wuLineRGB(
-              rgbBuf,
-              width,
-              height,
-              (rx - vx) * vz,
-              (ry - vy) * vz,
-              (hx - vx) * vz,
-              (hy - vy) * vz,
-              rayR,
-              rayG,
-              rayB
-            );
-          }
-
           // Beer-Lambert volumetric thickness absorption inside tinted glass bodies
+          let extDR = 0, extDG = 0, extDB = 0;
           if (insideLens) {
-            if (insideLens.extR > 0) rayR *= exp(-insideLens.extR * bestDist);
-            if (insideLens.extG > 0) rayG *= exp(-insideLens.extG * bestDist);
-            if (insideLens.extB > 0) rayB *= exp(-insideLens.extB * bestDist);
+            extDR = insideLens.extR * bestDist;
+            extDG = insideLens.extG * bestDist;
+            extDB = insideLens.extB * bestDist;
           } else if (insideCircle) {
-            if (insideCircle.extR > 0) rayR *= exp(-insideCircle.extR * bestDist);
-            if (insideCircle.extG > 0) rayG *= exp(-insideCircle.extG * bestDist);
-            if (insideCircle.extB > 0) rayB *= exp(-insideCircle.extB * bestDist);
+            extDR = insideCircle.extR * bestDist;
+            extDG = insideCircle.extG * bestDist;
+            extDB = insideCircle.extB * bestDist;
           } else if (insidePrismId >= 0) {
             const ex = prismExt[insidePrismId];
             if (ex) {
-              if (ex[0] > 0) rayR *= exp(-ex[0] * bestDist);
-              if (ex[1] > 0) rayG *= exp(-ex[1] * bestDist);
-              if (ex[2] > 0) rayB *= exp(-ex[2] * bestDist);
+              extDR = ex[0] * bestDist;
+              extDG = ex[1] * bestDist;
+              extDB = ex[2] * bestDist;
             }
           }
+
+          if (!sensorOnly) {
+            let sx0, sy0, sx1, sy1;
+            if (vRot === 0) {
+              sx0 = (rx - vx) * vz;
+              sy0 = (ry - vy) * vz;
+              sx1 = (hx - vx) * vz;
+              sy1 = (hy - vy) * vz;
+            } else {
+              const d0x = (rx - wcx) * vz;
+              const d0y = (ry - wcy) * vz;
+              sx0 = hw + d0x * vCos - d0y * vSin;
+              sy0 = hh + d0x * vSin + d0y * vCos;
+              const d1x = (hx - wcx) * vz;
+              const d1y = (hy - wcy) * vz;
+              sx1 = hw + d1x * vCos - d1y * vSin;
+              sy1 = hh + d1x * vSin + d1y * vCos;
+            }
+            wuLineRGB(rgbBuf, width, height, sx0, sy0, sx1, sy1, rayR, rayG, rayB, extDR, extDG, extDB);
+          }
+
+          if (extDR > 0) rayR *= exp(-extDR);
+          if (extDG > 0) rayG *= exp(-extDG);
+          if (extDB > 0) rayB *= exp(-extDB);
 
           if (bestType === 2 || bestType === 3) {
             const obj = bestObj;
@@ -531,61 +599,49 @@ function traceScene(msg) {
             if (dot > 0) { nx = -nx; ny = -ny; dot = -dot; }
             const cosI = clamp(-dot, 0, 1);
 
-            if (lensIsEntry) {
-              const rRoll = rand();
-              if (rRoll < obj.d1) {
-                const a = rand() * 6.283185307179586;
-                rdx = sin(a); rdy = cos(a);
-                if (isLens) insideLens = null; else insideCircle = null;
-                rayR *= obj.cr; rayG *= obj.cg; rayB *= obj.cb;
-              } else if (rRoll < obj.r2) {
+            const rRoll = rand();
+            if (rRoll < obj.d1) {
+              // Diffuse Lambertian reflection along the hemisphere facing the incoming ray
+              const a = Math.acos(clamp(1 - 2 * rand(), -1, 1)) - Math.PI * 0.5;
+              const s = sin(a), c = cos(a);
+              rdx = nx * c - ny * s;
+              rdy = nx * s + ny * c;
+              rayR *= obj.cr; rayG *= obj.cg; rayB *= obj.cb;
+            } else if (rRoll < obj.r2) {
+              rdx -= 2 * dot * nx;
+              rdy -= 2 * dot * ny;
+              rayR *= obj.cr; rayG *= obj.cg; rayB *= obj.cb;
+            } else if (rRoll < obj.t3) {
+              const isExit = isLens ? insideLens === obj : insideCircle === obj;
+              const n1 = isExit ? obj.ior + bOffset : currentMedium;
+              const n2 = isExit ? bgN : obj.ior + bOffset;
+              const reflProb = useFresnel ? schlickFresnel(cosI, n1, n2) : 0;
+              if (useFresnel && rand() < reflProb) {
                 rdx -= 2 * dot * nx;
                 rdy -= 2 * dot * ny;
-                if (isLens) insideLens = null; else insideCircle = null;
-                rayR *= obj.cr; rayG *= obj.cg; rayB *= obj.cb;
-              } else if (rRoll < obj.t3) {
-                const n2 = obj.ior + bOffset;
-                const reflProb = useFresnel ? schlickFresnel(cosI, 1.0, n2) : 0;
-                if (useFresnel && rand() < reflProb) {
+              } else {
+                const eta = n1 / n2;
+                const sin2T = eta * eta * (1 - cosI * cosI);
+                if (sin2T > 1) {
                   rdx -= 2 * dot * nx;
                   rdy -= 2 * dot * ny;
-                  if (isLens) insideLens = null; else insideCircle = null;
                 } else {
-                  const eta = 1.0 / n2;
-                  const sin2T = eta * eta * (1 - cosI * cosI);
-                  if (sin2T > 1) {
-                    rdx -= 2 * dot * nx;
-                    rdy -= 2 * dot * ny;
+                  const cosT = sqrt(1 - sin2T);
+                  rdx = eta * rdx + (eta * cosI - cosT) * nx;
+                  rdy = eta * rdy + (eta * cosI - cosT) * ny;
+                  const mag = sqrt(rdx * rdx + rdy * rdy);
+                  if (mag > 0) { rdx /= mag; rdy /= mag; }
+                  if (isExit) {
+                    if (isLens) insideLens = null; else insideCircle = null;
+                    currentMedium = bgN;
                   } else {
-                    const cosT = sqrt(1 - sin2T);
-                    rdx = eta * rdx + (eta * cosI - cosT) * nx;
-                    rdy = eta * rdy + (eta * cosI - cosT) * ny;
-                    const mag = sqrt(rdx * rdx + rdy * rdy);
-                    if (mag > 0) { rdx /= mag; rdy /= mag; }
                     if (isLens) insideLens = obj; else insideCircle = obj;
                     currentMedium = n2;
                   }
                 }
-              } else {
-                break;
               }
             } else {
-              const n1 = obj.ior + bOffset;
-              const eta = n1;
-              const sin2T = eta * eta * (1 - cosI * cosI);
-              const reflProb = useFresnel ? schlickFresnel(cosI, n1, 1.0) : 0;
-              if (sin2T > 1 || (useFresnel && rand() < reflProb)) {
-                rdx -= 2 * dot * nx;
-                rdy -= 2 * dot * ny;
-              } else {
-                const cosT = sqrt(1 - sin2T);
-                rdx = eta * rdx + (eta * cosI - cosT) * nx;
-                rdy = eta * rdy + (eta * cosI - cosT) * ny;
-                const mag = sqrt(rdx * rdx + rdy * rdy);
-                if (mag > 0) { rdx /= mag; rdy /= mag; }
-                if (isLens) insideLens = null; else insideCircle = null;
-                currentMedium = 1.0;
-              }
+              break;
             }
             rx = hx; ry = hy;
             lastSeg = null;
@@ -597,8 +653,12 @@ function traceScene(msg) {
             lastParabola = pm;
             const rRoll = rand();
             if (rRoll < pm.d1) {
-              const a = rand() * 6.283185307179586;
-              rdx = sin(a); rdy = cos(a);
+              let nx = bestNX, ny = bestNY;
+              if (rdx * nx + rdy * ny > 0) { nx = -nx; ny = -ny; }
+              const a = Math.acos(clamp(1 - 2 * rand(), -1, 1)) - Math.PI * 0.5;
+              const s = sin(a), c = cos(a);
+              rdx = nx * c - ny * s;
+              rdy = nx * s + ny * c;
               rayR *= pm.cr; rayG *= pm.cg; rayB *= pm.cb;
             } else if (rRoll < pm.r2) {
               const d2 = 2 * (bestNX * rdx + bestNY * rdy);
@@ -612,7 +672,7 @@ function traceScene(msg) {
               const cosI = clamp(-dot, 0, 1);
               const n1 = currentMedium;
               let n2 = pm.ior + bOffset;
-              if (Math.abs(n2 - currentMedium) < 1e-4) n2 = 1.0;
+              if (Math.abs(n2 - currentMedium) < 1e-4) n2 = bgN;
               const reflProb = useFresnel ? schlickFresnel(cosI, n1, n2) : 0;
               if (useFresnel && rand() < reflProb) {
                 rdx -= 2 * dot * nx;
@@ -655,7 +715,7 @@ function traceScene(msg) {
             lastParabola = null;
 
             if (s.grating) {
-              let nx = s.xn, ny = s.yn;
+              let nx = bestNX, ny = bestNY;
               let dot = rdx * nx + rdy * ny;
               if (dot > 0) { nx = -nx; ny = -ny; dot = -dot; }
               const tx = -ny, ty = nx;
@@ -677,17 +737,21 @@ function traceScene(msg) {
 
             const rRoll = rand();
             if (rRoll < s.d1) {
-              const a = rand() * 6.283185307179586;
-              rdx = sin(a); rdy = cos(a);
+              let nx = bestNX, ny = bestNY;
+              if (rdx * nx + rdy * ny > 0) { nx = -nx; ny = -ny; }
+              const a = Math.acos(clamp(1 - 2 * rand(), -1, 1)) - Math.PI * 0.5;
+              const sn = sin(a), cs = cos(a);
+              rdx = nx * cs - ny * sn;
+              rdy = nx * sn + ny * cs;
               rayR *= s.cr; rayG *= s.cg; rayB *= s.cb;
             } else if (rRoll < s.r2) {
-              const nx = s.xn, ny = s.yn;
+              const nx = bestNX, ny = bestNY;
               const d2 = 2 * (nx * rdx + ny * rdy);
               rdx -= d2 * nx;
               rdy -= d2 * ny;
               rayR *= s.cr; rayG *= s.cg; rayB *= s.cb;
             } else if (rRoll < s.t3) {
-              let nx = s.xn, ny = s.yn;
+              let nx = bestNX, ny = bestNY;
               let dot = rdx * nx + rdy * ny;
               if (dot > 0) { nx = -nx; ny = -ny; dot = -dot; }
               const cosI = clamp(-dot, 0, 1);
@@ -696,14 +760,14 @@ function traceScene(msg) {
               if (s.bodyType === 'prism') {
                 if (insidePrismId === s.bodyId) {
                   n1 = s.ior + bOffset;
-                  n2 = 1.0;
+                  n2 = bgN;
                 } else {
-                  n1 = 1.0;
+                  n1 = bgN;
                   n2 = s.ior + bOffset;
                 }
               } else {
                 n2 = s.ior + bOffset;
-                if (Math.abs(n2 - currentMedium) < 1e-4) n2 = 1.0;
+                if (Math.abs(n2 - currentMedium) < 1e-4) n2 = bgN;
               }
 
               const reflProb = useFresnel ? schlickFresnel(cosI, n1, n2) : 0;
@@ -903,9 +967,12 @@ function renderBuffer(msg) {
 
   const useGamma = Math.abs(invGamma - 1) > 0.02;
   for (let i = 0, p = 0; i < n; i++, p += 3) {
-    let r = toneMapChannel(src[p] * mul, toneMap);
-    let g = toneMapChannel(src[p + 1] * mul, toneMap);
-    let b = toneMapChannel(src[p + 2] * mul, toneMap);
+    const sr = Number.isFinite(src[p]) ? Math.max(0, src[p] * mul) : 0;
+    const sg = Number.isFinite(src[p + 1]) ? Math.max(0, src[p + 1] * mul) : 0;
+    const sb = Number.isFinite(src[p + 2]) ? Math.max(0, src[p + 2] * mul) : 0;
+    let r = toneMapChannel(sr, toneMap);
+    let g = toneMapChannel(sg, toneMap);
+    let b = toneMapChannel(sb, toneMap);
     if (useGamma) {
       r = Math.pow(r, invGamma);
       g = Math.pow(g, invGamma);

@@ -329,6 +329,59 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     }
   }
 
+  // Multi-slit aperture blockers -> exact opaque segments leaving centered slit openings
+  for (const ap of scene.apertures || []) {
+    const pieces = compileApertureSegments(ap);
+    const d = clamp(ap.diffuse ?? 0.08, 0, 1);
+    const r = clamp(ap.reflective ?? 0, 0, 1);
+    const t = clamp(ap.transmissive ?? 0, 0, 1);
+    const col = ap.color || [1, 1, 1];
+    for (const seg of pieces) {
+      segments.push({
+        x0: seg.x0, y0: seg.y0, x1: seg.x1, y1: seg.y1,
+        xn: seg.xn, yn: seg.yn,
+        d1: d, r2: d + r, t3: d + r + t,
+        ior: 1.0,
+        cr: col[0], cg: col[1], cb: col[2],
+        grating: false,
+        gratingLines: 0,
+        srcId: ap.id,
+      });
+    }
+  }
+
+  // Custom Bezier glass / mirror / filter shapes (with analytical smooth endpoint normals)
+  for (const sh of scene.shapes || []) {
+    const { poly, segments: shSegs, isClosed } = compileShapeSegments(sh);
+    if (!poly || poly.length < 2 || !shSegs.length) continue;
+    const d = clamp(sh.diffuse ?? 0, 0, 1);
+    const r = clamp(sh.reflective ?? 0, 0, 1);
+    const t = clamp(sh.transmissive ?? 1, 0, 1);
+    const col = sh.color || [1, 1, 1];
+    const ior = clamp(sh.ior ?? 1.517, 1.0, 2.5);
+    const bodyId = isClosed ? prisms.length : -1;
+    if (isClosed) {
+      prisms.push({ verts: poly, ior, d1: d, r2: d + r, t3: d + r + t, cr: col[0], cg: col[1], cb: col[2], srcId: sh.id });
+    }
+    for (const seg of shSegs) {
+      segments.push({
+        x0: seg.x0, y0: seg.y0, x1: seg.x1, y1: seg.y1,
+        xn: seg.xn, yn: seg.yn,
+        nx0: seg.nx0, ny0: seg.ny0,
+        nx1: seg.nx1, ny1: seg.ny1,
+        smoothN: seg.smoothN,
+        d1: d, r2: d + r, t3: d + r + t,
+        ior,
+        cr: col[0], cg: col[1], cb: col[2],
+        grating: false,
+        gratingLines: 0,
+        bodyType: isClosed ? 'prism' : undefined,
+        bodyId: isClosed ? bodyId : undefined,
+        srcId: sh.id,
+      });
+    }
+  }
+
   // Analytic biconvex / biconcave / plano-convex / plano-concave lenses
   for (const l of scene.lenses || []) {
     const dx = l.x1 - l.x0;
@@ -437,6 +490,27 @@ export function pointInLens(px, py, lens) {
   }
 }
 
+// Ray-casting even-odd point-in-polygon test
+export function pointInPoly(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y;
+    const xj = poly[j].x, yj = poly[j].y;
+    const hit = ((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-12) + xi);
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+export function findContainingPrism(px, py, prisms) {
+  if (!prisms || !prisms.length) return -1;
+  for (let i = 0; i < prisms.length; i++) {
+    const v = prisms[i].verts;
+    if (v && v.length >= 3 && pointInPoly(px, py, v)) return i;
+  }
+  return -1;
+}
+
 // Schlick's Fresnel reflectance
 export function schlickFresnel(cosI, n1, n2) {
   let r0 = (n1 - n2) / (n1 + n2);
@@ -448,13 +522,15 @@ export function schlickFresnel(cosI, n1, n2) {
 
 // Deterministic Ray Inspector: returns array of crisp ray polylines + hit annotations
 export function traceInspectorRays(scene, width, height, rayCount = 16, bounds = null) {
-  const { segments, lenses, circles, parabolas } = compileScenePrimitives(scene, width, height, bounds);
+  const { segments, lenses, circles, prisms, parabolas } = compileScenePrimitives(scene, width, height, bounds);
   const lights = scene.lights && scene.lights.length ? scene.lights : [
     { type: 'point', x: width * 0.5, y: height * 0.5, angle: 0, spread: 45, width: 100, color: [1, 1, 1], intensity: 1 }
   ];
   const bands = buildBands(Math.min(scene.bandCount || 1, 3), scene.dispersionStrength ?? 0.65, scene.accurateDispersion);
   const useBands = (scene.bandCount || 1) > 1 ? [bands[0], bands[Math.floor(bands.length / 2)], bands[bands.length - 1]] : [bands[0]];
 
+  const bgIor = clamp(scene.bgIor ?? 1.0, 1.0, 2.5);
+  const bgDispersion = clamp(scene.bgDispersion ?? 0.0, 0.0, 2.0);
   const raysOut = [];
   const hitsOut = [];
   const perLight = Math.max(3, Math.round(rayCount / lights.length));
@@ -487,8 +563,9 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
       }
 
       for (const band of useBands) {
+        const bgN = bgIor + dispersionOffset(band.lambda, bgDispersion);
         let rx = ox, ry = oy, rdx = dx, rdy = dy;
-        let currentMedium = 1.0;
+        let currentMedium = bgN;
         let lastSeg = null;
         let lastParabola = null;
         let insideLens = null;
@@ -512,6 +589,13 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
             }
           }
         }
+        if (!insideLens && !insideCircle) {
+          const pid = findContainingPrism(rx, ry, prisms);
+          if (pid >= 0) {
+            lastBodyId = pid;
+            currentMedium = prisms[pid].ior + band.offset;
+          }
+        }
 
         const pts = [{ x: rx, y: ry }];
         for (let b = 0; b < 14; b++) {
@@ -530,8 +614,16 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
               bestT = t;
               bestType = 'seg';
               bestObj = s;
-              nx = s.xn;
-              ny = s.yn;
+              if (s.smoothN) {
+                const ix = s.nx0 + (s.nx1 - s.nx0) * u;
+                const iy = s.ny0 + (s.ny1 - s.ny0) * u;
+                const il = Math.hypot(ix, iy) || 1;
+                nx = ix / il;
+                ny = iy / il;
+              } else {
+                nx = s.xn;
+                ny = s.yn;
+              }
               isEntry = rdx * nx + rdy * ny < 0;
             }
           }
@@ -680,17 +772,17 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
 
           if (bestType === 'seg' && bestObj.isBoundary) break;
 
-          let n1 = currentMedium, n2 = 1.0, kind = 'absorb';
+          let n1 = currentMedium, n2 = bgN, kind = 'absorb';
           if (bestType === 'lens' || bestType === 'circle') {
             if (isEntry) {
               if (bestObj.t3 > bestObj.r2) {
-                n1 = 1.0; n2 = bestObj.ior + band.offset;
+                n1 = bgN; n2 = bestObj.ior + band.offset;
                 kind = 'refract';
               } else if (bestObj.r2 > bestObj.d1) {
                 kind = 'reflect';
               }
             } else {
-              n1 = bestObj.ior + band.offset; n2 = 1.0;
+              n1 = bestObj.ior + band.offset; n2 = bgN;
               kind = 'refract';
             }
           } else {
@@ -700,13 +792,13 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
               kind = 'refract';
               if (bestObj.bodyType === 'prism') {
                 if (lastBodyId === bestObj.bodyId) {
-                  n1 = bestObj.ior + band.offset; n2 = 1.0;
+                  n1 = bestObj.ior + band.offset; n2 = bgN;
                 } else {
-                  n1 = 1.0; n2 = bestObj.ior + band.offset;
+                  n1 = bgN; n2 = bestObj.ior + band.offset;
                 }
               } else {
                 n2 = bestObj.ior + band.offset;
-                if (Math.abs(n2 - currentMedium) < 1e-4) n2 = 1.0;
+                if (Math.abs(n2 - currentMedium) < 1e-4) n2 = bgN;
               }
             } else if (bestObj.r2 > bestObj.d1) {
               kind = 'reflect';
@@ -748,12 +840,12 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
               if (mag > 0) { rdx /= mag; rdy /= mag; }
               if (bestType === 'lens') {
                 insideLens = isEntry ? bestObj : null;
-                currentMedium = isEntry ? n2 : 1.0;
+                currentMedium = isEntry ? n2 : bgN;
                 lastSeg = null;
                 lastParabola = null;
               } else if (bestType === 'circle') {
                 insideCircle = isEntry ? bestObj : null;
-                currentMedium = isEntry ? n2 : 1.0;
+                currentMedium = isEntry ? n2 : bgN;
                 lastSeg = null;
                 lastParabola = null;
               } else if (bestType === 'parabola') {
@@ -787,6 +879,420 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
     }
   }
   return { rays: raysOut, hits: hitsOut };
+}
+
+// Compile multi-slit aperture blocker into solid wall segments
+export function compileApertureSegments(ap) {
+  const dx = ap.x1 - ap.x0;
+  const dy = ap.y1 - ap.y0;
+  const L = Math.hypot(dx, dy);
+  if (L < 2) return [];
+  const ux = dx / L, uy = dy / L;
+  const xn = -uy, yn = ux;
+  const slits = clamp(Math.round(ap.slits ?? 2), 1, 12);
+  const slitW = clamp(ap.slitWidth ?? 18, 2, L);
+  const spacing = clamp(ap.slitSpacing ?? 48, slitW + 2, 600);
+  const center = L * 0.5;
+  const firstC = center - ((slits - 1) * spacing) * 0.5;
+
+  const gaps = [];
+  for (let i = 0; i < slits; i++) {
+    const c = firstC + i * spacing;
+    const g0 = clamp(c - slitW * 0.5, 0, L);
+    const g1 = clamp(c + slitW * 0.5, 0, L);
+    if (g1 - g0 > 0.5) gaps.push([g0, g1]);
+  }
+  gaps.sort((a, b) => a[0] - b[0]);
+
+  const out = [];
+  let cursor = 0;
+  for (const [g0, g1] of gaps) {
+    if (g0 - cursor > 0.5) {
+      out.push({
+        x0: ap.x0 + ux * cursor, y0: ap.y0 + uy * cursor,
+        x1: ap.x0 + ux * g0, y1: ap.y0 + uy * g0,
+        xn, yn,
+      });
+    }
+    cursor = Math.max(cursor, g1);
+  }
+  if (L - cursor > 0.5) {
+    out.push({
+      x0: ap.x0 + ux * cursor, y0: ap.y0 + uy * cursor,
+      x1: ap.x1, y1: ap.y1,
+      xn, yn,
+    });
+  }
+  return out;
+}
+
+function evalCubicPt(a, c1x, c1y, c2x, c2y, b, t) {
+  const u = 1 - t;
+  const u2 = u * u, t2 = t * t;
+  return {
+    x: u2 * u * a.x + 3 * u2 * t * c1x + 3 * u * t2 * c2x + t2 * t * b.x,
+    y: u2 * u * a.y + 3 * u2 * t * c1y + 3 * u * t2 * c2y + t2 * t * b.y,
+  };
+}
+
+function evalCubicNormal(a, c1x, c1y, c2x, c2y, b, t) {
+  const sample = (tt) => {
+    const u = 1 - tt;
+    const dx = 3 * u * u * (c1x - a.x) + 6 * u * tt * (c2x - c1x) + 3 * tt * tt * (b.x - c2x);
+    const dy = 3 * u * u * (c1y - a.y) + 6 * u * tt * (c2y - c1y) + 3 * tt * tt * (b.y - c2y);
+    return [dx, dy, Math.hypot(dx, dy)];
+  };
+  let [dx, dy, len] = sample(t);
+  if (len < 1e-5) {
+    // At a cusp/zero-handle endpoint, step slightly inward along the curve to get the true limiting tangent
+    const epsT = t <= 0.5 ? Math.min(1, t + 0.02) : Math.max(0, t - 0.02);
+    [dx, dy, len] = sample(epsT);
+  }
+  if (len < 1e-5) {
+    dx = b.x - a.x;
+    dy = b.y - a.y;
+    len = Math.hypot(dx, dy) || 1;
+  }
+  return { x: -dy / len, y: dx / len };
+}
+
+function spanHasCurve(a, b) {
+  return Math.hypot(a.ox || 0, a.oy || 0) >= 0.25 || Math.hypot(b.ix || 0, b.iy || 0) >= 0.25;
+}
+
+// Compile cubic Bezier shape into curvature-adaptive segments with exact analytical smooth normals
+export function compileShapeSegments(sh, maxSegsPerSpan = 36) {
+  const nodes = sh && Array.isArray(sh.nodes) ? sh.nodes : [];
+  if (nodes.length < 2) return { poly: [], segments: [], isClosed: false };
+  const canClose = !!sh.closed && (nodes.length >= 3 || (nodes.length === 2 && (spanHasCurve(nodes[0], nodes[1]) || spanHasCurve(nodes[1], nodes[0]))));
+  const spanCount = canClose ? nodes.length : nodes.length - 1;
+  const poly = [];
+  const rawSegs = [];
+
+  for (let i = 0; i < spanCount; i++) {
+    const a = nodes[i];
+    const b = nodes[(i + 1) % nodes.length];
+    const c1x = a.x + (a.ox || 0), c1y = a.y + (a.oy || 0);
+    const c2x = b.x + (b.ix || 0), c2y = b.y + (b.iy || 0);
+    if (!spanHasCurve(a, b)) {
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-3) continue;
+      const xn = -dy / len, yn = dx / len;
+      poly.push({ x: a.x, y: a.y });
+      rawSegs.push({ x0: a.x, y0: a.y, x1: b.x, y1: b.y, xn, yn, nx0: xn, ny0: yn, nx1: xn, ny1: yn, smoothN: false });
+      continue;
+    }
+
+    // Measure control polygon length AND total turning angle for adaptive subdivision
+    const approxLen =
+      Math.hypot(c1x - a.x, c1y - a.y) +
+      Math.hypot(c2x - c1x, c2y - c1y) +
+      Math.hypot(b.x - c2x, b.y - c2y);
+    let turn = 0;
+    let prevN = evalCubicNormal(a, c1x, c1y, c2x, c2y, b, 0);
+    for (let k = 1; k <= 8; k++) {
+      const curN = evalCubicNormal(a, c1x, c1y, c2x, c2y, b, k / 8);
+      const dot = clamp(prevN.x * curN.x + prevN.y * curN.y, -1, 1);
+      turn += Math.acos(dot);
+      prevN = curN;
+    }
+    const lenSteps = Math.round(approxLen / 10);
+    const turnSteps = Math.ceil((turn * 180) / Math.PI / 4.5); // <= ~4.5° normal turn per segment
+    const steps = clamp(Math.max(lenSteps, turnSteps), 8, maxSegsPerSpan);
+
+    let p0 = { x: a.x, y: a.y };
+    let n0 = evalCubicNormal(a, c1x, c1y, c2x, c2y, b, 0);
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const p1 = s === steps ? { x: b.x, y: b.y } : evalCubicPt(a, c1x, c1y, c2x, c2y, b, t);
+      const n1 = evalCubicNormal(a, c1x, c1y, c2x, c2y, b, t);
+      const dx = p1.x - p0.x, dy = p1.y - p0.y;
+      const len = Math.hypot(dx, dy);
+      if (len >= 1e-3) {
+        let xn = -dy / len, yn = dx / len;
+        // Align endpoint normals to the chord normal only if degenerate flipped
+        if (n0.x * xn + n0.y * yn < -0.5) { n0 = { x: -n0.x, y: -n0.y }; }
+        let nn1 = n1;
+        if (nn1.x * xn + nn1.y * yn < -0.5) { nn1 = { x: -nn1.x, y: -nn1.y }; }
+        poly.push(p0);
+        rawSegs.push({
+          x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y,
+          xn, yn,
+          nx0: n0.x, ny0: n0.y,
+          nx1: nn1.x, ny1: nn1.y,
+          smoothN: true,
+        });
+      }
+      p0 = p1;
+      n0 = n1;
+    }
+  }
+
+  if (!canClose) {
+    const last = nodes[nodes.length - 1];
+    poly.push({ x: last.x, y: last.y });
+  }
+
+  const isClosed = canClose && poly.length >= 3;
+  if (isClosed) {
+    let signArea = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i], b = poly[(i + 1) % poly.length];
+      signArea += a.x * b.y - b.x * a.y;
+    }
+    if (signArea > 0) {
+      for (const s of rawSegs) {
+        s.xn = -s.xn; s.yn = -s.yn;
+        s.nx0 = -s.nx0; s.ny0 = -s.ny0;
+        s.nx1 = -s.nx1; s.ny1 = -s.ny1;
+      }
+    }
+  }
+
+  return { poly, segments: rawSegs, isClosed };
+}
+
+// Flatten cubic Bezier shape nodes into a smooth polyline for hit testing & SVG export
+export function flattenShapePolyline(sh, maxSegsPerSpan = 36) {
+  return compileShapeSegments(sh, maxSegsPerSpan).poly;
+}
+
+// Deterministic single-ray Laser Probe tracer with exact angles, IORs & intensity attenuation
+export function traceSingleProbeRay(scene, width, height, bounds = null) {
+  const probe = scene?.probe;
+  if (!probe || !probe.enabled) return null;
+  const { segments, lenses, circles, prisms, parabolas } = compileScenePrimitives(scene, width, height, bounds);
+  const bgIor = clamp(scene.bgIor ?? 1.0, 1.0, 2.5);
+  const bgDisp = clamp(scene.bgDispersion ?? 0.0, 0.0, 2.0);
+  const lambda = clamp(probe.lambda ?? 550, LAMBDA_VIOLET, LAMBDA_RED);
+  const dispOff = dispersionOffset(lambda, scene.dispersionStrength ?? 0.65);
+  const bgN = bgIor + dispersionOffset(lambda, bgDisp);
+  const useFresnel = !!scene.fresnel;
+
+  const rad = ((probe.angle ?? 0) * Math.PI) / 180;
+  let rx = probe.x, ry = probe.y;
+  let rdx = Math.cos(rad), rdy = Math.sin(rad);
+  let currentMedium = bgN;
+  let insideLens = null, insideCircle = null, lastSeg = null, lastParabola = null, lastBodyId = -1;
+  let intensity = 1.0;
+  let totalLen = 0;
+
+  for (const l of lenses) {
+    if (pointInLens(rx, ry, l)) { insideLens = l; currentMedium = l.ior + dispOff; break; }
+  }
+  if (!insideLens) {
+    for (const c of circles) {
+      if ((rx - c.cx) ** 2 + (ry - c.cy) ** 2 < c.r2sq) { insideCircle = c; currentMedium = c.ior + dispOff; break; }
+    }
+  }
+  if (!insideLens && !insideCircle) {
+    const pid = findContainingPrism(rx, ry, prisms);
+    if (pid >= 0) { lastBodyId = pid; currentMedium = prisms[pid].ior + dispOff; }
+  }
+
+  const pts = [{ x: rx, y: ry }];
+  const hits = [];
+
+  for (let b = 0; b < 24; b++) {
+    let bestT = 1e30, bestType = null, bestObj = null, nx = 0, ny = 0, isEntry = true;
+    for (const s of segments) {
+      if (s === lastSeg) continue;
+      const sdx = s.x1 - s.x0, sdy = s.y1 - s.y0;
+      const det = sdx * rdy - sdy * rdx;
+      if (Math.abs(det) < 1e-12) continue;
+      const cox = s.x0 - rx, coy = s.y0 - ry;
+      const t = (sdx * coy - sdy * cox) / det;
+      const u = (rdx * coy - cox * rdy) / det;
+      if (u >= 0 && u <= 1 && t > 1e-3 && t < bestT) {
+        bestT = t; bestType = 'seg'; bestObj = s;
+        if (s.smoothN) {
+          const ix = s.nx0 + (s.nx1 - s.nx0) * u;
+          const iy = s.ny0 + (s.ny1 - s.ny0) * u;
+          const il = Math.hypot(ix, iy) || 1;
+          nx = ix / il; ny = iy / il;
+        } else {
+          nx = s.xn; ny = s.yn;
+        }
+        isEntry = rdx * nx + rdy * ny < 0;
+      }
+    }
+    for (const l of lenses) {
+      const lox = (rx - l.cx) * l.cos + (ry - l.cy) * l.sin;
+      const loy = -(rx - l.cx) * l.sin + (ry - l.cy) * l.cos;
+      const ldx = rdx * l.cos + rdy * l.sin;
+      const ldy = -rdx * l.sin + rdy * l.cos;
+      for (let si = 0; si < 2; si++) {
+        const isFront = si === 0;
+        const isFlat = isFront ? l.frontFlat : l.backFlat;
+        if (isFlat) {
+          if (Math.abs(ldx) < 1e-12) continue;
+          const surfX = isFront ? l.frontX : l.backX;
+          const t = (surfX - lox) / ldx;
+          if (t <= 1e-3 || t >= bestT) continue;
+          const py = loy + t * ldy;
+          if (Math.abs(py) > l.a) continue;
+          const lnx = isFront ? -1 : 1;
+          bestT = t; bestType = 'lens'; bestObj = l;
+          nx = lnx * l.cos; ny = lnx * l.sin;
+          isEntry = insideLens === l ? false : rdx * nx + rdy * ny < 0;
+          continue;
+        }
+        const scx = isFront ? l.frontCx : l.backCx;
+        const ocx = lox - scx, ocy = loy;
+        const bv = ocx * ldx + ocy * ldy;
+        const cv = ocx * ocx + ocy * ocy - l.R * l.R;
+        const disc = bv * bv - cv;
+        if (disc < 0) continue;
+        const sd = Math.sqrt(disc);
+        for (let ri = 0; ri < 2; ri++) {
+          const t = ri === 0 ? -bv - sd : -bv + sd;
+          if (t <= 1e-3 || t >= bestT) continue;
+          const px = lox + t * ldx, py = loy + t * ldy;
+          if (Math.abs(py) > l.a) continue;
+          if (isFront ? (l.convex ? px > l.rimX : px < -(l.frontRimX ?? l.rimX)) : (l.convex ? px < l.rimX : px > l.rimX)) continue;
+          let lnx = (px - scx) / l.R, lny = py / l.R;
+          if (!l.convex) { lnx = -lnx; lny = -lny; }
+          bestT = t; bestType = 'lens'; bestObj = l;
+          nx = lnx * l.cos - lny * l.sin; ny = lnx * l.sin + lny * l.cos;
+          isEntry = insideLens === l ? false : rdx * nx + rdy * ny < 0;
+        }
+      }
+      if (!l.convex && !l.flat && Math.abs(ldy) > 1e-12) {
+        const capMinX = -(l.frontRimX ?? l.rimX);
+        const capMaxX = l.isPlano ? l.backX : l.rimX;
+        for (let sgn = -1; sgn <= 1; sgn += 2) {
+          const t = (sgn * l.a - loy) / ldy;
+          if (t <= 1e-3 || t >= bestT) continue;
+          const px = lox + t * ldx;
+          if (px < capMinX || px > capMaxX) continue;
+          bestT = t; bestType = 'lens'; bestObj = l;
+          nx = -sgn * l.sin; ny = sgn * l.cos;
+          isEntry = insideLens === l ? false : rdx * nx + rdy * ny < 0;
+        }
+      }
+    }
+    for (const c of circles) {
+      const ocx = rx - c.cx, ocy = ry - c.cy;
+      const bv = ocx * rdx + ocy * rdy;
+      const disc = bv * bv - (ocx * ocx + ocy * ocy - c.r2sq);
+      if (disc < 0) continue;
+      const sd = Math.sqrt(disc);
+      for (let ri = 0; ri < 2; ri++) {
+        const t = ri === 0 ? -bv - sd : -bv + sd;
+        if (t <= 1e-3 || t >= bestT) continue;
+        bestT = t; bestType = 'circle'; bestObj = c;
+        nx = (rx + t * rdx - c.cx) / c.r; ny = (ry + t * rdy - c.cy) / c.r;
+        isEntry = insideCircle === c ? false : rdx * nx + rdy * ny < 0;
+      }
+    }
+    for (const pm of parabolas) {
+      const ox = rx - pm.cx, oy = ry - pm.cy;
+      const u0 = ox * pm.tx + oy * pm.ty, v0 = ox * pm.nx + oy * pm.ny;
+      const du = rdx * pm.tx + rdy * pm.ty, dv = rdx * pm.nx + rdy * pm.ny;
+      const A = pm.k * du * du, B = 2 * pm.k * u0 * du + dv, C = pm.k * u0 * u0 + v0 - pm.sag;
+      const minT = pm === lastParabola ? 1e-2 : 1e-3;
+      const checkT = (t) => {
+        if (t > minT && t < bestT) {
+          const hu = u0 + t * du;
+          if (Math.abs(hu) <= pm.a) {
+            const lnu = 2 * pm.k * hu, nLen = Math.hypot(lnu, 1);
+            bestT = t; bestType = 'parabola'; bestObj = pm;
+            nx = (lnu * pm.tx + pm.nx) / nLen; ny = (lnu * pm.ty + pm.ny) / nLen;
+            isEntry = rdx * nx + rdy * ny < 0;
+          }
+        }
+      };
+      if (Math.abs(A) < 1e-12) { if (Math.abs(B) > 1e-12) checkT(-C / B); }
+      else {
+        const disc = B * B - 4 * A * C;
+        if (disc >= 0) {
+          const sd = Math.sqrt(disc);
+          const q = -0.5 * (B + (B >= 0 ? sd : -sd));
+          checkT(q / A);
+          if (Math.abs(q) > 1e-12) checkT(C / q);
+        }
+      }
+    }
+
+    if (!bestType) break;
+    const hx = rx + bestT * rdx, hy = ry + bestT * rdy;
+    totalLen += bestT;
+    pts.push({ x: hx, y: hy });
+
+    let onx = nx, ony = ny;
+    let dot = rdx * onx + rdy * ony;
+    if (dot > 0) { onx = -onx; ony = -ony; dot = -dot; }
+    const cosI = clamp(-dot, 0, 1);
+    const angleDeg = (Math.acos(cosI) * 180) / Math.PI;
+    if (bestType === 'seg' && bestObj.isBoundary) break;
+
+    let n1 = currentMedium, n2 = bgN, kind = 'absorb', fres = 0, tir = false;
+    if (bestType === 'lens' || bestType === 'circle') {
+      if (isEntry) {
+        if (bestObj.t3 > bestObj.r2) { n1 = bgN; n2 = bestObj.ior + dispOff; kind = 'refract'; fres = useFresnel ? schlickFresnel(cosI, n1, n2) : 0; }
+        else if (bestObj.r2 > bestObj.d1) kind = 'reflect';
+      } else {
+        n1 = bestObj.ior + dispOff; n2 = bgN; kind = 'refract'; fres = useFresnel ? schlickFresnel(cosI, n1, n2) : 0;
+      }
+    } else if (bestObj.grating) {
+      kind = 'diffract';
+    } else if (bestObj.t3 > bestObj.r2) {
+      kind = 'refract';
+      if (bestObj.bodyType === 'prism') {
+        if (lastBodyId === bestObj.bodyId) { n1 = bestObj.ior + dispOff; n2 = bgN; }
+        else { n1 = bgN; n2 = bestObj.ior + dispOff; }
+      } else {
+        n2 = bestObj.ior + dispOff;
+        if (Math.abs(n2 - currentMedium) < 1e-4) n2 = bgN;
+      }
+      fres = useFresnel ? schlickFresnel(cosI, n1, n2) : 0;
+    } else if (bestObj.r2 > bestObj.d1) {
+      kind = 'reflect';
+    } else if (bestObj.d1 > 0) {
+      kind = 'diffuse';
+    }
+
+    let outAngleDeg = angleDeg;
+    if (kind === 'refract') {
+      const eta = n1 / n2;
+      const sin2T = eta * eta * (1 - cosI * cosI);
+      if (sin2T > 1) {
+        tir = true;
+        rdx -= 2 * dot * onx; rdy -= 2 * dot * ony;
+        lastSeg = bestType === 'seg' ? bestObj : null;
+        lastParabola = bestType === 'parabola' ? bestObj : null;
+      } else {
+        const cosT = Math.sqrt(1 - sin2T);
+        outAngleDeg = (Math.acos(clamp(cosT, 0, 1)) * 180) / Math.PI;
+        intensity *= (1 - fres);
+        rdx = eta * rdx + (eta * cosI - cosT) * onx;
+        rdy = eta * rdy + (eta * cosI - cosT) * ony;
+        const mag = Math.hypot(rdx, rdy);
+        if (mag > 0) { rdx /= mag; rdy /= mag; }
+        if (bestType === 'lens') { insideLens = isEntry ? bestObj : null; currentMedium = isEntry ? n2 : bgN; lastSeg = null; lastParabola = null; }
+        else if (bestType === 'circle') { insideCircle = isEntry ? bestObj : null; currentMedium = isEntry ? n2 : bgN; lastSeg = null; lastParabola = null; }
+        else if (bestType === 'parabola') { lastSeg = null; lastParabola = bestObj; currentMedium = n2; }
+        else { lastSeg = bestObj; lastParabola = null; if (bestObj.bodyType === 'prism') lastBodyId = lastBodyId === bestObj.bodyId ? -1 : bestObj.bodyId; currentMedium = n2; }
+      }
+    } else if (kind === 'reflect') {
+      rdx -= 2 * dot * onx; rdy -= 2 * dot * ony;
+      const avg = (bestObj.cr + bestObj.cg + bestObj.cb) / 3;
+      intensity *= clamp(avg, 0, 1);
+      lastSeg = bestType === 'seg' ? bestObj : null;
+      lastParabola = bestType === 'parabola' ? bestObj : null;
+    }
+
+    hits.push({
+      index: b + 1, x: hx, y: hy, nx: onx, ny: ony,
+      angleDeg, outAngleDeg, n1, n2, kind, tir, fresnel: fres,
+      intensity: Math.max(0, intensity),
+    });
+    rx = hx + rdx * 0.01; ry = hy + rdy * 0.01;
+    if (kind === 'absorb' || kind === 'diffuse' || kind === 'diffract' || intensity < 1e-3) break;
+  }
+
+  return { pts, hits, bounces: hits.length, totalLen, lambda, color: wavelengthToRGB(lambda) };
 }
 
 // Serialize scene to compact base64 JSON hash string
@@ -910,7 +1416,7 @@ function decodeLegacyZenBlob(s) {
   return {
     lights: [{ id: 'light-0', type: 'point', x: lightX, y: lightY, angle: 0, spread: 45, width: 100, color: lightColor, intensity: 1 }],
     segments, lenses, prisms: [], mirrors: [], circles: [],
-    exposure, bandCount, continuousSpectrum: true, dispersionStrength: 0.65, accurateDispersion,
+    exposure, bgIor: 1.0, bgDispersion: 0.0, bandCount, continuousSpectrum: true, dispersionStrength: 0.65, accurateDispersion,
     fresnel: false, toneMap: 'aces', gamma: 2.2, bloom: 0.15, quality, maxRays: 0,
   };
 }

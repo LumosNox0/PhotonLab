@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Photon Lab — Interactive 2D Raytracer</title>
+  <meta name="description" content="An interactive 2D raytracing toy with a pannable zoomable grid, lenses, prisms, parabolic mirrors, diffraction gratings, IOR refraction, continuous spectral dispersion, and live spectrum plots." />
+  <meta property="og:title" content="Photon Lab" />
+  <meta property="og:description" content="An interactive 2D raytracing toy with a pannable zoomable grid, lenses, prisms, parabolic mirrors, diffraction gratings, IOR refraction, continuous spectral dispersion, and live spectrum plots." />
+  <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=0.2, user-scalable=yes" />
+  <link rel="apple-touch-icon" href="logo-57.png" />
+  <link rel="apple-touch-icon" sizes="72x72" href="logo-72.png" />
+  <link rel="apple-touch-icon" sizes="114x114" href="logo-114.png" />
+  <link rel="apple-touch-icon" sizes="144x144" href="logo-144.png" />
+  <link rel="Shortcut Icon" href="favicon.ico" type="image/x-icon" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-midnight">
+  <div id="app">
+    <!-- Clean Topbar: Brand + Scene Controls + 4 Mode Tabs (Select, Draw, Lights, Display) + Help/Panel -->
+    <header id="topBar">
+      <div class="tb-brand">
+        <h1 class="brand-title">Photon Lab</h1>
+        <button class="badge-btn" id="workerBadge" title="Click to toggle GPU / CPU renderer">GPU</button>
+      </div>
+
+      <div class="tb-scroll">
+        <!-- Scene Controls (visible beside mode tabs) -->
+        <div class="tb-group" role="group" aria-label="Scene">
+          <select id="presetSelect" aria-label="Preset scenes"></select>
+          <button class="btn tb-icon" id="undoBtn" title="Undo (Ctrl+Z)" aria-label="Undo">
+            <svg viewBox="0 0 16 16"><path d="M5 3.5L2 6.5l3 3"/><path d="M2.5 6.5H10a3.5 3.5 0 0 1 0 7H7.5"/></svg>
+          </button>
+          <button class="btn tb-icon" id="redoBtn" title="Redo (Ctrl+Y)" aria-label="Redo">
+            <svg viewBox="0 0 16 16"><path d="M11 3.5l3 3-3 3"/><path d="M13.5 6.5H6a3.5 3.5 0 0 0 0 7h2.5"/></svg>
+          </button>
+          <button class="btn tb-icon danger" id="clearBtn" title="Clear scene" aria-label="Clear scene">
+            <svg viewBox="0 0 16 16"><path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"/></svg>
+          </button>
+          <button class="btn" id="exportMenuBtn" aria-haspopup="menu" aria-expanded="false">Export ▾</button>
+          <button class="btn" id="importJsonBtn">Import</button>
+          <input type="file" id="importJsonInput" accept="application/json,.json" hidden />
+        </div>
+
+        <div class="tb-divider" aria-hidden="true"></div>
+
+        <!-- 4 Primary Mode Tabs -->
+        <nav class="tb-modes" role="tablist" aria-label="Workspace modes">
+          <button class="btn mode-btn" id="modeSelectBtn" data-mode="select" role="tab" aria-selected="false" title="Select, move, resize &amp; edit objects (V)">
+            <svg viewBox="0 0 16 16"><path d="M3 2l9 6-4 1-1 4-4-11z"/></svg><span>Select</span>
+          </button>
+          <button class="btn mode-btn active" id="modeDrawBtn" data-mode="draw" role="tab" aria-selected="true" title="Draw optics, lenses, prisms, gratings &amp; refraction toggles">
+            <svg viewBox="0 0 16 16"><path d="M2 13L14 3"/></svg><span>Draw</span>
+          </button>
+          <button class="btn mode-btn" id="modeLightsBtn" data-mode="lights" role="tab" aria-selected="false" title="Light sources &amp; laser pointer probe (S / K)">
+            <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4"/></svg><span>Lights</span>
+          </button>
+          <button class="btn mode-btn" id="modeDisplayBtn" data-mode="display" role="tab" aria-selected="false" title="Rendering quality, exposure, gamma, bloom &amp; appearance">
+            <svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/><circle cx="5.5" cy="4" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="7" cy="12" r="1.4" fill="currentColor"/></svg><span>Display</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="tb-divider" aria-hidden="true"></div>
+
+      <!-- Right Actions -->
+      <div class="tb-group tb-actions" role="group" aria-label="Help and Panel">
+        <button class="btn" id="helpHudBtn" title="Keyboard shortcuts (H)">Help</button>
+        <button class="btn tb-icon" id="toggleSidebarBtn" title="Hide sidebar panel (F)" aria-label="Toggle sidebar panel">
+          <svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Floating Export Menu (fixed-positioned so topbar horizontal scroll never clips it) -->
+    <div class="export-menu" id="exportMenu" role="menu">
+      <button class="export-item" id="expPng1Btn" role="menuitem"><span>PNG Image (1×)</span><kbd>PNG</kbd></button>
+      <button class="export-item" id="expPng2Btn" role="menuitem"><span>PNG Hi-Res (2×)</span><kbd>PNG</kbd></button>
+      <button class="export-item" id="expSvgBtn" role="menuitem"><span>SVG Vector Diagram</span><kbd>SVG</kbd></button>
+      <button class="export-item" id="expJsonBtn" role="menuitem"><span>Scene File</span><kbd>JSON</kbd></button>
+      <button class="export-item" id="expCsvBtn" role="menuitem"><span>Sensor Spectrum</span><kbd>CSV</kbd></button>
+      <button class="export-item" id="expLinkBtn" role="menuitem"><span>Copy Share Link</span><kbd>URL</kbd></button>
+      <label class="export-opt"><input type="checkbox" id="expOverlaysChk" checked /> Include overlays &amp; grid</label>
+    </div>
+
+    <div id="mainBody">
+      <!-- Smooth Slide-and-Fade Docked Sidebar -->
+      <aside id="leftColumn" aria-label="Inspector panel">
+        <div class="sidebar-inner">
+          <div class="panel-header">
+            <span class="panel-title" id="contextPanelTitle">Draw</span>
+            <span class="panel-tag" id="contextPanelTag">Line</span>
+          </div>
+
+          <div class="sidebar-scroll">
+            <!-- Draw Mode: Compact 5×2 Icon Grid -->
+            <div id="drawToolsWrap" class="ctx-block">
+              <div class="tool-grid" id="toolGrid" role="toolbar" aria-label="Drawing tools">
+                <button class="btn tool-btn active" data-tool="segment" title="Line / Wall / Mirror / Filter (W)">
+                  <em class="tk">W</em><svg viewBox="0 0 16 16"><path d="M2 13L14 3"/></svg><span>Line</span>
+                </button>
+                <button class="btn tool-btn" data-tool="lens" title="Biconvex / Biconcave Lens (L)">
+                  <em class="tk">L</em><svg viewBox="0 0 16 16"><path d="M8 2C12 5 12 11 8 14C4 11 4 5 8 2z"/></svg><span>Bi-Lens</span>
+                </button>
+                <button class="btn tool-btn" data-tool="plano" title="Plano-Convex / Concave Lens (B)">
+                  <em class="tk">B</em><svg viewBox="0 0 16 16"><path d="M9 2v12C4.5 11.5 4.5 4.5 9 2z"/></svg><span>Plano</span>
+                </button>
+                <button class="btn tool-btn" data-tool="prism" title="Equilateral Glass Prism (P)">
+                  <em class="tk">P</em><svg viewBox="0 0 16 16"><path d="M8 2l6 11H2L8 2z"/></svg><span>Prism</span>
+                </button>
+                <button class="btn tool-btn" data-tool="mirror" title="Parabolic Mirror (M)">
+                  <em class="tk">M</em><svg viewBox="0 0 16 16"><path d="M5 2c6 3 6 9 0 12"/></svg><span>Mirror</span>
+                </button>
+                <button class="btn tool-btn" data-tool="circle" title="Glass Circle / Bubble (O)">
+                  <em class="tk">O</em><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/></svg><span>Circle</span>
+                </button>
+                <button class="btn tool-btn" data-tool="shape" title="Custom Bezier Glass / Lens Pen (N)">
+                  <em class="tk">N</em><svg viewBox="0 0 16 16"><path d="M3 13C3 6 10 3 13 4C14 9 9 13 3 13z"/><circle cx="3" cy="13" r="1.2"/><circle cx="13" cy="4" r="1.2"/></svg><span>Pen</span>
+                </button>
+                <button class="btn tool-btn" data-tool="grating" title="Diffraction Grating (G)">
+                  <em class="tk">G</em><svg viewBox="0 0 16 16"><path d="M3 3h10M3 6h10M3 9h10M3 12h10"/></svg><span>Grating</span>
+                </button>
+                <button class="btn tool-btn" data-tool="aperture" title="Multi-Slit / Aperture Blocker (T)">
+                  <em class="tk">T</em><svg viewBox="0 0 16 16"><path d="M8 1v3M8 6.5v3M8 12v3"/></svg><span>Aperture</span>
+                </button>
+                <button class="btn tool-btn" data-tool="sensor" title="Sensor Screen w/ Spectrum Plot (D)">
+                  <em class="tk">D</em><svg viewBox="0 0 16 16"><path d="M2 13V3"/><path d="M5 12l2-5 2 3 2-6 3 8"/></svg><span>Sensor</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Select Empty State (shown in Select mode when nothing is selected) -->
+            <div id="selectEmptyWrap" class="ctx-block" style="display:none">
+              <div class="inspector-note">Click any optic, light, or laser beam on the canvas to inspect and edit it.</div>
+              <div class="btn-row quick-jump-row">
+                <button class="btn" id="jumpDrawBtn">Draw</button>
+                <button class="btn" id="jumpLightsBtn">Lights</button>
+                <button class="btn" id="jumpDisplayBtn">Display</button>
+              </div>
+            </div>
+
+            <!-- Contextual Selection Actions (Flip / Copy / Del / Angle / Sensor Toggle) -->
+            <div class="ctx-block" id="ctxSelectionBlock">
+              <div class="btn-row" id="selectionActions" style="display:none">
+                <button class="btn" id="flipBtn" title="Flip / rotate 180° (R)">⇄ Flip</button>
+                <button class="btn" id="duplicateBtn" title="Duplicate selected (Ctrl+D)">Copy</button>
+                <button class="btn danger" id="deleteBtn" title="Delete selected (Del)">Del</button>
+              </div>
+              <div class="slider-box" id="objAngleSlider" style="display:none"><div class="fill"></div><span class="s-label">Angle</span><span class="s-val"></span></div>
+              <div class="row" id="sensorToggleRow" style="display:none">
+                <label for="toggleSelectedSensor">Measure as Sensor Screen</label>
+                <input type="checkbox" id="toggleSelectedSensor" />
+              </div>
+              <div class="inspector-note" id="selectionLabel">Drag on the canvas to draw with these settings.</div>
+            </div>
+
+            <!-- Aperture Controls (Draw Aperture / selected Aperture) -->
+            <section class="section ctx-section" id="apertureControlsWrap" style="display:none">
+              <div class="section-header"><span><span class="arrow">▾</span>Aperture</span></div>
+              <div class="section-body" id="apertureControls" style="display:none;flex-direction:column;gap:5px">
+                <div class="slider-box" id="apSlitsSlider"><div class="fill"></div><span class="s-label">Slits</span><span class="s-val"></span></div>
+                <div class="slider-box" id="apWidthSlider"><div class="fill"></div><span class="s-label">Slit Width</span><span class="s-val"></span></div>
+                <div class="slider-box" id="apSpacingSlider"><div class="fill"></div><span class="s-label">Spacing</span><span class="s-val"></span></div>
+              </div>
+            </section>
+
+            <!-- Surface Material Controls -->
+            <section class="section ctx-section" data-sec="materials" id="materialsSection">
+              <div class="section-header"><span><span class="arrow">▾</span>Surface</span></div>
+              <div class="section-body">
+                <div class="surface-preset-grid" id="surfacePresetGrid" role="group" aria-label="Surface presets">
+                  <button class="btn" data-surf="glass" title="Transmissive glass (0 / 0 / 1)">Glass</button>
+                  <button class="btn" data-surf="mirror" title="Specular mirror (0 / 1 / 0)">Mirror</button>
+                  <button class="btn" data-surf="matte" title="Diffuse matte (1 / 0 / 0)">Matte</button>
+                  <button class="btn" data-surf="block" title="Absorbing blocker (0 / 0 / 0)">Block</button>
+                </div>
+                <div class="slider-box" id="diffuseSlider"><div class="fill"></div><span class="s-label">Diffuse</span><span class="s-val"></span></div>
+                <div class="slider-box" id="reflectiveSlider"><div class="fill"></div><span class="s-label">Reflective</span><span class="s-val"></span></div>
+                <div class="slider-box" id="transmissiveSlider"><div class="fill"></div><span class="s-label">Transmissive</span><span class="s-val"></span></div>
+                <div class="row">
+                  <label>Tint</label>
+                  <div class="color-pair">
+                    <input type="text" id="matColorInput" class="hex-input" value="#ffffff" maxlength="7" />
+                    <input type="color" id="matColorPicker" value="#ffffff" aria-label="Material tint color" />
+                  </div>
+                </div>
+                <div class="swatch-row" id="matSwatches" aria-label="Quick tint swatches">
+                  <button class="swatch-btn" data-hex="#ffffff" style="--sw:#ffffff" title="White / Clear"></button>
+                  <button class="swatch-btn" data-hex="#ff5a65" style="--sw:#ff5a65" title="Red Filter"></button>
+                  <button class="swatch-btn" data-hex="#ffb347" style="--sw:#ffb347" title="Amber"></button>
+                  <button class="swatch-btn" data-hex="#4ee696" style="--sw:#4ee696" title="Emerald"></button>
+                  <button class="swatch-btn" data-hex="#4cd0ff" style="--sw:#4cd0ff" title="Cyan"></button>
+                  <button class="swatch-btn" data-hex="#b28cff" style="--sw:#b28cff" title="Violet"></button>
+                </div>
+                <div class="slider-box" id="gratingLinesSlider" style="display:none"><div class="fill"></div><span class="s-label">Lines / mm</span><span class="s-val"></span></div>
+              </div>
+            </section>
+
+            <!-- Refraction & Shape (active optical tool or selected refractive/curved object) -->
+            <section class="section ctx-section" data-sec="obj-optics" id="objOpticsSection">
+              <div class="section-header"><span><span class="arrow">▾</span>Refraction &amp; Shape</span></div>
+              <div class="section-body">
+                <div class="chip-grid" id="materialPresetGrid"></div>
+                <div class="slider-box" id="iorSlider"><div class="fill"></div><span class="s-label">IOR</span><span class="s-val"></span></div>
+                <div class="slider-box" id="curvatureSlider"><div class="fill"></div><span class="s-label">Curvature</span><span class="s-val"></span></div>
+              </div>
+            </section>
+
+            <!-- Global Optics & Medium (lives inside Draw mode per user preference!) -->
+            <section class="section ctx-section" data-sec="optics" id="globalOpticsSection">
+              <div class="section-header"><span><span class="arrow">▾</span>Optics &amp; Medium</span></div>
+              <div class="section-body">
+                <div class="btn-row">
+                  <button class="btn active" id="continuousSpectrumBtn" title="Continuous 400–700nm wavelength sampling (no discrete rainbow bands)">Continuous</button>
+                  <button class="btn active" id="accurateDispersionBtn" title="Isotropic 2D smoothing for discrete bands (A)">Smooth</button>
+                  <button class="btn active" id="fresnelBtn" title="Schlick Fresnel reflections">Fresnel</button>
+                </div>
+                <div class="slider-box" id="dispersionSlider"><div class="fill"></div><span class="s-label">Bands</span><span class="s-val"></span></div>
+                <div class="slider-box" id="dispersionStrengthSlider"><div class="fill"></div><span class="s-label">Dispersion</span><span class="s-val"></span></div>
+                <div class="row" style="margin-top:2px">
+                  <label for="bgMaterialSelect">BG Medium</label>
+                  <select id="bgMaterialSelect" aria-label="Background medium material"></select>
+                </div>
+                <div class="slider-box" id="bgIorSlider"><div class="fill"></div><span class="s-label">BG IOR</span><span class="s-val"></span></div>
+              </div>
+            </section>
+
+            <!-- Lights Mode: Light Sources -->
+            <section class="section ctx-section" data-sec="lights" id="lightsSection" style="display:none">
+              <div class="section-header"><span><span class="arrow">▾</span>Light Sources</span></div>
+              <div class="section-body">
+                <div class="lights-list" id="lightsList"></div>
+                <div class="btn-row">
+                  <button class="btn" id="addLightBtn">+ Light</button>
+                  <button class="btn tool-btn-inline" id="placeLightBtn" data-tool="light" title="Click on canvas to place a light (S)">Place Tool</button>
+                  <button class="btn danger" id="removeLightBtn">Remove</button>
+                </div>
+                <div id="lightDetailControls" style="display:flex;flex-direction:column;gap:5px;margin-top:2px">
+                  <div class="row compact-pair">
+                    <select id="lightTypeSelect" aria-label="Beam Type">
+                      <option value="point">Point (360°)</option>
+                      <option value="spot">Spotlight</option>
+                      <option value="beam">Parallel Beam</option>
+                    </select>
+                    <div class="color-pair">
+                      <input type="text" id="lightColorInput" class="hex-input" value="#ffffff" maxlength="7" />
+                      <input type="color" id="lightColorPicker" value="#ffffff" aria-label="Light color" />
+                    </div>
+                  </div>
+                  <div class="swatch-row" id="lightSwatches" aria-label="Quick light color swatches">
+                    <button class="swatch-btn" data-hex="#ffffff" style="--sw:#ffffff" title="White Broadband"></button>
+                    <button class="swatch-btn" data-hex="#ffe4b5" style="--sw:#ffe4b5" title="Warm Tungsten"></button>
+                    <button class="swatch-btn" data-hex="#ff5252" style="--sw:#ff5252" title="Red"></button>
+                    <button class="swatch-btn" data-hex="#4ee696" style="--sw:#4ee696" title="Green"></button>
+                    <button class="swatch-btn" data-hex="#4cd0ff" style="--sw:#4cd0ff" title="Cyan"></button>
+                    <button class="swatch-btn" data-hex="#9b7bff" style="--sw:#9b7bff" title="Violet"></button>
+                  </div>
+                  <div class="slider-box" id="lightIntensitySlider"><div class="fill"></div><span class="s-label">Intensity</span><span class="s-val"></span></div>
+                  <div class="slider-box" id="lightAngleSlider"><div class="fill"></div><span class="s-label">Angle</span><span class="s-val"></span></div>
+                  <div class="slider-box" id="lightSpreadSlider"><div class="fill"></div><span class="s-label">Cone Spread</span><span class="s-val"></span></div>
+                  <div class="slider-box" id="lightWidthSlider"><div class="fill"></div><span class="s-label">Beam Width</span><span class="s-val"></span></div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Lights Mode: Laser Pointer Probe -->
+            <section class="section ctx-section" id="probeControlsWrap" style="display:none">
+              <div class="section-header"><span><span class="arrow">▾</span>Laser Probe</span></div>
+              <div class="section-body" id="probeControls" style="display:flex;flex-direction:column;gap:5px">
+                <button class="btn tool-btn-inline" id="placeLaserBtn" data-tool="laser" title="Drag on canvas to place &amp; aim a precision laser ray (K)">Aim / Place Laser (K)</button>
+                <div class="slider-box" id="probeLambdaSlider"><div class="fill"></div><span class="s-label">Laser nm</span><span class="s-val"></span></div>
+                <button class="btn danger" id="clearProbeBtn" title="Remove laser pointer probe">Remove Laser</button>
+              </div>
+            </section>
+
+            <!-- Display Mode: Quality, Image & Appearance -->
+            <div id="displayModeSections" style="display:none">
+              <section class="section" data-sec="rendering">
+                <div class="section-header"><span><span class="arrow">▾</span>Rendering</span></div>
+                <div class="section-body">
+                  <div class="btn-row" id="qualityBtns">
+                    <button class="btn" data-q="1">Low</button>
+                    <button class="btn active" data-q="2">Med</button>
+                    <button class="btn" data-q="3">High</button>
+                  </div>
+                  <div class="row">
+                    <label for="maxRaysSelect">Ray Target</label>
+                    <select id="maxRaysSelect">
+                      <option value="0">Continuous</option>
+                      <option value="50000">50k</option>
+                      <option value="200000">200k</option>
+                      <option value="500000">500k</option>
+                    </select>
+                  </div>
+                </div>
+              </section>
+
+              <section class="section" data-sec="display">
+                <div class="section-header"><span><span class="arrow">▾</span>Image</span></div>
+                <div class="section-body">
+                  <div class="slider-box" id="exposureSlider"><div class="fill"></div><span class="s-label">Exposure</span><span class="s-val"></span></div>
+                  <div class="slider-box" id="gammaSlider"><div class="fill"></div><span class="s-label">Gamma</span><span class="s-val"></span></div>
+                  <div class="slider-box" id="bloomSlider"><div class="fill"></div><span class="s-label">Bloom</span><span class="s-val"></span></div>
+                  <div class="row">
+                    <label for="toneMapSelect">Tone Map</label>
+                    <select id="toneMapSelect">
+                      <option value="aces">ACES Filmic</option>
+                      <option value="reinhard">Reinhard</option>
+                      <option value="linear">Linear</option>
+                    </select>
+                  </div>
+                </div>
+              </section>
+
+              <section class="section" data-sec="overlays">
+                <div class="section-header"><span><span class="arrow">▾</span>Overlays</span></div>
+                <div class="section-body">
+                  <div class="check-grid">
+                    <label><input type="checkbox" id="toggleRayInspector" /> Rays (I)</label>
+                    <label><input type="checkbox" id="toggleOutlines" checked /> Outlines</label>
+                    <label><input type="checkbox" id="toggleGrid" checked /> Grid</label>
+                    <label><input type="checkbox" id="toggleSnap" /> Snap</label>
+                    <label><input type="checkbox" id="toggleStats" checked /> Stats</label>
+                  </div>
+                </div>
+              </section>
+
+              <section class="section collapsed" data-sec="settings">
+                <div class="section-header"><span><span class="arrow">▾</span>Appearance &amp; Defaults</span></div>
+                <div class="section-body">
+                  <div class="row">
+                    <label for="themeSelect">Theme</label>
+                    <select id="themeSelect">
+                      <option value="midnight">Midnight</option>
+                      <option value="dark">Dark</option>
+                      <option value="light">Light</option>
+                      <option value="sunset">Sunset</option>
+                      <option value="ocean">Ocean</option>
+                      <option value="forest">Forest</option>
+                    </select>
+                  </div>
+                  <div class="row">
+                    <label for="uiStyleSelect">Density</label>
+                    <select id="uiStyleSelect">
+                      <option value="default">Default</option>
+                      <option value="compact">Compact</option>
+                      <option value="large">Large</option>
+                    </select>
+                  </div>
+                  <div class="row">
+                    <label for="defaultQualitySelect">Start Quality</label>
+                    <select id="defaultQualitySelect">
+                      <option value="1">Low</option>
+                      <option value="2">Medium</option>
+                      <option value="3">High</option>
+                    </select>
+                  </div>
+                  <div class="row">
+                    <label for="defaultDispersionSelect">Start Bands</label>
+                    <select id="defaultDispersionSelect">
+                      <option value="1">1 (Mono)</option>
+                      <option value="6">6</option>
+                      <option value="10">10</option>
+                      <option value="12">12</option>
+                    </select>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <div class="stats-footer" id="statsBar">
+            <span><b id="statRays">0</b> rays</span>
+            <span class="sep">·</span>
+            <span><b id="statSpeed">0</b>/s</span>
+            <span class="sep">·</span>
+            <span><b id="statFPS">0</b> fps</span>
+            <span class="sep">·</span>
+            <span><b id="statRenderMs">0</b>ms</span>
+            <span class="sep">·</span>
+            <span><b id="statObjs">0</b> obj</span>
+          </div>
+        </div>
+      </aside>
+
+      <main id="rightColumn">
+        <div id="workspace">
+          <canvas id="histogramImage"></canvas>
+          <canvas id="overlayCanvas"></canvas>
+
+          <div class="canvas-hud">
+            <div class="zoom-group" title="Zoom / Reset view">
+              <button class="btn" id="zoomOutBtn" title="Zoom out (−)" aria-label="Zoom out">
+                <svg viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg>
+              </button>
+              <button class="btn" id="zoomResetBtn" title="Reset view (0) · Shift+0 fits scene">100%</button>
+              <button class="btn" id="zoomInBtn" title="Zoom in (+)" aria-label="Zoom in">
+                <svg viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg>
+              </button>
+            </div>
+            <div class="zoom-group" title="Rotate workspace">
+              <button class="btn" id="rotCCWBtn" title="Rotate left 15° ([) · Shift: 5°" aria-label="Rotate left">
+                <svg viewBox="0 0 16 16"><path d="M4.5 4.5H2V2"/><path d="M2.5 4.8A5.8 5.8 0 1 1 3 10"/></svg>
+              </button>
+              <button class="btn" id="rotResetBtn" title="Reset rotation to 0°">0°</button>
+              <button class="btn" id="rotCWBtn" title="Rotate right 15° (]) · Shift: 5°" aria-label="Rotate right">
+                <svg viewBox="0 0 16 16"><path d="M11.5 4.5H14V2"/><path d="M13.5 4.8A5.8 5.8 0 1 0 13 10"/></svg>
+              </button>
+            </div>
+            <button class="btn hud-icon-btn" id="fitHudBtn" title="Fit scene to view (Shift+0)" aria-label="Fit scene to view">
+              <svg viewBox="0 0 16 16"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
+            </button>
+            <button class="btn hud-icon-btn" id="pauseHudBtn" title="Pause / Resume tracing (Space)" aria-label="Pause tracing">
+              <svg viewBox="0 0 16 16"><rect x="4" y="3" width="2.8" height="10" rx="0.6" fill="currentColor" stroke="none"/><rect x="9.2" y="3" width="2.8" height="10" rx="0.6" fill="currentColor" stroke="none"/></svg>
+            </button>
+            <button class="btn" id="inspectorHudBtn" title="Toggle Ray Inspector (I)">Rays</button>
+          </div>
+
+          <div class="sensor-plot-card" id="sensorPlotCard" style="display:none">
+            <div class="sensor-plot-head">
+              <span>Sensor Spectrum</span>
+              <span id="sensorPlotMeta">Peak —</span>
+            </div>
+            <canvas id="sensorPlotCanvas" width="220" height="72"></canvas>
+          </div>
+
+          <div class="canvas-footer-bar">
+            <div class="canvas-hint" id="canvasHint">
+              Wheel zooms · Shift+Wheel / [ ] rotates · R/M/Alt-drag pans · 0 resets view · Shift snaps 5°
+            </div>
+            <div class="canvas-coords" id="canvasCoords" aria-hidden="true"></div>
+          </div>
+          <div class="drop-overlay" id="dropOverlay" aria-hidden="true">
+            <div class="drop-overlay-card">Drop scene JSON to import</div>
+          </div>
+          <div class="toast-banner" id="toastBanner" role="status" aria-live="polite"></div>
+          <div class="ctx-menu" id="canvasCtxMenu" role="menu"></div>
+          <div class="inspector-tooltip" id="inspectorTooltip"></div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Help Modal -->
+  <div id="helpModal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+    <div class="help-card">
+      <div class="help-head">
+        <h2 id="helpTitle">Photon Lab Shortcuts</h2>
+        <button class="btn" id="closeHelpBtn">Close</button>
+      </div>
+      <div class="help-cols">
+        <div class="help-group">
+          <div class="help-group-title">Navigation &amp; View</div>
+          <div class="help-grid">
+            <kbd>Wheel</kbd><span>Zoom toward cursor</span>
+            <kbd>Shift+Wheel</kbd><span>Rotate workspace (or [ / ])</span>
+            <kbd>R / M / Alt-Drag</kbd><span>Pan optical bench</span>
+            <kbd>R-Click</kbd><span>Quick context menu</span>
+            <kbd>0 / Shift+0</kbd><span>Reset view · Fit scene</span>
+            <kbd>F / H</kbd><span>Toggle sidebar · Help</span>
+            <kbd>Space</kbd><span>Pause / resume trace</span>
+            <kbd>I / A / Q</kbd><span>Rays · Smooth · Quality</span>
+          </div>
+        </div>
+        <div class="help-group">
+          <div class="help-group-title">Tools &amp; Precision</div>
+          <div class="help-grid">
+            <kbd>V</kbd><span>Select, handles &amp; box-select</span>
+            <kbd>W / L / B</kbd><span>Line · Bi-Lens · Plano</span>
+            <kbd>P / M / O</kbd><span>Prism · Mirror · Circle</span>
+            <kbd>G / D / T / N</kbd><span>Grating · Sensor · Aperture · Pen</span>
+            <kbd>S / K</kbd><span>Light · Laser Probe</span>
+            <kbd>Dbl-Click Slider</kbd><span>Type exact numeric value</span>
+            <kbd>Wheel on Slider</kbd><span>Fine step (Shift: 10×)</span>
+            <kbd>R / Ctrl+D / Del</kbd><span>Flip · Duplicate · Delete</span>
+            <kbd>Arrows</kbd><span>Nudge 1px (Shift: 10px)</span>
+            <kbd>Ctrl+Z / Y</kbd><span>Undo / Redo</span>
+            <kbd>Drop .JSON</kbd><span>Import scene onto canvas</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

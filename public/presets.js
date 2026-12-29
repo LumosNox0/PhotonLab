@@ -6,6 +6,7 @@ export function nextId(prefix = 'obj') {
 }
 
 export const PRESET_LIST = [
+  { id: 'blank', label: 'Empty Bench' },
   { id: 'prism-rainbow', label: 'Prism Rainbow' },
   { id: 'convex-magnifier', label: 'Convex Magnifier' },
   { id: 'concave-diverger', label: 'Concave Diverger' },
@@ -31,7 +32,12 @@ export function buildPreset(id, w, h) {
     prisms: [],
     mirrors: [],
     circles: [],
+    apertures: [],
+    shapes: [],
+    probe: null,
     exposure: 0.62,
+    bgIor: 1.0,
+    bgDispersion: 0.0,
     bandCount: 10,
     continuousSpectrum: true,
     dispersionStrength: 0.95,
@@ -45,6 +51,24 @@ export function buildPreset(id, w, h) {
   };
 
   switch (id) {
+    case 'blank':
+      return {
+        ...base,
+        lights: [
+          {
+            id: nextId('light'),
+            type: 'point',
+            x: cx,
+            y: cy,
+            angle: 0,
+            spread: 40,
+            width: 100,
+            color: [1, 1, 1],
+            intensity: 1,
+          },
+        ],
+      };
+
     case 'prism-rainbow':
       return {
         ...base,
@@ -569,6 +593,6 @@ export function buildPreset(id, w, h) {
       };
 
     default:
-      return buildPreset('prism-rainbow', w, h);
+      return buildPreset('blank', w, h);
   }
 }

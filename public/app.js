@@ -8,6 +8,10 @@ import {
   prismVertices,
   parabolicMirrorPoints,
   traceInspectorRays,
+  compileApertureSegments,
+  flattenShapePolyline,
+  pointInPoly,
+  traceSingleProbeRay,
   encodeSceneHash,
   decodeSceneHash,
 } from './optics.js';
@@ -30,6 +34,9 @@ class BarSlider {
     this.value = value;
     this.dragging = false;
 
+    this.el.title = this.el.title || 'Drag to adjust · Scroll to nudge · Double-click to type';
+    this.editing = false;
+
     const updateFromClientX = (clientX) => {
       const rect = this.el.getBoundingClientRect();
       if (rect.width <= 0) return;
@@ -42,9 +49,11 @@ class BarSlider {
     };
 
     this.el.addEventListener('pointerdown', (e) => {
+      if (this.editing) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       e.preventDefault();
       this.dragging = true;
+      this.el.classList.add('dragging');
       this.el.setPointerCapture?.(e.pointerId);
       this.onBegin();
       updateFromClientX(e.clientX);
@@ -57,7 +66,77 @@ class BarSlider {
     window.addEventListener('pointerup', () => {
       if (!this.dragging) return;
       this.dragging = false;
+      this.el.classList.remove('dragging');
       this.onEnd();
+    });
+
+    // Wheel micro-stepping on hover (Shift = 10x step)
+    this.el.addEventListener('wheel', (e) => {
+      if (this.editing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const baseStep = this.step > 0 ? this.step : (this.max - this.min) / 100;
+      const dir = e.deltaY < 0 ? 1 : -1;
+      const delta = dir * baseStep * (e.shiftKey ? 10 : 1);
+      let v = clamp(this.value + delta, this.min, this.max);
+      if (this.step > 0) v = Math.round(v / this.step) * this.step;
+      v = clamp(v, this.min, this.max);
+      if (Math.abs(v - this.value) < 1e-9) return;
+      clearTimeout(this._wheelEndTimer);
+      if (!this._wheelStarted) {
+        this._wheelStarted = true;
+        this.onBegin();
+      }
+      this.setValue(v);
+      this.onChange(v);
+      this._wheelEndTimer = setTimeout(() => {
+        this._wheelStarted = false;
+        this.onEnd();
+      }, 260);
+    }, { passive: false });
+
+    // Double-click to type an exact value
+    this.el.addEventListener('dblclick', (e) => {
+      if (this.editing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.editing = true;
+      this.el.classList.add('editing');
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'slider-inline-input';
+      const decimals = this.step > 0 ? Math.max(0, (String(this.step).split('.')[1] || '').length) : 2;
+      input.value = Number(this.value.toFixed(Math.min(4, decimals)));
+      this.el.appendChild(input);
+      input.focus();
+      input.select();
+      let done = false;
+      const finish = (commit) => {
+        if (done) return;
+        done = true;
+        if (commit) {
+          const parsed = parseFloat(input.value);
+          if (Number.isFinite(parsed)) {
+            let v = clamp(parsed, this.min, this.max);
+            if (this.step > 0) v = clamp(Math.round(v / this.step) * this.step, this.min, this.max);
+            if (Math.abs(v - this.value) > 1e-9) {
+              this.onBegin();
+              this.setValue(v);
+              this.onChange(v);
+              this.onEnd();
+            }
+          }
+        }
+        input.remove();
+        this.el.classList.remove('editing');
+        this.editing = false;
+      };
+      input.addEventListener('keydown', (ke) => {
+        ke.stopPropagation();
+        if (ke.key === 'Enter') { ke.preventDefault(); finish(true); }
+        else if (ke.key === 'Escape') { ke.preventDefault(); finish(false); }
+      });
+      input.addEventListener('blur', () => finish(true));
     });
 
     this.setValue(value);
@@ -92,10 +171,15 @@ class PhotonLabApp {
     };
     this.tooltip = document.getElementById('inspectorTooltip');
     this.hintEl = document.getElementById('canvasHint');
+    this.coordsEl = document.getElementById('canvasCoords');
+    this.toastEl = document.getElementById('toastBanner');
+    this.ctxMenuEl = document.getElementById('canvasCtxMenu');
+    this.dropOverlayEl = document.getElementById('dropOverlay');
     this.sensorCard = document.getElementById('sensorPlotCard');
     this.sensorCanvas = document.getElementById('sensorPlotCanvas');
     this.sensorCtx = this.sensorCanvas.getContext('2d');
     this.sensorMeta = document.getElementById('sensorPlotMeta');
+    this._toastTimer = null;
 
     const cores = navigator.hardwareConcurrency || 4;
     this.numBatchWorkers = Math.min(6, Math.max(2, cores - 1));
@@ -121,8 +205,8 @@ class PhotonLabApp {
     };
     this.loadSettings();
 
-    // Infinite optical bench camera (world coordinates at top-left corner + zoom scale)
-    this.cam = { x: 0, y: 0, zoom: 1 };
+    // Infinite optical bench camera (world coordinates at top-left corner + zoom + rotation in rad)
+    this.cam = { x: 0, y: 0, zoom: 1, rot: 0 };
 
     this.tool = 'segment';
     this.brush = {
@@ -133,6 +217,10 @@ class PhotonLabApp {
       f: 900,
       color: [1, 1, 1],
       gratingLines: 750,
+      slits: 2,
+      slitWidth: 18,
+      slitSpacing: 48,
+      probeLambda: 550,
     };
 
     this.scene = null;
@@ -141,10 +229,12 @@ class PhotonLabApp {
     this.selectedLightId = null;
     this.hoverLightId = null;
     this.boxSelect = null; // world-space { x0, y0, x1, y1 }
+    this.penDraft = null; // { nodes: [{x,y,ix,iy,ox,oy}], hoverStart: false, dragNodeIdx: -1, cursorX, cursorY }
     this.undoStack = [];
     this.redoStack = [];
     this.dragState = null;
     this.inspectorCache = { rays: [], hits: [] };
+    this.probeCache = null;
     this.lastSensorData = null;
 
     this.latestCookie = 1;
@@ -157,8 +247,18 @@ class PhotonLabApp {
     this.needAsyncRender = false;
     this.paused = false;
 
-    this.interactive = this.spawnWorker();
-    this.batchWorkers = Array.from({ length: this.numBatchWorkers }, () => this.spawnWorker());
+    this._workerScriptUrl = new URL('./rayworker.js', import.meta.url).href;
+    this._opticsScriptUrl = new URL('./optics.js', import.meta.url).href;
+    this._classicWorkerUrl = null;
+    this._workerFallbackPromise = null;
+    this._useClassicWorker = false;
+    this._workerFailed = false;
+    this.interactive = null;
+    this.batchWorkers = [];
+    this.panelMode = 'draw';
+    this.lastDrawTool = 'segment';
+    this._sidebarAnimating = false;
+    this._sidebarTimer = null;
 
     this.initUI();
     this.applySettings();
@@ -170,11 +270,11 @@ class PhotonLabApp {
       this.scene = this.normalizeScene(fromHash);
       this.selectFirstLight();
     } else {
-      this.scene = buildPreset('prism-rainbow', this.width, this.height);
+      this.scene = buildPreset('blank', this.width, this.height);
       this.scene.quality = this.settings.defaultQuality || 2;
       this.scene.bandCount = this.settings.defaultDispersion || 10;
       this.selectFirstLight();
-      document.getElementById('presetSelect').value = 'prism-rainbow';
+      document.getElementById('presetSelect').value = 'blank';
     }
 
     this.syncZoomUI();
@@ -186,7 +286,10 @@ class PhotonLabApp {
     document.addEventListener('fullscreenchange', () => requestAnimationFrame(() => this.resize(true)));
     const workspace = document.getElementById('workspace');
     if (typeof ResizeObserver !== 'undefined') {
-      this._resizeObs = new ResizeObserver(() => this.resize(true));
+      this._resizeObs = new ResizeObserver(() => {
+        if (this._sidebarAnimating) return;
+        this.resize(true);
+      });
       this._resizeObs.observe(workspace);
     }
     this.startGPULoop();
@@ -211,11 +314,20 @@ class PhotonLabApp {
     }
   }
 
+  showToast(msg, duration = 1600) {
+    if (!this.toastEl) return;
+    this.toastEl.textContent = msg;
+    this.toastEl.classList.add('visible');
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => this.toastEl.classList.remove('visible'), duration);
+  }
+
   toggleRenderer() {
     if (this.display.mode !== 'gpu-trace') return;
     this.forceCPU = !this.forceCPU;
     this.updateRendererBadge();
     this.restartTrace();
+    this.showToast(`Renderer: ${this.forceCPU ? 'CPU Workers' : 'WebGL2 GPU'}`);
   }
 
   startGPULoop() {
@@ -254,20 +366,23 @@ class PhotonLabApp {
         }
         // Lightweight live Sensor Screen spectrum sampling without slowing down GPU
         const hasSensor = this.scene.segments?.some((s) => s.sensor);
-        if (hasSensor && !this.sensorPending && (didWork || !this.lastSensorData) && now - this.lastSensorSampleTs > 140) {
-          this.lastSensorSampleTs = now;
-          this.sensorPending = true;
-          this.interactive._pending++;
-          this.interactive.postMessage({
-            job: 'sensorOnly',
-            cookie: this.latestCookie,
-            width: this.width,
-            height: this.height,
-            numRays: 1200,
-            scene: this.scene,
-            view: { ...this.cam },
-            bounds: this.getWorldBounds(),
-          });
+        if (hasSensor && !this.sensorPending && !this._workerFailed && (didWork || !this.lastSensorData) && now - this.lastSensorSampleTs > 140) {
+          const iw = this.ensureInteractiveWorker();
+          if (iw && iw._pending === 0) {
+            this.lastSensorSampleTs = now;
+            this.sensorPending = true;
+            iw._pending++;
+            iw.postMessage({
+              job: 'sensorOnly',
+              cookie: this.latestCookie,
+              width: this.width,
+              height: this.height,
+              numRays: 1200,
+              scene: this.scene,
+              view: { ...this.cam },
+              bounds: this.getWorldBounds(),
+            });
+          }
         }
       }
       requestAnimationFrame(tick);
@@ -277,11 +392,33 @@ class PhotonLabApp {
 
   // ---- Camera Helpers ----
   screenToWorld(sx, sy) {
-    return [this.cam.x + sx / this.cam.zoom, this.cam.y + sy / this.cam.zoom];
+    const z = this.cam.zoom;
+    const rot = this.cam.rot || 0;
+    if (rot === 0) return [this.cam.x + sx / z, this.cam.y + sy / z];
+    const hw = this.width * 0.5;
+    const hh = this.height * 0.5;
+    const wcx = this.cam.x + hw / z;
+    const wcy = this.cam.y + hh / z;
+    const dx = sx - hw;
+    const dy = sy - hh;
+    const cs = Math.cos(rot);
+    const sn = Math.sin(rot);
+    return [wcx + (dx * cs + dy * sn) / z, wcy + (-dx * sn + dy * cs) / z];
   }
 
   worldToScreen(wx, wy) {
-    return [(wx - this.cam.x) * this.cam.zoom, (wy - this.cam.y) * this.cam.zoom];
+    const z = this.cam.zoom;
+    const rot = this.cam.rot || 0;
+    if (rot === 0) return [(wx - this.cam.x) * z, (wy - this.cam.y) * z];
+    const hw = this.width * 0.5;
+    const hh = this.height * 0.5;
+    const wcx = this.cam.x + hw / z;
+    const wcy = this.cam.y + hh / z;
+    const dx = (wx - wcx) * z;
+    const dy = (wy - wcy) * z;
+    const cs = Math.cos(rot);
+    const sn = Math.sin(rot);
+    return [hw + dx * cs - dy * sn, hh + dx * sn + dy * cs];
   }
 
   gridStep() {
@@ -291,11 +428,25 @@ class PhotonLabApp {
     return step;
   }
 
+  getVisibleWorldRect() {
+    const c0 = this.screenToWorld(0, 0);
+    const c1 = this.screenToWorld(this.width, 0);
+    const c2 = this.screenToWorld(this.width, this.height);
+    const c3 = this.screenToWorld(0, this.height);
+    return {
+      minX: Math.min(c0[0], c1[0], c2[0], c3[0]),
+      minY: Math.min(c0[1], c1[1], c2[1], c3[1]),
+      maxX: Math.max(c0[0], c1[0], c2[0], c3[0]),
+      maxY: Math.max(c0[1], c1[1], c2[1], c3[1]),
+    };
+  }
+
   getWorldBounds() {
-    let minX = this.cam.x;
-    let minY = this.cam.y;
-    let maxX = this.cam.x + this.width / this.cam.zoom;
-    let maxY = this.cam.y + this.height / this.cam.zoom;
+    const vr = this.getVisibleWorldRect();
+    let minX = vr.minX;
+    let minY = vr.minY;
+    let maxX = vr.maxX;
+    let maxY = vr.maxY;
     if (this.scene) {
       for (const l of this.scene.lights) {
         if (l.x < minX) minX = l.x;
@@ -314,6 +465,11 @@ class PhotonLabApp {
       for (const p of this.scene.prisms) { expand(p.x0, p.y0); expand(p.x1, p.y1); }
       for (const m of this.scene.mirrors) { expand(m.x0, m.y0); expand(m.x1, m.y1); }
       for (const c of this.scene.circles) { expand(c.cx - c.r, c.cy - c.r); expand(c.cx + c.r, c.cy + c.r); }
+      for (const ap of this.scene.apertures || []) { expand(ap.x0, ap.y0); expand(ap.x1, ap.y1); }
+      for (const sh of this.scene.shapes || []) {
+        for (const n of sh.nodes || []) expand(n.x, n.y);
+      }
+      if (this.scene.probe?.enabled) expand(this.scene.probe.x, this.scene.probe.y);
     }
     const pad = Math.max(600, Math.max(this.width, this.height) / Math.max(0.2, this.cam.zoom) * 0.5);
     return { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
@@ -324,31 +480,199 @@ class PhotonLabApp {
     if (Math.abs(z - this.cam.zoom) < 1e-4) return;
     const [wx, wy] = this.screenToWorld(sx, sy);
     this.cam.zoom = z;
-    this.cam.x = wx - sx / z;
-    this.cam.y = wy - sy / z;
+    const rot = this.cam.rot || 0;
+    if (rot === 0) {
+      this.cam.x = wx - sx / z;
+      this.cam.y = wy - sy / z;
+    } else {
+      const hw = this.width * 0.5;
+      const hh = this.height * 0.5;
+      const dx = sx - hw;
+      const dy = sy - hh;
+      const cs = Math.cos(rot);
+      const sn = Math.sin(rot);
+      const wcx = wx - (dx * cs + dy * sn) / z;
+      const wcy = wy - (-dx * sn + dy * cs) / z;
+      this.cam.x = wcx - hw / z;
+      this.cam.y = wcy - hh / z;
+    }
     this.syncZoomUI();
     this.restartTrace();
   }
 
-  resetView() {
+  setRotation(nextRad) {
+    let r = nextRad % (Math.PI * 2);
+    if (r > Math.PI) r -= Math.PI * 2;
+    if (r <= -Math.PI) r += Math.PI * 2;
+    if (Math.abs(r) < 1e-4) r = 0;
+    this.cam.rot = r;
+    this.syncZoomUI();
+    this.restartTrace();
+  }
+
+  rotateBy(deltaDeg) {
+    this.setRotation((this.cam.rot || 0) + (deltaDeg * Math.PI) / 180);
+  }
+
+  resetView({ notify = false } = {}) {
     this.cam.x = 0;
     this.cam.y = 0;
     this.cam.zoom = 1;
+    this.cam.rot = 0;
     this.syncZoomUI();
     this.restartTrace();
+    if (notify) this.showToast('View reset');
+  }
+
+  fitSceneToView() {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    const expand = (x, y, pad = 0) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      if (x - pad < minX) minX = x - pad;
+      if (x + pad > maxX) maxX = x + pad;
+      if (y - pad < minY) minY = y - pad;
+      if (y + pad > maxY) maxY = y + pad;
+    };
+    const s = this.scene;
+    for (const l of s.lights || []) expand(l.x, l.y, Math.max(36, (l.width || 0) * 0.5));
+    for (const seg of s.segments || []) { expand(seg.x0, seg.y0, 12); expand(seg.x1, seg.y1, 12); }
+    for (const ln of s.lenses || []) { expand(ln.x0, ln.y0, 24); expand(ln.x1, ln.y1, 24); }
+    for (const m of s.mirrors || []) { expand(m.x0, m.y0, 24); expand(m.x1, m.y1, 24); }
+    for (const ap of s.apertures || []) { expand(ap.x0, ap.y0, 16); expand(ap.x1, ap.y1, 16); }
+    for (const c of s.circles || []) expand(c.cx, c.cy, (c.r || 20) + 12);
+    for (const p of s.prisms || []) {
+      const verts = prismVertices(p);
+      if (verts) for (const v of verts) expand(v.x, v.y, 14);
+      else { expand(p.x0, p.y0, 14); expand(p.x1, p.y1, 14); }
+    }
+    for (const sh of s.shapes || []) {
+      for (const n of sh.nodes || []) expand(n.x, n.y, 16);
+    }
+    if (s.probe?.enabled) expand(s.probe.x, s.probe.y, 48);
+    if (!Number.isFinite(minX)) { this.resetView({ notify: true }); return; }
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const bw = Math.max(120, maxX - minX);
+    const bh = Math.max(120, maxY - minY);
+    const pad = 0.78;
+    const z = clamp(Math.min((this.width * pad) / bw, (this.height * pad) / bh), MIN_ZOOM, 3.0);
+    this.cam.zoom = z;
+    this.cam.x = cx - (this.width * 0.5) / z;
+    this.cam.y = cy - (this.height * 0.5) / z;
+    this.cam.rot = 0;
+    this.syncZoomUI();
+    this.restartTrace();
+    this.showToast(`Fitted to view (${Math.round(z * 100)}%)`);
   }
 
   syncZoomUI() {
     document.getElementById('zoomResetBtn').textContent = `${Math.round(this.cam.zoom * 100)}%`;
+    const rotBtn = document.getElementById('rotResetBtn');
+    if (rotBtn) {
+      const deg = ((this.cam.rot || 0) * 180) / Math.PI;
+      const label = Math.abs(deg) < 0.05 ? '0°' : `${deg.toFixed(1).replace(/\.0$/, '')}°`;
+      rotBtn.textContent = label;
+    }
   }
 
-  spawnWorker() {
-    const w = new Worker('rayworker.js', { type: 'module' });
+  buildClassicWorkerUrl() {
+    if (this._classicWorkerUrl) return Promise.resolve(this._classicWorkerUrl);
+    if (this._workerFallbackPromise) return this._workerFallbackPromise;
+    this._workerFallbackPromise = (async () => {
+      const [opticsRes, workerRes] = await Promise.all([
+        fetch(this._opticsScriptUrl, { credentials: 'same-origin' }),
+        fetch(this._workerScriptUrl, { credentials: 'same-origin' }),
+      ]);
+      if (!opticsRes.ok || !workerRes.ok) {
+        throw new Error(`HTTP ${opticsRes.status}/${workerRes.status}`);
+      }
+      const opticsSrc = (await opticsRes.text())
+        .replace(/^export\s+(?=(?:const|let|var|function|class)\b)/gm, '');
+      const workerSrc = (await workerRes.text())
+        .replace(/^import\s+\{[\s\S]*?\}\s+from\s+['"]\.\/optics\.js['"];?\s*/m, '');
+      const combined = `'use strict';\n${opticsSrc}\n\n${workerSrc}\n`;
+      const blob = new Blob([combined], { type: 'text/javascript' });
+      this._classicWorkerUrl = URL.createObjectURL(blob);
+      return this._classicWorkerUrl;
+    })();
+    return this._workerFallbackPromise;
+  }
+
+  activateClassicWorkerFallback() {
+    if (this._workerFallbackPromise || this._workerFailed) return;
+    this._useClassicWorker = true;
+    this.buildClassicWorkerUrl()
+      .then(() => {
+        if (this.interactive && this.interactive._dead) this.interactive = null;
+        this.batchWorkers = this.batchWorkers.filter((bw) => !bw._dead);
+        this.sensorPending = false;
+        if (!this.usingGPUTrace()) {
+          const iw = this.ensureInteractiveWorker();
+          if (iw && iw._pending === 0) this.sendFirstTrace();
+        }
+      })
+      .catch((err) => {
+        this._workerFailed = true;
+        this.sensorPending = false;
+        console.error('[Worker Fallback Failed]', err?.message || String(err));
+      });
+  }
+
+  spawnWorker(role = 'batch') {
+    if (this._workerFailed) return null;
+    const isClassic = this._useClassicWorker && !!this._classicWorkerUrl;
+    const w = isClassic
+      ? new Worker(this._classicWorkerUrl)
+      : new Worker(this._workerScriptUrl, { type: 'module' });
+    w._role = role;
     w._pending = 0;
     w._cookie = 0;
-    w.addEventListener('error', (e) => console.error('[Worker Error]', e.message));
+    w._alive = false;
+    w._dead = false;
+    w.addEventListener('error', (e) => {
+      e.preventDefault?.();
+      w._pending = 0;
+      if (role === 'interactive') this.sensorPending = false;
+      const detail =
+        e?.message ||
+        e?.error?.message ||
+        (e?.filename ? `${e.filename}:${e.lineno || 0}` : '') ||
+        '';
+      if (!w._alive && !isClassic) {
+        // Module workers can fail under strict iframe/proxy policies or transient load errors;
+        // switch cleanly to a self-contained classic Blob worker instead of logging "undefined".
+        w._dead = true;
+        try { w.terminate(); } catch { /* ignore */ }
+        if (this.interactive === w) this.interactive = null;
+        this.batchWorkers = this.batchWorkers.filter((bw) => bw !== w);
+        this.activateClassicWorkerFallback();
+        return;
+      }
+      console.error('[Worker Error]', detail || `${isClassic ? 'Classic' : 'Module'} worker failed to run`);
+    });
     w.addEventListener('message', (e) => this.onWorkerMessage(w, e.data));
     return w;
+  }
+
+  ensureInteractiveWorker() {
+    if (this._workerFailed) return null;
+    if (this._useClassicWorker && !this._classicWorkerUrl) return null;
+    if (!this.interactive || this.interactive._dead) {
+      this.interactive = this.spawnWorker('interactive');
+    }
+    return this.interactive;
+  }
+
+  ensureBatchWorkers() {
+    if (this._workerFailed) return [];
+    if (this._useClassicWorker && !this._classicWorkerUrl) return [];
+    this.batchWorkers = this.batchWorkers.filter((bw) => bw && !bw._dead);
+    while (this.batchWorkers.length < this.numBatchWorkers) {
+      const bw = this.spawnWorker('batch');
+      if (!bw) break;
+      this.batchWorkers.push(bw);
+    }
+    return this.batchWorkers;
   }
 
   reachedRayTarget() {
@@ -357,9 +681,11 @@ class PhotonLabApp {
   }
 
   onWorkerMessage(w, msg) {
+    w._alive = true;
     if (msg.job === 'error') {
       console.error('[Worker Job Error]', msg.error, msg.stack);
       w._pending = Math.max(0, w._pending - 1);
+      if (w === this.interactive) this.sensorPending = false;
       return;
     }
     w._pending = Math.max(0, w._pending - 1);
@@ -402,31 +728,36 @@ class PhotonLabApp {
       }
     } else if (msg.job === 'trace') {
       if (msg.cookie === this.latestCookie && !this.usingGPUTrace()) {
-        const transfers = [msg.rgbBuf];
-        for (const item of msg.sensorArr || []) transfers.push(item.buf);
-        this.interactive.postMessage(
-          {
-            job: 'accumulate',
-            cookie: msg.cookie,
-            numRays: msg.numRays,
-            rgbBuf: msg.rgbBuf,
-            sensorArr: msg.sensorArr,
-            width: msg.width,
-            height: msg.height,
-            zoom: msg.zoom,
-          },
-          transfers
-        );
-        this.requestRender();
+        const iw = this.ensureInteractiveWorker();
+        if (iw) {
+          const transfers = [msg.rgbBuf];
+          for (const item of msg.sensorArr || []) transfers.push(item.buf);
+          iw.postMessage(
+            {
+              job: 'accumulate',
+              cookie: msg.cookie,
+              numRays: msg.numRays,
+              rgbBuf: msg.rgbBuf,
+              sensorArr: msg.sensorArr,
+              width: msg.width,
+              height: msg.height,
+              zoom: msg.zoom,
+            },
+            transfers
+          );
+          this.requestRender();
+        }
       }
     }
 
     if (this.usingGPUTrace()) return;
-    if (this.interactive._pending === 0 && this.interactive._cookie < this.latestCookie) {
+    const iw = this.ensureInteractiveWorker();
+    if (!iw) return;
+    if (iw._pending === 0 && iw._cookie < this.latestCookie) {
       this.sendFirstTrace();
-    } else if (this.interactive._pending === 0 && this.needAsyncRender) {
+    } else if (iw._pending === 0 && this.needAsyncRender) {
       this.requestRender();
-    } else if (this.interactive._pending === 0 && !this.paused && !this.reachedRayTarget()) {
+    } else if (iw._pending === 0 && !this.paused && !this.reachedRayTarget()) {
       this.startBatchJobs();
     }
   }
@@ -444,19 +775,22 @@ class PhotonLabApp {
     this.updateInspectorCache();
     this.drawOverlay();
     this.drawSensorPlot();
-    if (!this.usingGPUTrace() && this.interactive._pending === 0) {
-      this.sendFirstTrace();
+    if (!this.usingGPUTrace()) {
+      const iw = this.ensureInteractiveWorker();
+      if (iw && iw._pending === 0) this.sendFirstTrace();
     }
   }
 
   sendFirstTrace() {
     if (this.usingGPUTrace()) return;
+    const iw = this.ensureInteractiveWorker();
+    if (!iw) return;
     const qf = QUALITY_FACTORS[(this.scene.quality || 2) - 1] || 1;
     const continuous = this.scene.continuousSpectrum !== false && (this.scene.bandCount || 1) > 1;
     const bandScale = continuous ? 1 : Math.max(1, Math.sqrt(this.scene.bandCount || 1));
     const numRays = Math.max(160, Math.round((this.speedEstimate / 26 / bandScale) * qf));
-    this.interactive._pending++;
-    this.interactive.postMessage({
+    iw._pending++;
+    iw.postMessage({
       job: 'firstTrace',
       cookie: this.latestCookie,
       width: this.width,
@@ -475,10 +809,12 @@ class PhotonLabApp {
       this.gpuRenderDirty = true;
       return;
     }
-    if (this.interactive._pending === 0) {
-      this.interactive._pending++;
+    const iw = this.ensureInteractiveWorker();
+    if (!iw) return;
+    if (iw._pending === 0) {
+      iw._pending++;
       this.needAsyncRender = false;
-      this.interactive.postMessage({
+      iw.postMessage({
         job: 'render',
         cookie: this.latestCookie,
         scene: this.scene,
@@ -499,7 +835,7 @@ class PhotonLabApp {
     );
     const bounds = this.getWorldBounds();
     const view = { ...this.cam };
-    for (const w of this.batchWorkers) {
+    for (const w of this.ensureBatchWorkers()) {
       if (w._pending > 0) continue;
       w._pending++;
       w.postMessage({
@@ -552,7 +888,37 @@ class PhotonLabApp {
       prisms: (s.prisms || []).map((o) => ({ ...o, id: o.id || nextId('prism'), color: o.color || [1, 1, 1] })),
       mirrors: (s.mirrors || []).map((o) => ({ ...o, id: o.id || nextId('mirror'), color: o.color || [1, 1, 1] })),
       circles: (s.circles || []).map((o) => ({ ...o, id: o.id || nextId('circle'), color: o.color || [1, 1, 1] })),
+      apertures: (s.apertures || []).map((o) => ({
+        ...o,
+        id: o.id || nextId('ap'),
+        slits: clamp(Math.round(o.slits ?? 2), 1, 12),
+        slitWidth: clamp(o.slitWidth ?? 18, 2, 160),
+        slitSpacing: clamp(o.slitSpacing ?? 48, 4, 400),
+        color: o.color || [1, 1, 1],
+      })),
+      shapes: (s.shapes || []).map((o) => ({
+        ...o,
+        id: o.id || nextId('shape'),
+        closed: !!o.closed,
+        ior: clamp(o.ior ?? 1.517, 1.0, 2.5),
+        diffuse: o.diffuse ?? 0,
+        reflective: o.reflective ?? 0,
+        transmissive: o.transmissive ?? 1,
+        color: o.color || [1, 1, 1],
+        nodes: Array.isArray(o.nodes) ? o.nodes.map((n) => ({
+          x: n.x ?? 0, y: n.y ?? 0, ix: n.ix ?? 0, iy: n.iy ?? 0, ox: n.ox ?? 0, oy: n.oy ?? 0,
+        })) : [],
+      })),
+      probe: s.probe && s.probe.enabled ? {
+        enabled: true,
+        x: s.probe.x ?? 0,
+        y: s.probe.y ?? 0,
+        angle: s.probe.angle ?? 0,
+        lambda: clamp(s.probe.lambda ?? 550, 400, 700),
+      } : null,
       exposure: clamp(s.exposure ?? 0.62, 0, 1),
+      bgIor: clamp(s.bgIor ?? 1.0, 1.0, 2.5),
+      bgDispersion: clamp(s.bgDispersion ?? 0.0, 0.0, 2.0),
       bandCount: clamp(Math.round(s.bandCount ?? 10), 1, 12),
       continuousSpectrum: s.continuousSpectrum !== undefined ? !!s.continuousSpectrum : true,
       dispersionStrength: clamp(s.dispersionStrength ?? 0.9, 0, 2),
@@ -576,6 +942,7 @@ class PhotonLabApp {
 
   findObject(ref) {
     if (!ref) return null;
+    if (ref.kind === 'probe') return this.scene.probe?.enabled ? this.scene.probe : null;
     const map = {
       light: this.scene.lights,
       segment: this.scene.segments,
@@ -583,6 +950,8 @@ class PhotonLabApp {
       prism: this.scene.prisms,
       mirror: this.scene.mirrors,
       circle: this.scene.circles,
+      aperture: this.scene.apertures,
+      shape: this.scene.shapes,
     };
     return (map[ref.kind] || []).find((o) => o.id === ref.id) || null;
   }
@@ -611,7 +980,7 @@ class PhotonLabApp {
   }
 
   undo() {
-    if (!this.undoStack.length) return;
+    if (!this.undoStack.length) { this.showToast('Nothing to undo'); return; }
     this.redoStack.push(structuredClone(this.scene));
     this.scene = this.undoStack.pop();
     if (!this.getSelectedObject()) this.selected = null;
@@ -620,10 +989,11 @@ class PhotonLabApp {
     this.syncAllControls();
     this.updateHash();
     this.restartTrace();
+    this.showToast('Undid last change');
   }
 
   redo() {
-    if (!this.redoStack.length) return;
+    if (!this.redoStack.length) { this.showToast('Nothing to redo'); return; }
     this.undoStack.push(structuredClone(this.scene));
     this.scene = this.redoStack.pop();
     if (!this.getSelectedObject()) this.selected = null;
@@ -632,6 +1002,7 @@ class PhotonLabApp {
     this.syncAllControls();
     this.updateHash();
     this.restartTrace();
+    this.showToast('Redid change');
   }
 
   updateHash() {
@@ -670,21 +1041,60 @@ class PhotonLabApp {
     requestAnimationFrame(() => this.resize(true));
   }
 
-  setTool(t) {
+  setPanelMode(mode, { openSidebar = true, syncTool = true } = {}) {
+    this.panelMode = mode;
+    if (openSidebar) this.toggleSidebar(true);
+    if (syncTool) {
+      if (mode === 'select' && this.tool !== 'select') {
+        this.setTool('select', { skipModeSwitch: true });
+      } else if (mode === 'draw' && (this.tool === 'select' || this.tool === 'light' || this.tool === 'laser')) {
+        this.setTool(this.lastDrawTool || 'segment', { skipModeSwitch: true });
+      }
+    }
+    this.syncModeTabs();
+    this.syncContextPanel();
+  }
+
+  syncModeTabs() {
+    document.querySelectorAll('.mode-btn').forEach((btn) => {
+      const active = btn.dataset.mode === this.panelMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+  }
+
+  setTool(t, { skipModeSwitch = false } = {}) {
+    if (this.tool === 'shape' && t !== 'shape' && this.penDraft) {
+      this.penDraft = null;
+    }
     this.tool = t;
-    document.querySelectorAll('#toolGrid .tool-btn').forEach((b) => {
+    const isDrawTool =
+      t === 'segment' || t === 'lens' || t === 'plano' || t === 'prism' ||
+      t === 'mirror' || t === 'circle' || t === 'shape' || t === 'grating' ||
+      t === 'aperture' || t === 'sensor';
+    if (isDrawTool) this.lastDrawTool = t;
+    if (!skipModeSwitch) {
+      if (t === 'select') this.panelMode = 'select';
+      else if (t === 'light' || t === 'laser') this.panelMode = 'lights';
+      else if (isDrawTool) this.panelMode = 'draw';
+      this.syncModeTabs();
+    }
+    document.querySelectorAll('[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === t);
     });
     const hints = {
-      select: 'Select: click/box-select · drag focus ♦, rot ●, width/spread · Wheel zooms · R-drag pans',
-      segment: 'Line: drag wall/mirror/filter · Shift snaps 15° · R-drag pans',
+      select: 'Select: click/box-select · drag handles, Bezier nodes & laser · Wheel zooms · R-drag pans',
+      segment: 'Line: drag wall/mirror/filter · Shift snaps 5° · R-drag pans',
       lens: 'Bi-Lens: drag aperture · drag focus ♦ to bend curvature · R-drag pans',
       plano: 'Plano Lens: drag aperture · R flips flat/curved face · R-drag pans',
       prism: 'Prism: drag base edge to place equilateral glass prism',
       mirror: 'Parabolic Mirror: drag aperture · drag focus ♦ for focal length',
       circle: 'Circle: drag outward from center to place glass bubble',
-      grating: 'Grating: drag diffraction grating · set Lines/mm in Materials',
+      grating: 'Grating: drag diffraction grating · tune Lines/mm in Draw',
       sensor: 'Sensor Screen: drag to place & plot live RGB spectrum graph',
+      aperture: 'Aperture: drag multi-slit blocker · tune Slits/Width/Spacing in Draw',
+      shape: 'Pen: click corner · drag Bezier curve · click start node to close · Enter finish · Backspace undo · Esc cancel',
+      laser: 'Laser Probe: drag to place & aim precision ray · Shift snaps 5°',
       light: 'Light: click anywhere to place a light source (point/spot/beam)',
     };
     this.hintEl.textContent = hints[t] || '';
@@ -703,11 +1113,14 @@ class PhotonLabApp {
     presetSel.innerHTML = PRESET_LIST.map((p) => `<option value="${p.id}">${p.label}</option>`).join('');
     presetSel.addEventListener('change', () => {
       this.checkpoint();
-      this.cam = { x: 0, y: 0, zoom: 1 };
+      this.cam = { x: 0, y: 0, zoom: 1, rot: 0 };
       this.syncZoomUI();
+      this.penDraft = null;
       this.scene = this.normalizeScene(buildPreset(presetSel.value, this.width, this.height));
       this.selected = null;
       this.multiSelected = [];
+      this.probeCache = null;
+      this.tooltip.style.display = 'none';
       this.selectFirstLight();
       this.syncAllControls();
       this.updateHash();
@@ -718,18 +1131,26 @@ class PhotonLabApp {
     document.getElementById('redoBtn').addEventListener('click', () => this.redo());
     document.getElementById('clearBtn').addEventListener('click', () => {
       this.checkpoint();
+      this.penDraft = null;
       this.scene.segments = [];
       this.scene.lenses = [];
       this.scene.prisms = [];
       this.scene.mirrors = [];
       this.scene.circles = [];
+      this.scene.apertures = [];
+      this.scene.shapes = [];
+      this.scene.probe = null;
+      this.probeCache = null;
+      this.tooltip.style.display = 'none';
       this.scene.lights = [this.normalizeLight({ type: 'point' })];
       this.selected = null;
       this.multiSelected = [];
       this.selectFirstLight();
+      document.getElementById('presetSelect').value = 'blank';
       this.syncAllControls();
       this.updateHash();
       this.restartTrace();
+      this.showToast('Scene cleared');
     });
 
     document.getElementById('workerBadge').addEventListener('click', () => this.toggleRenderer());
@@ -740,14 +1161,24 @@ class PhotonLabApp {
       exportMenu.classList.remove('open');
       exportMenuBtn.setAttribute('aria-expanded', 'false');
     };
+    const positionExportMenu = () => {
+      const r = exportMenuBtn.getBoundingClientRect();
+      const menuW = 212;
+      const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, r.left));
+      exportMenu.style.top = `${r.bottom + 5}px`;
+      exportMenu.style.left = `${left}px`;
+    };
     exportMenuBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const willOpen = !exportMenu.classList.contains('open');
+      if (willOpen) positionExportMenu();
       const hasSensor = !!this.scene?.segments?.some((s) => s.sensor);
       document.getElementById('expCsvBtn').disabled = !hasSensor;
       exportMenu.classList.toggle('open', willOpen);
       exportMenuBtn.setAttribute('aria-expanded', String(willOpen));
     });
+    window.addEventListener('resize', closeExportMenu);
+    document.querySelector('.tb-scroll')?.addEventListener('scroll', closeExportMenu);
     document.addEventListener('click', (e) => {
       if (!exportMenu.contains(e.target) && e.target !== exportMenuBtn) closeExportMenu();
     });
@@ -763,32 +1194,46 @@ class PhotonLabApp {
       btn.innerHTML = ok ? '<span>Copied link!</span><kbd>OK</kbd>' : '<span>Hash updated</span><kbd>URL</kbd>';
       setTimeout(() => { btn.innerHTML = orig; closeExportMenu(); }, 700);
     });
+    const importSceneText = (text) => {
+      try {
+        const parsed = JSON.parse(text);
+        this.checkpoint();
+        this.cam = { x: 0, y: 0, zoom: 1, rot: 0 };
+        this.syncZoomUI();
+        this.scene = this.normalizeScene(parsed.scene || parsed);
+        this.selected = null;
+        this.multiSelected = [];
+        this.probeCache = null;
+        this.tooltip.style.display = 'none';
+        this.selectFirstLight();
+        this.syncAllControls();
+        this.updateHash();
+        this.restartTrace();
+        this.showToast('Imported scene');
+      } catch (err) {
+        console.error('Failed to import scene JSON:', err);
+        this.showToast('Invalid scene JSON');
+      }
+    };
+    this._importSceneText = importSceneText;
     const fileInput = document.getElementById('importJsonInput');
     document.getElementById('importJsonBtn').addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
       if (!file) return;
-      try {
-        const parsed = JSON.parse(await file.text());
-        this.checkpoint();
-        this.cam = { x: 0, y: 0, zoom: 1 };
-        this.syncZoomUI();
-        this.scene = this.normalizeScene(parsed.scene || parsed);
-        this.selected = null;
-        this.multiSelected = [];
-        this.selectFirstLight();
-        this.syncAllControls();
-        this.updateHash();
-        this.restartTrace();
-      } catch (err) {
-        console.error('Failed to import scene JSON:', err);
-      }
+      importSceneText(await file.text());
       fileInput.value = '';
     });
 
-    document.querySelectorAll('#toolGrid .tool-btn').forEach((btn) => {
+    document.querySelectorAll('[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => this.setTool(btn.dataset.tool));
     });
+    document.querySelectorAll('.mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => this.setPanelMode(btn.dataset.mode));
+    });
+    document.getElementById('jumpDrawBtn')?.addEventListener('click', () => this.setPanelMode('draw'));
+    document.getElementById('jumpLightsBtn')?.addEventListener('click', () => this.setPanelMode('lights'));
+    document.getElementById('jumpDisplayBtn')?.addEventListener('click', () => this.setPanelMode('display'));
     document.getElementById('flipBtn').addEventListener('click', () => this.flipSelected());
     document.getElementById('duplicateBtn').addEventListener('click', () => this.duplicateSelected());
     document.getElementById('deleteBtn').addEventListener('click', () => this.deleteSelected());
@@ -797,6 +1242,7 @@ class PhotonLabApp {
       if (!obj || this.selected?.kind !== 'segment') return;
       this.checkpoint();
       obj.sensor = e.target.checked;
+      this.syncSelectionUI();
       this.updateHash();
       this.restartTrace();
     });
@@ -818,6 +1264,22 @@ class PhotonLabApp {
         this.updateHash();
         this.restartTrace();
       });
+    });
+
+    const bgMatSelect = document.getElementById('bgMaterialSelect');
+    bgMatSelect.innerHTML =
+      MATERIAL_PRESETS.map(
+        (p) => `<option value="${p.id}">${p.label} (${p.ior.toFixed(3)})</option>`
+      ).join('') + '<option value="custom">Custom</option>';
+    bgMatSelect.addEventListener('change', (e) => {
+      const preset = MATERIAL_PRESETS.find((p) => p.id === e.target.value);
+      if (!preset) return;
+      this.checkpoint();
+      this.scene.bgIor = preset.ior;
+      this.scene.bgDispersion = preset.dispersion;
+      this.syncBgControls();
+      this.updateHash();
+      this.restartTrace();
     });
 
     // Lights controls
@@ -860,7 +1322,13 @@ class PhotonLabApp {
       const rgb = hexToRgb(hex);
       const l = this.getSelectedLight();
       if (!rgb || !l) return;
-      this.checkpoint();
+      const now = performance.now();
+      const targetKey = `light:${l.id}`;
+      if (this._lastColorTarget !== targetKey || now - (this._lastColorChk || 0) > 500) {
+        this.checkpoint();
+        this._lastColorTarget = targetKey;
+      }
+      this._lastColorChk = now;
       l.color = rgb;
       this.syncLightControls();
       this.updateHash();
@@ -868,6 +1336,9 @@ class PhotonLabApp {
     };
     document.getElementById('lightColorPicker').addEventListener('input', (e) => syncLightColor(e.target.value));
     document.getElementById('lightColorInput').addEventListener('change', (e) => syncLightColor(e.target.value));
+    document.querySelectorAll('#lightSwatches .swatch-btn').forEach((btn) => {
+      btn.addEventListener('click', () => syncLightColor(btn.dataset.hex));
+    });
 
     this.sliders = {
       lightIntensity: new BarSlider(document.getElementById('lightIntensitySlider'), {
@@ -954,6 +1425,59 @@ class PhotonLabApp {
         onChange: (v) => { this.scene.dispersionStrength = v; this.restartTrace(); },
         onEnd: () => this.updateHash(),
       }),
+      apSlits: new BarSlider(document.getElementById('apSlitsSlider'), {
+        min: 1, max: 12, step: 1, value: 2, format: (v) => `${Math.round(v)}`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => {
+          this.brush.slits = Math.round(v);
+          const obj = this.getSelectedObject();
+          if (obj && this.selected?.kind === 'aperture') { obj.slits = this.brush.slits; this.restartTrace(); }
+        },
+        onEnd: () => this.updateHash(),
+      }),
+      apWidth: new BarSlider(document.getElementById('apWidthSlider'), {
+        min: 2, max: 120, step: 1, value: 18, format: (v) => `${Math.round(v)}px`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => {
+          this.brush.slitWidth = v;
+          const obj = this.getSelectedObject();
+          if (obj && this.selected?.kind === 'aperture') { obj.slitWidth = v; this.restartTrace(); }
+        },
+        onEnd: () => this.updateHash(),
+      }),
+      apSpacing: new BarSlider(document.getElementById('apSpacingSlider'), {
+        min: 8, max: 240, step: 2, value: 48, format: (v) => `${Math.round(v)}px`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => {
+          this.brush.slitSpacing = v;
+          const obj = this.getSelectedObject();
+          if (obj && this.selected?.kind === 'aperture') { obj.slitSpacing = v; this.restartTrace(); }
+        },
+        onEnd: () => this.updateHash(),
+      }),
+      probeLambda: new BarSlider(document.getElementById('probeLambdaSlider'), {
+        min: 400, max: 700, step: 2, value: 550, format: (v) => `${Math.round(v)}nm`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => {
+          this.brush.probeLambda = Math.round(v);
+          if (this.scene.probe?.enabled) {
+            this.scene.probe.lambda = this.brush.probeLambda;
+            this.updateInspectorCache();
+            this.drawOverlay();
+          }
+        },
+        onEnd: () => this.updateHash(),
+      }),
+      bgIor: new BarSlider(document.getElementById('bgIorSlider'), {
+        min: 1.0, max: 2.5, step: 0.005, value: 1.0, format: (v) => v.toFixed(3),
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => {
+          this.scene.bgIor = v;
+          this.syncBgMaterialSelect();
+          this.restartTrace();
+        },
+        onEnd: () => this.updateHash(),
+      }),
       exposure: new BarSlider(document.getElementById('exposureSlider'), {
         min: 0, max: 1, step: 0.01, value: 0.62,
         onBegin: () => this.checkpoint(),
@@ -974,15 +1498,33 @@ class PhotonLabApp {
       }),
     };
 
+    document.getElementById('clearProbeBtn').addEventListener('click', () => {
+      if (!this.scene.probe) return;
+      this.checkpoint();
+      this.scene.probe = null;
+      this.probeCache = null;
+      this.tooltip.style.display = 'none';
+      this.syncSelectionUI();
+      this.updateHash();
+      this.drawOverlay();
+    });
+
     const syncMatColor = (hex) => {
       const rgb = hexToRgb(hex);
       if (!rgb) return;
       this.brush.color = rgb;
       document.getElementById('matColorInput').value = hex;
       document.getElementById('matColorPicker').value = hex;
+      this.syncSwatchHighlight('#matSwatches', hex);
       const obj = this.getSelectedObject();
-      if (obj && this.selected?.kind !== 'light') {
-        this.checkpoint();
+      if (obj && this.selected?.kind !== 'light' && this.selected?.kind !== 'probe') {
+        const now = performance.now();
+        const targetKey = `mat:${this.selected.kind}:${this.selected.id}`;
+        if (this._lastColorTarget !== targetKey || now - (this._lastColorChk || 0) > 500) {
+          this.checkpoint();
+          this._lastColorTarget = targetKey;
+        }
+        this._lastColorChk = now;
         obj.color = rgb;
         this.updateHash();
         this.restartTrace();
@@ -990,6 +1532,41 @@ class PhotonLabApp {
     };
     document.getElementById('matColorPicker').addEventListener('input', (e) => syncMatColor(e.target.value));
     document.getElementById('matColorInput').addEventListener('change', (e) => syncMatColor(e.target.value));
+    document.querySelectorAll('#matSwatches .swatch-btn').forEach((btn) => {
+      btn.addEventListener('click', () => syncMatColor(btn.dataset.hex));
+    });
+
+    // Quick 1-click surface presets (Glass / Mirror / Matte / Block)
+    const surfPresets = {
+      glass: { diffuse: 0, reflective: 0, transmissive: 1, label: 'Glass' },
+      mirror: { diffuse: 0, reflective: 1, transmissive: 0, label: 'Mirror' },
+      matte: { diffuse: 1, reflective: 0, transmissive: 0, label: 'Matte' },
+      block: { diffuse: 0, reflective: 0, transmissive: 0, label: 'Blocker' },
+    };
+    document.querySelectorAll('#surfacePresetGrid [data-surf]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sp = surfPresets[btn.dataset.surf];
+        if (!sp) return;
+        this.checkpoint();
+        this.brush.diffuse = sp.diffuse;
+        this.brush.reflective = sp.reflective;
+        this.brush.transmissive = sp.transmissive;
+        this.sliders.diffuse?.setValue(sp.diffuse);
+        this.sliders.reflective?.setValue(sp.reflective);
+        this.sliders.transmissive?.setValue(sp.transmissive);
+        const obj = this.getSelectedObject();
+        if (obj && this.selected?.kind !== 'light' && this.selected?.kind !== 'probe') {
+          obj.diffuse = sp.diffuse;
+          obj.reflective = sp.reflective;
+          obj.transmissive = sp.transmissive;
+          this.syncSelectionUI();
+          this.updateHash();
+          this.restartTrace();
+        }
+        this.syncSurfacePresetUI();
+        this.showToast(`Surface: ${sp.label}`);
+      });
+    });
 
     document.getElementById('continuousSpectrumBtn').addEventListener('click', () => {
       this.checkpoint();
@@ -1031,10 +1608,17 @@ class PhotonLabApp {
     document.getElementById('toggleRayInspector').addEventListener('change', (e) => setInspector(e.target.checked));
     document.getElementById('inspectorHudBtn').addEventListener('click', () => setInspector(!this.settings.showRayInspector));
 
-    // Zoom HUD buttons
+    // Zoom & rotate HUD buttons
     document.getElementById('zoomInBtn').addEventListener('click', () => this.zoomAt(this.width * 0.5, this.height * 0.5, this.cam.zoom * 1.25));
     document.getElementById('zoomOutBtn').addEventListener('click', () => this.zoomAt(this.width * 0.5, this.height * 0.5, this.cam.zoom / 1.25));
-    document.getElementById('zoomResetBtn').addEventListener('click', () => this.resetView());
+    document.getElementById('zoomResetBtn').addEventListener('click', (e) => {
+      if (e.shiftKey) this.fitSceneToView();
+      else this.resetView({ notify: true });
+    });
+    document.getElementById('fitHudBtn').addEventListener('click', () => this.fitSceneToView());
+    document.getElementById('rotCCWBtn').addEventListener('click', (e) => this.rotateBy(e.shiftKey ? -5 : -15));
+    document.getElementById('rotCWBtn').addEventListener('click', (e) => this.rotateBy(e.shiftKey ? 5 : 15));
+    document.getElementById('rotResetBtn').addEventListener('click', () => this.setRotation(0));
     document.getElementById('pauseHudBtn').addEventListener('click', () => this.togglePause());
 
     document.getElementById('toggleOutlines').addEventListener('change', (e) => {
@@ -1101,12 +1685,60 @@ class PhotonLabApp {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     this.canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     this.canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    this.canvas.addEventListener('dblclick', (e) => {
+      if (this.penDraft && this.penDraft.nodes.length > 0) return;
+      const [wx, wy] = this.rawWorldXY(e);
+      const hit = this.hitTest(wx, wy);
+      if (hit) {
+        this.selected = { kind: hit.kind, id: hit.id };
+        if (hit.kind === 'light') this.selectedLightId = hit.id;
+        this.multiSelected = [];
+        this.setTool('select');
+        this.syncLightControls();
+        this.syncSelectionUI();
+        this.drawOverlay();
+      }
+    });
     this.canvas.addEventListener('pointerleave', () => {
       if (this.hoverLightId) { this.hoverLightId = null; this.drawOverlay(); }
       this.tooltip.style.display = 'none';
+      this.coordsEl?.classList.remove('visible');
     });
     window.addEventListener('pointermove', (e) => this.onPointerMove(e));
-    window.addEventListener('pointerup', () => this.onPointerUp());
+    window.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    document.addEventListener('click', (e) => {
+      if (this.ctxMenuEl?.classList.contains('open') && !this.ctxMenuEl.contains(e.target)) {
+        this.closeCanvasContextMenu();
+      }
+    });
+    window.addEventListener('resize', () => this.closeCanvasContextMenu());
+
+    // Drag-and-drop JSON scene import on workspace
+    const ws = document.getElementById('workspace');
+    let dragDepth = 0;
+    ws.addEventListener('dragenter', (e) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      dragDepth++;
+      this.dropOverlayEl?.classList.add('active');
+    });
+    ws.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    ws.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) this.dropOverlayEl?.classList.remove('active');
+    });
+    ws.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      this.dropOverlayEl?.classList.remove('active');
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      this._importSceneText?.(await file.text());
+    });
 
     window.addEventListener('keydown', (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
@@ -1114,11 +1746,33 @@ class PhotonLabApp {
       if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return; }
       if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); this.redo(); return; }
       if ((e.ctrlKey || e.metaKey) && k === 'd') { e.preventDefault(); this.duplicateSelected(); return; }
-      if (k === '0') { e.preventDefault(); this.resetView(); return; }
+      if (k === '0') { e.preventDefault(); if (e.shiftKey) this.fitSceneToView(); else this.resetView({ notify: true }); return; }
+      if (e.key === '[') { e.preventDefault(); this.rotateBy(e.shiftKey ? -5 : -15); return; }
+      if (e.key === ']') { e.preventDefault(); this.rotateBy(e.shiftKey ? 5 : 15); return; }
       if (k === '+' || k === '=') { this.zoomAt(this.width * 0.5, this.height * 0.5, this.cam.zoom * 1.2); return; }
       if (k === '-') { this.zoomAt(this.width * 0.5, this.height * 0.5, this.cam.zoom / 1.2); return; }
       if (k === ' ') { e.preventDefault(); this.togglePause(); return; }
       if (k === 'r' && this.selected) { e.preventDefault(); this.flipSelected(); return; }
+      if (this.penDraft) {
+        if (k === 'enter') {
+          e.preventDefault();
+          this.finishPenShape(this.penDraft.nodes.length >= 3);
+          return;
+        }
+        if (k === 'backspace') {
+          e.preventDefault();
+          this.penDraft.nodes.pop();
+          if (!this.penDraft.nodes.length) this.penDraft = null;
+          this.drawOverlay();
+          return;
+        }
+        if (k === 'escape') {
+          e.preventDefault();
+          this.penDraft = null;
+          this.drawOverlay();
+          return;
+        }
+      }
       if (k === 'delete' || k === 'backspace') {
         if (this.selected || this.multiSelected.length) { e.preventDefault(); this.deleteSelected(); }
         return;
@@ -1134,7 +1788,10 @@ class PhotonLabApp {
         return;
       }
       if (k === 'escape') { helpModal.classList.remove('open'); this.clearSelection(); return; }
-      const toolMap = { v: 'select', w: 'segment', l: 'lens', b: 'plano', p: 'prism', m: 'mirror', o: 'circle', g: 'grating', d: 'sensor', s: 'light' };
+      const toolMap = {
+        v: 'select', w: 'segment', l: 'lens', b: 'plano', p: 'prism', m: 'mirror',
+        o: 'circle', g: 'grating', d: 'sensor', t: 'aperture', n: 'shape', k: 'laser', s: 'light',
+      };
       if (toolMap[k]) { this.setTool(toolMap[k]); return; }
       if (k === 'i') { setInspector(!this.settings.showRayInspector); return; }
       if (k === 'h') { helpModal.classList.toggle('open'); return; }
@@ -1159,6 +1816,11 @@ class PhotonLabApp {
 
   onWheel(e) {
     e.preventDefault();
+    if (e.shiftKey) {
+      const delta = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+      this.rotateBy(delta > 0 ? 5 : -5);
+      return;
+    }
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -1170,11 +1832,16 @@ class PhotonLabApp {
   togglePause() {
     this.paused = !this.paused;
     const btn = document.getElementById('pauseHudBtn');
-    btn.textContent = this.paused ? '▶' : '⏸';
+    btn.innerHTML = this.paused
+      ? '<svg viewBox="0 0 16 16"><path d="M5 3l8 5-8 5V3z" fill="currentColor" stroke="none"/></svg>'
+      : '<svg viewBox="0 0 16 16"><rect x="4" y="3" width="2.8" height="10" rx="0.6" fill="currentColor" stroke="none"/><rect x="9.2" y="3" width="2.8" height="10" rx="0.6" fill="currentColor" stroke="none"/></svg>';
     btn.classList.toggle('active', this.paused);
-    if (!this.paused && !this.reachedRayTarget() && this.interactive._pending === 0) {
-      this.startBatchJobs();
+    btn.title = this.paused ? 'Resume tracing (Space)' : 'Pause tracing (Space)';
+    if (!this.usingGPUTrace() && !this.paused && !this.reachedRayTarget()) {
+      const iw = this.ensureInteractiveWorker();
+      if (iw && iw._pending === 0) this.startBatchJobs();
     }
+    this.showToast(this.paused ? 'Tracing paused' : 'Tracing resumed', 1200);
   }
 
   makeMaterialSlider(id, key) {
@@ -1193,28 +1860,53 @@ class PhotonLabApp {
           }
         }
         const obj = this.getSelectedObject();
-        if (obj && this.selected?.kind !== 'light') {
+        if (obj && this.selected?.kind !== 'light' && this.selected?.kind !== 'probe') {
           obj.diffuse = this.brush.diffuse;
           obj.reflective = this.brush.reflective;
           obj.transmissive = this.brush.transmissive;
           this.restartTrace();
         }
+        this.syncSurfacePresetUI();
       },
-      onEnd: () => this.updateHash(),
+      onEnd: () => { this.syncSelectionUI(); this.updateHash(); },
     });
   }
 
-  toggleSidebar() {
+  toggleSidebar(forceOpen = null) {
     const app = document.getElementById('app');
-    const collapsed = app.classList.toggle('sidebar-collapsed');
+    const panel = document.getElementById('leftColumn');
+    const currentlyCollapsed = app.classList.contains('sidebar-collapsed');
+    const shouldCollapse = forceOpen === null ? !currentlyCollapsed : !forceOpen;
+    if (shouldCollapse === currentlyCollapsed) return;
+
+    this._sidebarAnimating = true;
+    if (this._sidebarTimer) clearTimeout(this._sidebarTimer);
+    if (this._sidebarEndHandler) {
+      panel.removeEventListener('transitionend', this._sidebarEndHandler);
+    }
+
+    const finish = () => {
+      if (this._sidebarTimer) { clearTimeout(this._sidebarTimer); this._sidebarTimer = null; }
+      if (this._sidebarEndHandler) {
+        panel.removeEventListener('transitionend', this._sidebarEndHandler);
+        this._sidebarEndHandler = null;
+      }
+      this._sidebarAnimating = false;
+      this.resize(true);
+    };
+
+    this._sidebarEndHandler = (e) => {
+      if (e.target === panel && (e.propertyName === 'width' || e.propertyName === 'height' || e.propertyName === 'flex-basis')) {
+        finish();
+      }
+    };
+    panel.addEventListener('transitionend', this._sidebarEndHandler);
+    this._sidebarTimer = setTimeout(finish, 320);
+
+    app.classList.toggle('sidebar-collapsed', shouldCollapse);
     const btn = document.getElementById('toggleSidebarBtn');
-    btn.textContent = collapsed ? '◨' : '◧';
-    btn.title = collapsed ? 'Show side panel (F)' : 'Hide side panel (F)';
-    btn.classList.toggle('active', collapsed);
-    // Resize smoothly as the transition runs and completes
-    const sync = () => this.resize(true);
-    requestAnimationFrame(sync);
-    setTimeout(sync, 180);
+    btn.title = shouldCollapse ? 'Show sidebar panel (F)' : 'Hide sidebar panel (F)';
+    btn.classList.toggle('active', shouldCollapse);
   }
 
   downloadBlob(blob, filename) {
@@ -1226,16 +1918,19 @@ class PhotonLabApp {
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+    this.showToast(`Exported ${filename}`);
   }
 
   exportPNG(scale = 1) {
     const incOverlay = document.getElementById('expOverlaysChk')?.checked;
+    const filename = scale > 1 ? `photon-lab-${scale}x.png` : 'photon-lab.png';
     const a = document.createElement('a');
-    a.download = scale > 1 ? `photon-lab-${scale}x.png` : 'photon-lab.png';
+    a.download = filename;
     a.href = this.display.toDataURL(incOverlay ? this.overlay : null, scale);
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    this.showToast(`Exported ${filename}`);
   }
 
   exportJSON() {
@@ -1245,10 +1940,11 @@ class PhotonLabApp {
 
   exportSensorCSV() {
     const sensors = this.scene?.segments?.filter((s) => s.sensor) || [];
-    if (!sensors.length || !this.lastSensorData) return;
+    if (!sensors.length) { this.showToast('No sensor screen in scene'); return; }
+    if (!this.lastSensorData) { this.showToast('Sensor spectrum not ready yet'); return; }
     const target = (this.selected?.kind === 'segment' && sensors.find((s) => s.id === this.selected.id)) || sensors[0];
     const data = this.lastSensorData[target.id];
-    if (!data || !data.length) return;
+    if (!data || !data.length) { this.showToast('No sensor hits recorded yet'); return; }
     const bins = data.length / 3;
     const rows = ['position_pct,red,green,blue,luminance'];
     for (let i = 0; i < bins; i++) {
@@ -1274,9 +1970,8 @@ class PhotonLabApp {
   exportSVG() {
     const W = this.width;
     const H = this.height;
-    const z = this.cam.zoom;
-    const tx = (x) => ((x - this.cam.x) * z).toFixed(2);
-    const ty = (y) => ((y - this.cam.y) * z).toFixed(2);
+    const tx = (x, y) => this.worldToScreen(x, y)[0].toFixed(2);
+    const ty = (x, y) => this.worldToScreen(x, y)[1].toFixed(2);
     const incOverlays = document.getElementById('expOverlaysChk')?.checked;
     const parts = [
       `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`,
@@ -1286,16 +1981,17 @@ class PhotonLabApp {
     // Grid
     if (incOverlays && this.settings.showGrid) {
       const step = this.gridStep();
-      const maxWX = this.cam.x + W / z;
-      const maxWY = this.cam.y + H / z;
+      const vr = this.getVisibleWorldRect();
       let gLines = '';
-      for (let wx = Math.floor(this.cam.x / step) * step; wx <= maxWX; wx += step) {
-        const sx = ((wx - this.cam.x) * z).toFixed(1);
-        gLines += `M${sx} 0V${H}`;
+      for (let wx = Math.floor(vr.minX / step) * step; wx <= vr.maxX; wx += step) {
+        const [x0, y0] = this.worldToScreen(wx, vr.minY);
+        const [x1, y1] = this.worldToScreen(wx, vr.maxY);
+        gLines += `M${x0.toFixed(1)} ${y0.toFixed(1)}L${x1.toFixed(1)} ${y1.toFixed(1)}`;
       }
-      for (let wy = Math.floor(this.cam.y / step) * step; wy <= maxWY; wy += step) {
-        const sy = ((wy - this.cam.y) * z).toFixed(1);
-        gLines += `M0 ${sy}H${W}`;
+      for (let wy = Math.floor(vr.minY / step) * step; wy <= vr.maxY; wy += step) {
+        const [x0, y0] = this.worldToScreen(vr.minX, wy);
+        const [x1, y1] = this.worldToScreen(vr.maxX, wy);
+        gLines += `M${x0.toFixed(1)} ${y0.toFixed(1)}L${x1.toFixed(1)} ${y1.toFixed(1)}`;
       }
       parts.push(`<path d="${gLines}" stroke="rgba(255,255,255,0.06)" stroke-width="1" fill="none"/>`);
     }
@@ -1306,7 +2002,7 @@ class PhotonLabApp {
     for (const r of traced.rays) {
       if (!r.pts || r.pts.length < 2) continue;
       const col = rgbToHex(r.color);
-      const pts = r.pts.map((p) => `${tx(p.x)},${ty(p.y)}`).join(' ');
+      const pts = r.pts.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ');
       parts.push(`<polyline points="${pts}" stroke="${col}" stroke-width="1.35" stroke-opacity="0.72"/>`);
     }
     parts.push('</g>');
@@ -1316,23 +2012,46 @@ class PhotonLabApp {
       for (const s of this.scene.segments) {
         const col = s.sensor ? '#55f0c3' : s.grating ? '#82e1ff' : rgbToHex(s.color);
         const dash = s.grating ? ' stroke-dasharray="4 4"' : s.sensor ? ' stroke-dasharray="6 3"' : '';
-        parts.push(`<line x1="${tx(s.x0)}" y1="${ty(s.y0)}" x2="${tx(s.x1)}" y2="${ty(s.y1)}" stroke="${col}" stroke-width="1.8"${dash}/>`);
+        parts.push(`<line x1="${tx(s.x0, s.y0)}" y1="${ty(s.x0, s.y0)}" x2="${tx(s.x1, s.y1)}" y2="${ty(s.x1, s.y1)}" stroke="${col}" stroke-width="1.8"${dash}/>`);
+      }
+      // Multi-slit apertures
+      for (const ap of this.scene.apertures || []) {
+        for (const seg of compileApertureSegments(ap)) {
+          parts.push(`<line x1="${tx(seg.x0, seg.y0)}" y1="${ty(seg.x0, seg.y0)}" x2="${tx(seg.x1, seg.y1)}" y2="${ty(seg.x1, seg.y1)}" stroke="${rgbToHex(ap.color)}" stroke-width="2.2"/>`);
+        }
+      }
+      // Custom Bezier shapes
+      for (const sh of this.scene.shapes || []) {
+        const poly = flattenShapePolyline(sh);
+        if (poly.length < 2) continue;
+        const pts = poly.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ');
+        const oc = this.objectOverlayColors(sh, false);
+        if (sh.closed) {
+          parts.push(`<polygon points="${pts}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
+        } else {
+          parts.push(`<polyline points="${pts}" fill="none" stroke="${rgbToHex(sh.color)}" stroke-width="1.6"/>`);
+        }
       }
       // Parabolic mirrors
       for (const m of this.scene.mirrors) {
         const pts = parabolicMirrorPoints(m, 64);
         if (!pts) continue;
-        parts.push(`<polyline points="${pts.map((p) => `${tx(p.x)},${ty(p.y)}`).join(' ')}" fill="none" stroke="#ffebbf" stroke-width="2"/>`);
+        const col = m.color || [1, 1, 1];
+        const isColored = col[0] < 0.985 || col[1] < 0.985 || col[2] < 0.985;
+        const stroke = isColored ? rgbToHex(col) : '#ffebbf';
+        parts.push(`<polyline points="${pts.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ')}" fill="none" stroke="${stroke}" stroke-width="2"/>`);
       }
       // Prisms
       for (const p of this.scene.prisms) {
         const v = prismVertices(p);
         if (!v) continue;
-        parts.push(`<polygon points="${v.map((pt) => `${tx(pt.x)},${ty(pt.y)}`).join(' ')}" fill="rgba(180,210,255,0.08)" stroke="#dcebff" stroke-width="1.5"/>`);
+        const oc = this.objectOverlayColors(p, false);
+        parts.push(`<polygon points="${v.map((pt) => `${tx(pt.x, pt.y)},${ty(pt.x, pt.y)}`).join(' ')}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
       }
       // Circles
       for (const c of this.scene.circles) {
-        parts.push(`<circle cx="${tx(c.cx)}" cy="${ty(c.cy)}" r="${(c.r * z).toFixed(2)}" fill="rgba(180,220,255,0.06)" stroke="#dcf0ff" stroke-width="1.5"/>`);
+        const oc = this.objectOverlayColors(c, false);
+        parts.push(`<circle cx="${tx(c.cx, c.cy)}" cy="${ty(c.cx, c.cy)}" r="${(c.r * this.cam.zoom).toFixed(2)}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
       }
       // Lenses (sampled exact perimeter polyline)
       for (const l of this.scene.lenses) {
@@ -1344,7 +2063,11 @@ class PhotonLabApp {
         const a = Math.max(L * 0.5, l.r ?? 12);
         const f = l.f ?? 800;
         const tt = Math.min(a, a * Math.min(1, Math.abs(f) / 2500));
-        const toW = (lx, ly) => `${tx(cx + lx * cs - ly * sn)},${ty(cy + lx * sn + ly * cs)}`;
+        const toW = (lx, ly) => {
+          const wx = cx + lx * cs - ly * sn;
+          const wy = cy + lx * sn + ly * cs;
+          return `${tx(wx, wy)},${ty(wx, wy)}`;
+        };
         const poly = [];
         if (tt < 0.5) {
           poly.push(toW(-0.5, -a), toW(0.5, -a), toW(0.5, a), toW(-0.5, a));
@@ -1380,11 +2103,20 @@ class PhotonLabApp {
             poly.push(toW(-rimX, -a));
           }
         }
-        parts.push(`<polygon points="${poly.join(' ')}" fill="rgba(180,215,255,0.08)" stroke="#dcebff" stroke-width="1.5"/>`);
+        const oc = this.objectOverlayColors(l, false);
+        parts.push(`<polygon points="${poly.join(' ')}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
       }
       // Lights
       for (const l of this.scene.lights) {
-        parts.push(`<circle cx="${tx(l.x)}" cy="${ty(l.y)}" r="4.5" fill="${rgbToHex(l.color)}" stroke="#6c8eff" stroke-width="1.5"/>`);
+        parts.push(`<circle cx="${tx(l.x, l.y)}" cy="${ty(l.x, l.y)}" r="4.5" fill="${rgbToHex(l.color)}" stroke="#6c8eff" stroke-width="1.5"/>`);
+      }
+      // Laser probe ray
+      const probeRes = this.scene.probe?.enabled ? traceSingleProbeRay(this.scene, W, H, this.getWorldBounds()) : null;
+      if (probeRes && probeRes.pts.length >= 2) {
+        const pCol = rgbToHex(probeRes.color);
+        const pts = probeRes.pts.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ');
+        parts.push(`<polyline points="${pts}" fill="none" stroke="${pCol}" stroke-width="2" stroke-opacity="0.95"/>`);
+        parts.push(`<circle cx="${tx(this.scene.probe.x, this.scene.probe.y)}" cy="${ty(this.scene.probe.x, this.scene.probe.y)}" r="4" fill="${pCol}" stroke="#ffffff" stroke-width="1.2"/>`);
       }
     }
 
@@ -1398,15 +2130,22 @@ class PhotonLabApp {
     this.sliders.bloom.setValue(this.scene.bloom);
     this.sliders.dispersion.setValue(this.scene.bandCount);
     this.sliders.dispersionStrength.setValue(this.scene.dispersionStrength);
+    this.syncBgControls();
     this.sliders.ior.setValue(this.brush.ior);
     this.sliders.curvature.setValue(this.brush.f);
     this.sliders.diffuse.setValue(this.brush.diffuse);
     this.sliders.reflective.setValue(this.brush.reflective);
     this.sliders.transmissive.setValue(this.brush.transmissive);
     this.sliders.gratingLines.setValue(this.brush.gratingLines);
+    this.sliders.apSlits?.setValue(this.brush.slits);
+    this.sliders.apWidth?.setValue(this.brush.slitWidth);
+    this.sliders.apSpacing?.setValue(this.brush.slitSpacing);
+    this.sliders.probeLambda?.setValue(this.scene.probe?.lambda ?? this.brush.probeLambda);
     const hex = rgbToHex(this.brush.color);
     document.getElementById('matColorInput').value = hex;
     document.getElementById('matColorPicker').value = hex;
+    this.syncSwatchHighlight('#matSwatches', hex);
+    this.syncSurfacePresetUI();
     document.getElementById('toneMapSelect').value = this.scene.toneMap;
     document.getElementById('maxRaysSelect').value = String(this.scene.maxRays || 0);
     document.getElementById('continuousSpectrumBtn').classList.toggle('active', this.scene.continuousSpectrum !== false);
@@ -1416,6 +2155,51 @@ class PhotonLabApp {
     this.syncLightControls();
     this.syncSelectionUI();
     this.updateStats();
+  }
+
+  syncSwatchHighlight(containerSel, hex) {
+    const target = (hex || '').toLowerCase();
+    document.querySelectorAll(`${containerSel} .swatch-btn`).forEach((btn) => {
+      btn.classList.toggle('active', (btn.dataset.hex || '').toLowerCase() === target);
+    });
+  }
+
+  syncSurfacePresetUI() {
+    const d = this.brush.diffuse ?? 0;
+    const r = this.brush.reflective ?? 0;
+    const t = this.brush.transmissive ?? 1;
+    let active = null;
+    if (d < 0.02 && r < 0.02 && t > 0.98) active = 'glass';
+    else if (d < 0.02 && r > 0.98 && t < 0.02) active = 'mirror';
+    else if (d > 0.98 && r < 0.02 && t < 0.02) active = 'matte';
+    else if (d < 0.02 && r < 0.02 && t < 0.02) active = 'block';
+    document.querySelectorAll('#surfacePresetGrid [data-surf]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.surf === active);
+    });
+  }
+
+  describeSurface(obj) {
+    if (!obj) return 'glass';
+    const d = obj.diffuse ?? 0;
+    const r = obj.reflective ?? 0;
+    const t = obj.transmissive ?? 1;
+    if (d < 0.02 && r < 0.02 && t < 0.02) return 'blocker';
+    if (r >= d && r >= t && r > 0.25) return 'mirror';
+    if (d >= r && d >= t && d > 0.25) return 'matte';
+    return 'glass';
+  }
+
+  syncBgMaterialSelect() {
+    const sel = document.getElementById('bgMaterialSelect');
+    if (!sel) return;
+    const ior = this.scene.bgIor ?? 1.0;
+    const match = MATERIAL_PRESETS.find((p) => Math.abs(p.ior - ior) < 0.003);
+    sel.value = match ? match.id : 'custom';
+  }
+
+  syncBgControls() {
+    if (this.sliders?.bgIor) this.sliders.bgIor.setValue(this.scene.bgIor ?? 1.0);
+    this.syncBgMaterialSelect();
   }
 
   syncQualityButtons() {
@@ -1441,6 +2225,8 @@ class PhotonLabApp {
         this.selectedLightId = el.dataset.id;
         this.selected = { kind: 'light', id: el.dataset.id };
         this.multiSelected = [];
+        this.panelMode = 'lights';
+        this.syncModeTabs();
         this.syncLightControls();
         this.syncSelectionUI();
         this.drawOverlay();
@@ -1453,6 +2239,7 @@ class PhotonLabApp {
     const hex = rgbToHex(l.color);
     document.getElementById('lightColorInput').value = hex;
     document.getElementById('lightColorPicker').value = hex;
+    this.syncSwatchHighlight('#lightSwatches', hex);
     this.sliders.lightIntensity.setValue(l.intensity ?? 1);
     this.sliders.lightAngle.setValue(l.angle ?? 0);
     this.sliders.lightSpread.setValue(l.spread ?? 40);
@@ -1460,6 +2247,8 @@ class PhotonLabApp {
     document.getElementById('lightAngleSlider').style.display = l.type === 'point' ? 'none' : 'flex';
     document.getElementById('lightSpreadSlider').style.display = l.type === 'spot' ? 'flex' : 'none';
     document.getElementById('lightWidthSlider').style.display = l.type === 'beam' ? 'flex' : 'none';
+    const remBtn = document.getElementById('removeLightBtn');
+    if (remBtn) remBtn.disabled = this.scene.lights.length <= 1;
   }
 
   syncSelectionUI() {
@@ -1469,42 +2258,96 @@ class PhotonLabApp {
     const gratingRow = document.getElementById('gratingLinesSlider');
     const angleRow = document.getElementById('objAngleSlider');
     const sensorRow = document.getElementById('sensorToggleRow');
+    const apControls = document.getElementById('apertureControls');
+    const probeControls = document.getElementById('probeControls');
     const flipBtn = document.getElementById('flipBtn');
+    const probeSelected = this.selected?.kind === 'probe' && !!this.scene?.probe?.enabled;
+    const showProbe = this.tool === 'laser' || probeSelected;
+    probeControls.style.display = showProbe ? 'flex' : 'none';
+    document.getElementById('clearProbeBtn').style.display = this.scene?.probe?.enabled ? 'inline-flex' : 'none';
+    if (this.sliders?.probeLambda) this.sliders.probeLambda.setValue(this.scene?.probe?.lambda ?? this.brush.probeLambda);
+    const dupBtn = document.getElementById('duplicateBtn');
     if (this.multiSelected.length > 1) {
       actions.style.display = 'flex';
       flipBtn.style.display = 'none';
+      if (dupBtn) dupBtn.style.display = 'inline-flex';
       angleRow.style.display = 'none';
       sensorRow.style.display = 'none';
       gratingRow.style.display = 'none';
+      apControls.style.display = 'none';
       label.textContent = `Selected: ${this.multiSelected.length} items (drag or Arrow keys)`;
+      this.syncContextPanel();
       return;
     }
     if (!obj) {
       actions.style.display = 'none';
       angleRow.style.display = 'none';
       sensorRow.style.display = 'none';
-      label.textContent = 'Drawing with active material & optics settings.';
+      apControls.style.display = this.tool === 'aperture' ? 'flex' : 'none';
       gratingRow.style.display = this.tool === 'grating' ? 'flex' : 'none';
+      label.textContent =
+        this.tool === 'shape'
+          ? 'Click corners, drag curves (Alt breaks cusp), click start node to close (Enter / Backspace / Esc).'
+          : this.tool === 'aperture'
+          ? 'Drag to place a multi-slit blocker.'
+          : this.tool === 'laser'
+          ? 'Drag to place & aim a precision ray with angles & IOR readout.'
+          : this.tool === 'light'
+          ? 'Click anywhere on the bench to add a light source.'
+          : this.tool === 'select'
+          ? 'Click an optic, light, or laser to edit it.'
+          : 'Drag on the canvas to place with these settings.';
+      this.syncContextPanel();
       return;
     }
     actions.style.display = 'flex';
     const kind = this.selected.kind;
+    if (dupBtn) dupBtn.style.display = kind === 'probe' ? 'none' : 'inline-flex';
+    if (kind === 'probe') {
+      label.textContent = `Selected: Laser Probe (${Math.round(obj.lambda ?? 550)}nm)`;
+      gratingRow.style.display = 'none';
+      angleRow.style.display = 'none';
+      sensorRow.style.display = 'none';
+      apControls.style.display = 'none';
+      flipBtn.style.display = 'none';
+      this.syncContextPanel();
+      return;
+    }
     if (kind === 'light') {
       label.textContent = `Selected: Light (${obj.type})`;
       gratingRow.style.display = 'none';
       angleRow.style.display = 'none';
       sensorRow.style.display = 'none';
+      apControls.style.display = 'none';
       flipBtn.style.display = obj.type === 'point' ? 'none' : 'inline-flex';
+      this.syncContextPanel();
       return;
     }
     flipBtn.style.display = 'x0' in obj ? 'inline-flex' : 'none';
     angleRow.style.display = 'x0' in obj ? 'flex' : 'none';
     sensorRow.style.display = kind === 'segment' ? 'flex' : 'none';
+    apControls.style.display = kind === 'aperture' ? 'flex' : 'none';
+    if (kind === 'aperture') {
+      this.sliders.apSlits.setValue(obj.slits ?? 2);
+      this.sliders.apWidth.setValue(obj.slitWidth ?? 18);
+      this.sliders.apSpacing.setValue(obj.slitSpacing ?? 48);
+    }
     if (kind === 'segment') document.getElementById('toggleSelectedSensor').checked = !!obj.sensor;
     if ('x0' in obj && this.sliders?.objAngle) {
       this.sliders.objAngle.setValue(this.getObjAngle(obj));
     }
-    const labelName = obj.grating ? 'Diffraction grating' : obj.sensor ? 'Sensor screen' : kind;
+    const labelName =
+      kind === 'aperture'
+        ? `Multi-slit (${obj.slits})`
+        : kind === 'shape'
+        ? `Bezier ${obj.closed ? this.describeSurface(obj) : 'curve'} (${obj.nodes?.length || 0} pts)`
+        : kind === 'prism'
+        ? `${this.describeSurface(obj)} prism`
+        : obj.grating
+        ? 'Diffraction grating'
+        : obj.sensor
+        ? 'Sensor screen'
+        : kind;
     label.textContent = `Selected: ${labelName}${obj.shape === 'plano' ? ' (plano)' : ''}`;
     gratingRow.style.display = obj.grating ? 'flex' : 'none';
     if (obj.grating) this.sliders.gratingLines.setValue(obj.gratingLines ?? 750);
@@ -1517,13 +2360,171 @@ class PhotonLabApp {
       this.sliders.diffuse.setValue(this.brush.diffuse);
       this.sliders.reflective.setValue(this.brush.reflective);
       this.sliders.transmissive.setValue(this.brush.transmissive);
+      this.syncSurfacePresetUI();
     }
     if (obj.color) {
       this.brush.color = obj.color.slice();
       const hex = rgbToHex(obj.color);
       document.getElementById('matColorInput').value = hex;
       document.getElementById('matColorPicker').value = hex;
+      this.syncSwatchHighlight('#matSwatches', hex);
     }
+    this.syncContextPanel();
+  }
+
+  syncContextPanel() {
+    this.syncModeTabs();
+    const titleEl = document.getElementById('contextPanelTitle');
+    const tagEl = document.getElementById('contextPanelTag');
+    const drawToolsWrap = document.getElementById('drawToolsWrap');
+    const selectEmptyWrap = document.getElementById('selectEmptyWrap');
+    const ctxSelBlock = document.getElementById('ctxSelectionBlock');
+    const apWrap = document.getElementById('apertureControlsWrap');
+    const apControls = document.getElementById('apertureControls');
+    const prWrap = document.getElementById('probeControlsWrap');
+    const probeControls = document.getElementById('probeControls');
+    const lightsSec = document.getElementById('lightsSection');
+    const lightDetail = document.getElementById('lightDetailControls');
+    const matSec = document.getElementById('materialsSection');
+    const optSec = document.getElementById('objOpticsSection');
+    const globalOptSec = document.getElementById('globalOpticsSection');
+    const displaySecs = document.getElementById('displayModeSections');
+    const matGrid = document.getElementById('materialPresetGrid');
+    const iorEl = document.getElementById('iorSlider');
+    const curvEl = document.getElementById('curvatureSlider');
+    if (!titleEl || !drawToolsWrap || !displaySecs) return;
+
+    const obj = this.getSelectedObject();
+    const isMulti = this.multiSelected.length > 1;
+    const selKind = obj && !isMulti ? this.selected?.kind : null;
+
+    const toolNames = {
+      select: 'Select',
+      segment: 'Line',
+      lens: 'Bi-Lens',
+      plano: 'Plano Lens',
+      prism: 'Prism',
+      mirror: 'Parabolic Mirror',
+      circle: 'Glass Circle',
+      shape: 'Bezier Pen',
+      grating: 'Grating',
+      aperture: 'Aperture',
+      sensor: 'Sensor',
+      laser: 'Laser Probe',
+      light: 'Light Source',
+    };
+    const objNames = {
+      segment: obj?.grating ? 'Diffraction Grating' : obj?.sensor ? 'Sensor Screen' : 'Line',
+      lens: obj?.shape === 'plano' ? 'Plano Lens' : 'Bi-Lens',
+      prism: `Prism (${this.describeSurface(obj)})`,
+      mirror: 'Parabolic Mirror',
+      circle: `Circle (${this.describeSurface(obj)})`,
+      shape: obj?.closed ? `Bezier ${this.describeSurface(obj)}` : 'Bezier Curve',
+      aperture: `Aperture (${obj?.slits ?? 2} slits)`,
+      probe: 'Laser Probe',
+      light: `Light (${obj?.type === 'beam' ? 'Beam' : obj?.type === 'spot' ? 'Spot' : 'Point'})`,
+    };
+
+    const mode = this.panelMode || 'draw';
+
+    if (mode === 'display') {
+      titleEl.textContent = 'Display';
+      tagEl.textContent = 'Quality & Image';
+      drawToolsWrap.style.display = 'none';
+      selectEmptyWrap.style.display = 'none';
+      ctxSelBlock.style.display = 'none';
+      apWrap.style.display = 'none';
+      prWrap.style.display = 'none';
+      lightsSec.style.display = 'none';
+      matSec.style.display = 'none';
+      optSec.style.display = 'none';
+      globalOptSec.style.display = 'none';
+      displaySecs.style.display = 'flex';
+      return;
+    }
+
+    displaySecs.style.display = 'none';
+
+    if (mode === 'lights') {
+      titleEl.textContent = selKind === 'probe' ? 'Laser Probe' : 'Lights & Laser';
+      tagEl.textContent = selKind === 'light' ? 'Selected' : selKind === 'probe' ? 'Selected' : `${this.scene?.lights?.length || 0} active`;
+      drawToolsWrap.style.display = 'none';
+      selectEmptyWrap.style.display = 'none';
+      ctxSelBlock.style.display = selKind === 'light' || selKind === 'probe' ? 'flex' : 'none';
+      apWrap.style.display = 'none';
+      matSec.style.display = 'none';
+      optSec.style.display = 'none';
+      globalOptSec.style.display = 'none';
+      lightsSec.style.display = 'block';
+      if (lightDetail) lightDetail.style.display = this.scene?.lights?.length ? 'flex' : 'none';
+      prWrap.style.display = 'block';
+      if (probeControls) probeControls.style.display = 'flex';
+      return;
+    }
+
+    // Draw mode or Select mode
+    if (mode === 'select' && !isMulti && !selKind) {
+      titleEl.textContent = 'Select';
+      tagEl.textContent = 'Ready';
+      drawToolsWrap.style.display = 'none';
+      selectEmptyWrap.style.display = 'flex';
+      ctxSelBlock.style.display = 'none';
+      apWrap.style.display = 'none';
+      prWrap.style.display = 'none';
+      lightsSec.style.display = 'none';
+      matSec.style.display = 'none';
+      optSec.style.display = 'none';
+      globalOptSec.style.display = 'none';
+      return;
+    }
+
+    selectEmptyWrap.style.display = 'none';
+    drawToolsWrap.style.display = mode === 'draw' ? 'flex' : 'none';
+
+    // Determine effective subject for contextual sections
+    const eff = isMulti ? 'multi' : selKind ? selKind : this.tool;
+    if (isMulti) {
+      titleEl.textContent = `${this.multiSelected.length} Items`;
+      tagEl.textContent = 'Selection';
+    } else if (selKind) {
+      titleEl.textContent = objNames[selKind] || selKind;
+      tagEl.textContent = 'Selected';
+    } else {
+      titleEl.textContent = 'Draw';
+      tagEl.textContent = toolNames[this.tool] || 'Optics';
+    }
+
+    const isLightOrProbe = selKind === 'light' || selKind === 'probe';
+    const showAperture = eff === 'aperture';
+    const showProbe = selKind === 'probe';
+    const showLights = selKind === 'light';
+    const showMaterial =
+      eff === 'segment' || eff === 'lens' || eff === 'plano' || eff === 'prism' ||
+      eff === 'mirror' || eff === 'circle' || eff === 'shape' || eff === 'grating' ||
+      eff === 'aperture' || eff === 'sensor';
+    const isSpecialSeg = selKind === 'segment' && (obj?.grating || obj?.sensor);
+    const showIor =
+      !isSpecialSeg && (
+        eff === 'segment' || eff === 'lens' || eff === 'plano' ||
+        eff === 'prism' || eff === 'circle' || eff === 'shape'
+      );
+    const showCurvature = eff === 'lens' || eff === 'plano' || eff === 'mirror';
+    const showObjOptics = showIor || showCurvature;
+
+    ctxSelBlock.style.display = 'flex';
+    apWrap.style.display = showAperture ? 'block' : 'none';
+    if (apControls) apControls.style.display = showAperture ? 'flex' : 'none';
+    prWrap.style.display = showProbe ? 'block' : 'none';
+    if (probeControls) probeControls.style.display = showProbe ? 'flex' : 'none';
+    lightsSec.style.display = showLights ? 'block' : 'none';
+    if (lightDetail) lightDetail.style.display = showLights ? 'flex' : 'none';
+    matSec.style.display = showMaterial ? 'block' : 'none';
+    optSec.style.display = showObjOptics ? 'block' : 'none';
+    matGrid.style.display = showIor ? 'grid' : 'none';
+    iorEl.style.display = showIor ? 'flex' : 'none';
+    curvEl.style.display = showCurvature ? 'flex' : 'none';
+    // Keep Continuous / Smooth / Fresnel, Bands, Dispersion & BG Medium always accessible inside Draw mode!
+    globalOptSec.style.display = mode === 'draw' && !isLightOrProbe ? 'block' : 'none';
   }
 
   activeSelectionRefs() {
@@ -1613,19 +2614,21 @@ class PhotonLabApp {
   flipSelected() {
     const obj = this.getSelectedObject();
     if (!obj || !this.selected) return;
-    this.checkpoint();
     if (this.selected.kind === 'light') {
-      if (obj.type !== 'point') {
-        let a = (obj.angle ?? 0) + 180;
-        if (a > 180) a -= 360;
-        obj.angle = a;
-        this.sliders.lightAngle.setValue(a);
-      }
+      if (obj.type === 'point') return;
+      this.checkpoint();
+      let a = (obj.angle ?? 0) + 180;
+      if (a > 180) a -= 360;
+      obj.angle = a;
+      this.sliders.lightAngle.setValue(a);
     } else if ('x0' in obj) {
+      this.checkpoint();
       const tx = obj.x0, ty = obj.y0;
       obj.x0 = obj.x1; obj.y0 = obj.y1;
       obj.x1 = tx; obj.y1 = ty;
       this.sliders.objAngle.setValue(this.getObjAngle(obj));
+    } else {
+      return;
     }
     this.updateHash();
     this.restartTrace();
@@ -1640,30 +2643,39 @@ class PhotonLabApp {
       if (!obj) continue;
       if (ref.kind === 'light') { obj.x += dx; obj.y += dy; }
       else if (ref.kind === 'circle') { obj.cx += dx; obj.cy += dy; }
-      else { obj.x0 += dx; obj.y0 += dy; obj.x1 += dx; obj.y1 += dy; }
+      else if (ref.kind === 'shape') {
+        for (const n of obj.nodes || []) { n.x += dx; n.y += dy; }
+      } else { obj.x0 += dx; obj.y0 += dy; obj.x1 += dx; obj.y1 += dy; }
     }
     this.updateHash();
     this.restartTrace();
   }
 
   duplicateSelected() {
-    const refs = this.activeSelectionRefs();
-    if (!refs.length) return;
+    const refs = this.activeSelectionRefs().filter((r) => r.kind !== 'probe');
+    if (!refs.length) {
+      if (this.selected?.kind === 'probe') this.showToast('Only one laser probe is supported');
+      return;
+    }
     this.checkpoint();
     const listMap = {
       light: this.scene.lights, segment: this.scene.segments, lens: this.scene.lenses,
       prism: this.scene.prisms, mirror: this.scene.mirrors, circle: this.scene.circles,
+      aperture: this.scene.apertures, shape: this.scene.shapes,
     };
     const nextRefs = [];
     for (const ref of refs) {
       const obj = this.findObject(ref);
-      if (!obj) continue;
+      const list = listMap[ref.kind];
+      if (!obj || !list) continue;
       const copy = structuredClone(obj);
       copy.id = nextId(ref.kind);
       if (ref.kind === 'light') { copy.x += 24; copy.y += 24; this.selectedLightId = copy.id; }
       else if (ref.kind === 'circle') { copy.cx += 28; copy.cy += 28; }
-      else { copy.x0 += 28; copy.y0 += 28; copy.x1 += 28; copy.y1 += 28; }
-      listMap[ref.kind].push(copy);
+      else if (ref.kind === 'shape') {
+        for (const n of copy.nodes || []) { n.x += 28; n.y += 28; }
+      } else { copy.x0 += 28; copy.y0 += 28; copy.x1 += 28; copy.y1 += 28; }
+      list.push(copy);
       nextRefs.push({ kind: ref.kind, id: copy.id });
     }
     this.selected = nextRefs[0] || null;
@@ -1680,8 +2692,15 @@ class PhotonLabApp {
     const listMap = {
       light: 'lights', segment: 'segments', lens: 'lenses',
       prism: 'prisms', mirror: 'mirrors', circle: 'circles',
+      aperture: 'apertures', shape: 'shapes',
     };
     for (const ref of refs) {
+      if (ref.kind === 'probe') {
+        this.scene.probe = null;
+        this.probeCache = null;
+        this.tooltip.style.display = 'none';
+        continue;
+      }
       if (ref.kind === 'light' && this.scene.lights.length <= 1) continue;
       const key = listMap[ref.kind];
       this.scene[key] = this.scene[key].filter((o) => o.id !== ref.id);
@@ -1720,7 +2739,7 @@ class PhotonLabApp {
     const dx = x1 - x0, dy = y1 - y0;
     const r = Math.hypot(dx, dy);
     if (r < 1) return [x1, y1];
-    const step = Math.PI / 12;
+    const step = Math.PI / 36;
     const a = Math.round(Math.atan2(dy, dx) / step) * step;
     return [x0 + Math.cos(a) * r, y0 + Math.sin(a) * r];
   }
@@ -1733,15 +2752,81 @@ class PhotonLabApp {
     return Math.hypot(px - (x0 + t * dx), py - (y0 + t * dy));
   }
 
+  pointInPoly(px, py, poly) {
+    return pointInPoly(px, py, poly);
+  }
+
+  shapeCanClose(nodes) {
+    if (!nodes || nodes.length < 2) return false;
+    if (nodes.length >= 3) return true;
+    return nodes.some((n) => Math.hypot(n.ix || 0, n.iy || 0) >= 0.25 || Math.hypot(n.ox || 0, n.oy || 0) >= 0.25);
+  }
+
+  finishPenShape(closed = true) {
+    if (!this.penDraft || this.penDraft.nodes.length < 2) {
+      this.penDraft = null;
+      this.drawOverlay();
+      return;
+    }
+    const isClosed = closed && this.shapeCanClose(this.penDraft.nodes);
+    this.checkpoint();
+    const sh = {
+      id: nextId('shape'),
+      closed: isClosed,
+      nodes: this.penDraft.nodes.map((n) => ({
+        x: n.x, y: n.y, ix: n.ix || 0, iy: n.iy || 0, ox: n.ox || 0, oy: n.oy || 0,
+      })),
+      ior: this.brush.ior,
+      diffuse: this.brush.diffuse,
+      reflective: this.brush.reflective,
+      transmissive: this.brush.transmissive,
+      color: this.brush.color.slice(),
+    };
+    this.scene.shapes.push(sh);
+    this.penDraft = null;
+    this.selected = { kind: 'shape', id: sh.id };
+    this.multiSelected = [];
+    this.syncSelectionUI();
+    this.updateHash();
+    this.restartTrace();
+  }
+
   objectCenter(kind, obj) {
-    if (kind === 'light') return [obj.x, obj.y];
+    if (kind === 'light' || kind === 'probe') return [obj.x, obj.y];
     if (kind === 'circle') return [obj.cx, obj.cy];
+    if (kind === 'shape') {
+      const ns = obj.nodes || [];
+      if (!ns.length) return [0, 0];
+      let sx = 0, sy = 0;
+      for (const n of ns) { sx += n.x; sy += n.y; }
+      return [sx / ns.length, sy / ns.length];
+    }
     return [(obj.x0 + obj.x1) * 0.5, (obj.y0 + obj.y1) * 0.5];
   }
 
   hitTest(x, y) {
     const invZ = 1 / this.cam.zoom;
     const tol = (px) => px * invZ;
+    // Laser probe origin, aim handle (when selected), and beam body for easy re-selection
+    if (this.scene.probe?.enabled) {
+      const pr = this.scene.probe;
+      const probeActive = this.selected?.kind === 'probe' || this.tool === 'laser';
+      if (probeActive) {
+        const prad = ((pr.angle ?? 0) * Math.PI) / 180;
+        const ax = pr.x + Math.cos(prad) * tol(44);
+        const ay = pr.y + Math.sin(prad) * tol(44);
+        if (Math.hypot(x - ax, y - ay) < tol(12)) return { kind: 'probe', id: 'probe', part: 'aim' };
+      }
+      if (Math.hypot(x - pr.x, y - pr.y) < tol(13)) return { kind: 'probe', id: 'probe', part: 'body' };
+      if (this.probeCache?.pts && this.probeCache.pts.length >= 2) {
+        for (let i = 0; i < this.probeCache.pts.length - 1; i++) {
+          const a = this.probeCache.pts[i], b = this.probeCache.pts[i + 1];
+          if (this.distToSeg(x, y, a.x, a.y, b.x, b.y) < tol(9)) {
+            return { kind: 'probe', id: 'probe', part: 'beam' };
+          }
+        }
+      }
+    }
     const selObj = this.getSelectedObject();
     if (selObj && this.multiSelected.length <= 1) {
       if (this.selected.kind === 'light') {
@@ -1767,6 +2852,22 @@ class PhotonLabApp {
         }
       } else if (this.selected.kind === 'circle') {
         if (Math.hypot(x - (selObj.cx + selObj.r), y - selObj.cy) < tol(12)) return { kind: 'circle', id: selObj.id, part: 'radius' };
+      } else if (this.selected.kind === 'shape') {
+        const nodes = selObj.nodes || [];
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          if (Math.hypot(n.ix || 0, n.iy || 0) > 1 && Math.hypot(x - (n.x + n.ix), y - (n.y + n.iy)) < tol(10)) {
+            return { kind: 'shape', id: selObj.id, part: 'in', idx: i };
+          }
+          if (Math.hypot(n.ox || 0, n.oy || 0) > 1 && Math.hypot(x - (n.x + n.ox), y - (n.y + n.oy)) < tol(10)) {
+            return { kind: 'shape', id: selObj.id, part: 'out', idx: i };
+          }
+        }
+        for (let i = 0; i < nodes.length; i++) {
+          if (Math.hypot(x - nodes[i].x, y - nodes[i].y) < tol(11)) {
+            return { kind: 'shape', id: selObj.id, part: 'node', idx: i };
+          }
+        }
       } else if ('x0' in selObj) {
         const fh = this.getFocusHandle(this.selected.kind, selObj);
         if (fh && Math.hypot(x - fh.x, y - fh.y) < tol(12)) return { kind: this.selected.kind, id: selObj.id, part: 'focus' };
@@ -1793,6 +2894,23 @@ class PhotonLabApp {
         }
       }
     }
+    for (const sh of this.scene.shapes || []) {
+      const poly = flattenShapePolyline(sh);
+      if (poly.length < 2) continue;
+      const edgeCount = sh.closed && poly.length >= 3 ? poly.length : poly.length - 1;
+      for (let i = 0; i < edgeCount; i++) {
+        const a = poly[i], b = poly[(i + 1) % poly.length];
+        if (this.distToSeg(x, y, a.x, a.y, b.x, b.y) < tol(11)) {
+          return { kind: 'shape', id: sh.id, part: 'body' };
+        }
+      }
+      if (sh.closed && poly.length >= 3 && this.pointInPoly(x, y, poly)) {
+        return { kind: 'shape', id: sh.id, part: 'body' };
+      }
+    }
+    for (const ap of this.scene.apertures || []) {
+      if (this.distToSeg(x, y, ap.x0, ap.y0, ap.x1, ap.y1) < tol(14)) return { kind: 'aperture', id: ap.id, part: 'body' };
+    }
     for (const l of this.scene.lenses) {
       if (this.distToSeg(x, y, l.x0, l.y0, l.x1, l.y1) < tol(16)) return { kind: 'lens', id: l.id, part: 'body' };
     }
@@ -1806,38 +2924,66 @@ class PhotonLabApp {
   }
 
   onPointerDown(e) {
-    // Middle-drag, Right-drag, or Alt+Left-drag pans the optical bench
-    if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) {
+    // Alt+Shift+Drag rotates the workspace around viewport center
+    if (e.button === 0 && e.altKey && e.shiftKey) {
       e.preventDefault();
       const [sx, sy] = this.rawScreenXY(e);
-      this.dragState = { mode: 'pan', startSX: sx, startSY: sy, origCamX: this.cam.x, origCamY: this.cam.y };
+      const startAng = Math.atan2(sy - this.height * 0.5, sx - this.width * 0.5);
+      this.dragState = { mode: 'rotcam', startAng, origRot: this.cam.rot || 0 };
       this.overlay.parentElement.style.cursor = 'grabbing';
       return;
     }
+    // Middle-drag, Right-drag, or Alt+Left-drag pans the optical bench (stationary right-click opens context menu)
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) {
+      e.preventDefault();
+      this.closeCanvasContextMenu();
+      const [sx, sy] = this.rawScreenXY(e);
+      this.dragState = {
+        mode: 'pan',
+        startSX: sx, startSY: sy,
+        clientX: e.clientX, clientY: e.clientY,
+        isRightClick: e.button === 2,
+        moved: false,
+        origCamX: this.cam.x, origCamY: this.cam.y,
+      };
+      this.overlay.parentElement.style.cursor = 'grabbing';
+      return;
+    }
+    this.closeCanvasContextMenu();
     if (e.button !== 0 && e.pointerType === 'mouse') return;
 
     const [wx, wy] = this.rawWorldXY(e);
     const [sx, sy] = this.snapWorldXY(e);
 
-    if (e.ctrlKey && this.tool !== 'select') {
-      this.startDraw('lens', sx, sy);
-      return;
-    }
-
     const lightHit = this.scene.lights.find((l) => Math.hypot(wx - l.x, wy - l.y) < 14 / this.cam.zoom);
     if (this.tool === 'select' || (lightHit && this.tool !== 'light' && e.shiftKey)) {
       const hit = this.hitTest(wx, wy);
       if (hit) {
-        this.checkpoint();
+        if (hit.kind === 'probe') {
+          this.selected = { kind: 'probe', id: 'probe' };
+          this.multiSelected = [];
+          this.panelMode = 'lights';
+          this.syncModeTabs();
+          this.syncLightControls();
+          this.syncSelectionUI();
+          this.updateInspectorCache();
+          this.drawOverlay();
+          if (hit.part !== 'beam') {
+            this.dragState = { mode: 'probe', part: hit.part, startX: sx, startY: sy, orig: structuredClone(this.scene.probe), checkpointed: false };
+          }
+          return;
+        }
         if (hit.part === 'body' && this.multiSelected.length > 1 && this.isRefSelected(hit.kind, hit.id)) {
           const origs = this.multiSelected.map((r) => ({ ref: r, orig: structuredClone(this.findObject(r)) }));
-          this.dragState = { mode: 'group', startX: sx, startY: sy, origs };
+          this.dragState = { mode: 'group', startX: sx, startY: sy, origs, checkpointed: false };
         } else {
           this.selected = { kind: hit.kind, id: hit.id };
           this.multiSelected = [];
           if (hit.kind === 'light') this.selectedLightId = hit.id;
-          this.dragState = { mode: 'edit', hit, startX: sx, startY: sy, orig: structuredClone(this.getSelectedObject()) };
+          this.dragState = { mode: 'edit', hit, startX: sx, startY: sy, orig: structuredClone(this.getSelectedObject()), checkpointed: false };
         }
+        this.panelMode = hit.kind === 'light' ? 'lights' : 'select';
+        this.syncModeTabs();
         this.syncLightControls();
         this.syncSelectionUI();
         this.drawOverlay();
@@ -1846,6 +2992,68 @@ class PhotonLabApp {
         this.boxSelect = { x0: wx, y0: wy, x1: wx, y1: wy };
         this.dragState = { mode: 'box' };
       }
+      return;
+    }
+
+    if (this.tool === 'laser') {
+      if (this.scene.probe?.enabled) {
+        const pr = this.scene.probe;
+        const prad = ((pr.angle ?? 0) * Math.PI) / 180;
+        const tol = 13 / this.cam.zoom;
+        if (Math.hypot(wx - (pr.x + Math.cos(prad) * 44 / this.cam.zoom), wy - (pr.y + Math.sin(prad) * 44 / this.cam.zoom)) < tol) {
+          this.checkpoint();
+          this.selected = { kind: 'probe', id: 'probe' };
+          this.multiSelected = [];
+          this.dragState = { mode: 'probe', part: 'aim', startX: sx, startY: sy, orig: structuredClone(pr) };
+          this.syncSelectionUI();
+          this.drawOverlay();
+          return;
+        }
+        if (Math.hypot(wx - pr.x, wy - pr.y) < tol) {
+          this.checkpoint();
+          this.selected = { kind: 'probe', id: 'probe' };
+          this.multiSelected = [];
+          this.dragState = { mode: 'probe', part: 'body', startX: sx, startY: sy, orig: structuredClone(pr) };
+          this.syncSelectionUI();
+          this.drawOverlay();
+          return;
+        }
+      }
+      this.checkpoint();
+      this.scene.probe = { enabled: true, x: sx, y: sy, angle: 0, lambda: this.brush.probeLambda };
+      this.selected = { kind: 'probe', id: 'probe' };
+      this.multiSelected = [];
+      this.dragState = { mode: 'probe', part: 'aim', startX: sx, startY: sy, orig: structuredClone(this.scene.probe) };
+      this.syncSelectionUI();
+      this.updateInspectorCache();
+      this.drawOverlay();
+      return;
+    }
+
+    if (this.tool === 'shape') {
+      if (!this.penDraft) {
+        this.penDraft = { nodes: [], hoverStart: false, dragNodeIdx: -1, cursorX: sx, cursorY: sy };
+      }
+      const nodes = this.penDraft.nodes;
+      if (this.shapeCanClose(nodes)) {
+        const closeTol = 14 / this.cam.zoom;
+        if (Math.hypot(wx - nodes[0].x, wy - nodes[0].y) < closeTol) {
+          this.finishPenShape(true);
+          return;
+        }
+      }
+      let px = sx, py = sy;
+      if (nodes.length > 0) {
+        const prev = nodes[nodes.length - 1];
+        if (e.shiftKey) [px, py] = this.snapAngle(prev.x, prev.y, px, py, true);
+        if (Math.hypot(px - prev.x, py - prev.y) < 4 / this.cam.zoom) return;
+      }
+      nodes.push({ x: px, y: py, ix: 0, iy: 0, ox: 0, oy: 0 });
+      this.penDraft.dragNodeIdx = nodes.length - 1;
+      this.penDraft.cursorX = px;
+      this.penDraft.cursorY = py;
+      this.dragState = { mode: 'penHandle', idx: nodes.length - 1 };
+      this.drawOverlay();
       return;
     }
 
@@ -1889,13 +3097,14 @@ class PhotonLabApp {
     } else if (kind === 'prism') {
       obj = {
         id, x0: x, y0: y, x1: x, y1: y,
-        ior: Math.max(1.517, this.brush.ior), diffuse: 0, reflective: 0, transmissive: 1,
+        ior: this.brush.ior, diffuse: this.brush.diffuse, reflective: this.brush.reflective,
+        transmissive: this.brush.transmissive,
         color: this.brush.color.slice(),
       };
       this.scene.prisms.push(obj);
     } else if (kind === 'mirror') {
       obj = {
-        id, x0: x, y0: y, x1: x, y1: y, f: this.brush.f || -950,
+        id, x0: x, y0: y, x1: x, y1: y, f: this.brush.f ?? -950,
         ior: 1.5, diffuse: 0, reflective: 1, transmissive: 0,
         color: this.brush.color.slice(),
       };
@@ -1909,6 +3118,16 @@ class PhotonLabApp {
       };
       this.scene.segments.push(obj);
       kind = 'segment';
+    } else if (kind === 'aperture') {
+      obj = {
+        id, x0: x, y0: y, x1: x, y1: y,
+        slits: this.brush.slits,
+        slitWidth: this.brush.slitWidth,
+        slitSpacing: this.brush.slitSpacing,
+        diffuse: 0, reflective: 0, transmissive: 0,
+        color: this.brush.color.slice(),
+      };
+      this.scene.apertures.push(obj);
     } else if (kind === 'sensor') {
       obj = {
         id, x0: x, y0: y, x1: x, y1: y,
@@ -1936,9 +3155,21 @@ class PhotonLabApp {
 
   onPointerMove(e) {
     const [screenX, screenY] = this.rawScreenXY(e);
+    if (this.dragState?.mode === 'rotcam') {
+      const ang = Math.atan2(screenY - this.height * 0.5, screenX - this.width * 0.5);
+      this.setRotation(this.dragState.origRot + (ang - this.dragState.startAng));
+      return;
+    }
     if (this.dragState?.mode === 'pan') {
-      const dx = (screenX - this.dragState.startSX) / this.cam.zoom;
-      const dy = (screenY - this.dragState.startSY) / this.cam.zoom;
+      const sdx = screenX - this.dragState.startSX;
+      const sdy = screenY - this.dragState.startSY;
+      if (Math.hypot(sdx, sdy) > 4) this.dragState.moved = true;
+      if (!this.dragState.moved && this.dragState.isRightClick) return;
+      const rot = this.cam.rot || 0;
+      const cs = Math.cos(rot);
+      const sn = Math.sin(rot);
+      const dx = (sdx * cs + sdy * sn) / this.cam.zoom;
+      const dy = (-sdx * sn + sdy * cs) / this.cam.zoom;
       this.cam.x = this.dragState.origCamX - dx;
       this.cam.y = this.dragState.origCamY - dy;
       this.restartTrace();
@@ -1946,8 +3177,31 @@ class PhotonLabApp {
     }
 
     const [wx, wy] = this.screenToWorld(screenX, screenY);
+    if (this.coordsEl) {
+      this.coordsEl.textContent = `${Math.round(wx)}, ${Math.round(wy)}`;
+      this.coordsEl.classList.add('visible');
+    }
     if (!this.dragState) {
-      if (this.settings.showRayInspector) this.updateTooltip(screenX, screenY, wx, wy);
+      if (this.penDraft && this.penDraft.nodes.length > 0) {
+        let [cx, cy] = this.snapWorldXY(e);
+        const nodes = this.penDraft.nodes;
+        const hoverStart = this.shapeCanClose(nodes) && Math.hypot(wx - nodes[0].x, wy - nodes[0].y) < 14 / this.cam.zoom;
+        if (hoverStart) { cx = nodes[0].x; cy = nodes[0].y; }
+        else if (e.shiftKey) {
+          const prev = nodes[nodes.length - 1];
+          [cx, cy] = this.snapAngle(prev.x, prev.y, cx, cy, true);
+        }
+        this.penDraft.cursorX = cx;
+        this.penDraft.cursorY = cy;
+        this.penDraft.hoverStart = hoverStart;
+        this.drawOverlay();
+      }
+      const probeActive = this.selected?.kind === 'probe' || this.tool === 'laser';
+      if (this.settings.showRayInspector || (probeActive && this.probeCache?.hits?.length)) {
+        this.updateTooltip(screenX, screenY, wx, wy);
+      } else {
+        this.tooltip.style.display = 'none';
+      }
       let near = null;
       const hoverR = 32 / this.cam.zoom;
       for (const l of this.scene.lights) {
@@ -1967,8 +3221,50 @@ class PhotonLabApp {
       return;
     }
 
+    if (this.dragState.mode === 'penHandle' && this.penDraft) {
+      const n = this.penDraft.nodes[this.dragState.idx];
+      if (!n) return;
+      let hx = wx, hy = wy;
+      if (e.shiftKey) [hx, hy] = this.snapAngle(n.x, n.y, hx, hy, true);
+      const dx = hx - n.x, dy = hy - n.y;
+      if (Math.hypot(dx, dy) * this.cam.zoom > 3) {
+        n.ox = dx; n.oy = dy;
+        if (!e.altKey) { n.ix = -dx; n.iy = -dy; }
+      } else {
+        n.ox = 0; n.oy = 0;
+        if (!e.altKey) { n.ix = 0; n.iy = 0; }
+      }
+      this.penDraft.cursorX = n.x;
+      this.penDraft.cursorY = n.y;
+      this.drawOverlay();
+      return;
+    }
+
     const [sx, sy] = this.snapWorldXY(e);
+    if (this.dragState.mode === 'probe' && this.scene.probe?.enabled) {
+      if (!this.dragState.checkpointed) {
+        this.checkpoint();
+        this.dragState.checkpointed = true;
+      }
+      const pr = this.scene.probe;
+      if (this.dragState.part === 'aim') {
+        let deg = (Math.atan2(wy - pr.y, wx - pr.x) * 180) / Math.PI;
+        if (e.shiftKey) deg = Math.round(deg / 5) * 5;
+        pr.angle = deg;
+      } else {
+        pr.x = this.dragState.orig.x + (sx - this.dragState.startX);
+        pr.y = this.dragState.orig.y + (sy - this.dragState.startY);
+      }
+      this.updateInspectorCache();
+      this.drawOverlay();
+      return;
+    }
+
     if (this.dragState.mode === 'group') {
+      if (!this.dragState.checkpointed) {
+        this.checkpoint();
+        this.dragState.checkpointed = true;
+      }
       const dx = sx - this.dragState.startX;
       const dy = sy - this.dragState.startY;
       for (const item of this.dragState.origs) {
@@ -1976,7 +3272,12 @@ class PhotonLabApp {
         if (!obj) continue;
         if (item.ref.kind === 'light') { obj.x = item.orig.x + dx; obj.y = item.orig.y + dy; }
         else if (item.ref.kind === 'circle') { obj.cx = item.orig.cx + dx; obj.cy = item.orig.cy + dy; }
-        else { obj.x0 = item.orig.x0 + dx; obj.y0 = item.orig.y0 + dy; obj.x1 = item.orig.x1 + dx; obj.y1 = item.orig.y1 + dy; }
+        else if (item.ref.kind === 'shape') {
+          for (let i = 0; i < (obj.nodes || []).length; i++) {
+            obj.nodes[i].x = item.orig.nodes[i].x + dx;
+            obj.nodes[i].y = item.orig.nodes[i].y + dy;
+          }
+        } else { obj.x0 = item.orig.x0 + dx; obj.y0 = item.orig.y0 + dy; obj.x1 = item.orig.x1 + dx; obj.y1 = item.orig.y1 + dy; }
       }
       this.restartTrace();
       return;
@@ -1997,12 +3298,16 @@ class PhotonLabApp {
     } else if (this.dragState.mode === 'edit') {
       const obj = this.getSelectedObject();
       if (!obj) return;
+      if (!this.dragState.checkpointed) {
+        this.checkpoint();
+        this.dragState.checkpointed = true;
+      }
       const { hit, startX, startY, orig } = this.dragState;
       const dx = sx - startX, dy = sy - startY;
       if (hit.kind === 'light') {
         if (hit.part === 'aim') {
           let deg = (Math.atan2(wy - obj.y, wx - obj.x) * 180) / Math.PI;
-          if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+          if (e.shiftKey) deg = Math.round(deg / 5) * 5;
           obj.angle = deg;
           this.sliders.lightAngle.setValue(obj.angle);
         } else if (hit.part === 'width') {
@@ -2023,6 +3328,29 @@ class PhotonLabApp {
       } else if (hit.kind === 'circle') {
         if (hit.part === 'radius') obj.r = Math.max(4, Math.hypot(sx - obj.cx, sy - obj.cy));
         else { obj.cx = orig.cx + dx; obj.cy = orig.cy + dy; }
+      } else if (hit.kind === 'shape') {
+        const nodes = obj.nodes || [];
+        if (hit.part === 'node' && nodes[hit.idx]) {
+          nodes[hit.idx].x = sx;
+          nodes[hit.idx].y = sy;
+        } else if (hit.part === 'in' && nodes[hit.idx]) {
+          const n = nodes[hit.idx];
+          let hx = wx, hy = wy;
+          if (e.shiftKey) [hx, hy] = this.snapAngle(n.x, n.y, hx, hy, true);
+          n.ix = hx - n.x; n.iy = hy - n.y;
+          if (!e.altKey) { n.ox = -n.ix; n.oy = -n.iy; }
+        } else if (hit.part === 'out' && nodes[hit.idx]) {
+          const n = nodes[hit.idx];
+          let hx = wx, hy = wy;
+          if (e.shiftKey) [hx, hy] = this.snapAngle(n.x, n.y, hx, hy, true);
+          n.ox = hx - n.x; n.oy = hy - n.y;
+          if (!e.altKey) { n.ix = -n.ox; n.iy = -n.oy; }
+        } else {
+          for (let i = 0; i < nodes.length; i++) {
+            nodes[i].x = orig.nodes[i].x + dx;
+            nodes[i].y = orig.nodes[i].y + dy;
+          }
+        }
       } else {
         if (hit.part === 'focus') {
           this.setFocusFromPoint(hit.kind, obj, wx, wy);
@@ -2030,7 +3358,7 @@ class PhotonLabApp {
           const cx = (obj.x0 + obj.x1) * 0.5;
           const cy = (obj.y0 + obj.y1) * 0.5;
           let deg = (Math.atan2(wy - cy, wx - cx) * 180) / Math.PI + 90;
-          if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+          if (e.shiftKey) deg = Math.round(deg / 5) * 5;
           while (deg > 180) deg -= 360;
           while (deg < -180) deg += 360;
           this.setObjAngle(obj, deg);
@@ -2052,11 +3380,126 @@ class PhotonLabApp {
     }
   }
 
-  onPointerUp() {
+  closeCanvasContextMenu() {
+    this.ctxMenuEl?.classList.remove('open');
+  }
+
+  openCanvasContextMenu(clientX, clientY, screenX, screenY) {
+    const menu = this.ctxMenuEl;
+    if (!menu) return;
+    const [wx, wy] = this.screenToWorld(screenX, screenY);
+    const hit = this.hitTest(wx, wy);
+    if (hit) {
+      this.selected = { kind: hit.kind, id: hit.id };
+      if (hit.kind === 'light') this.selectedLightId = hit.id;
+      this.multiSelected = [];
+      this.syncLightControls();
+      this.syncSelectionUI();
+      this.drawOverlay();
+    }
+    const obj = this.getSelectedObject();
+    const hasSel = !!obj || this.multiSelected.length > 0;
+    const canFlip = obj && (('x0' in obj) || (this.selected?.kind === 'light' && obj.type !== 'point'));
+    const isSeg = obj && this.selected?.kind === 'segment';
+
+    const items = [];
+    if (hasSel) {
+      if (this.selected?.kind !== 'probe' || this.multiSelected.length > 1) {
+        items.push({ label: 'Duplicate', kbd: 'Ctrl+D', action: () => this.duplicateSelected() });
+      }
+      if (canFlip) items.push({ label: 'Flip 180°', kbd: 'R', action: () => this.flipSelected() });
+      if (isSeg) {
+        items.push({
+          label: obj.sensor ? 'Disable Sensor' : 'Use as Sensor Screen',
+          action: () => {
+            this.checkpoint();
+            obj.sensor = !obj.sensor;
+            this.syncSelectionUI();
+            this.updateHash();
+            this.restartTrace();
+          },
+        });
+      }
+      items.push({ label: 'Delete', kbd: 'Del', danger: true, action: () => this.deleteSelected() });
+      items.push({ sep: true });
+    }
+    items.push({
+      label: 'Add Light Here',
+      action: () => {
+        this.checkpoint();
+        const nl = this.normalizeLight({ type: 'beam', x: wx, y: wy, angle: 0, spread: 40, width: 56, color: [1, 1, 1], intensity: 1.0 });
+        this.scene.lights.push(nl);
+        this.selectedLightId = nl.id;
+        this.selected = { kind: 'light', id: nl.id };
+        this.multiSelected = [];
+        this.setPanelMode('lights', { openSidebar: true, syncTool: false });
+        this.syncLightControls();
+        this.syncSelectionUI();
+        this.updateHash();
+        this.restartTrace();
+        this.showToast('Added light');
+      },
+    });
+    items.push({
+      label: 'Aim Laser Here',
+      action: () => {
+        this.checkpoint();
+        const ang = this.scene.probe?.angle ?? 0;
+        this.scene.probe = { enabled: true, x: wx, y: wy, angle: ang, lambda: this.brush.probeLambda ?? 550 };
+        this.selected = { kind: 'probe', id: 'probe' };
+        this.multiSelected = [];
+        this.setPanelMode('lights', { openSidebar: true, syncTool: false });
+        this.syncSelectionUI();
+        this.updateHash();
+        this.drawOverlay();
+        this.showToast('Laser probe placed');
+      },
+    });
+    items.push({ sep: true });
+    items.push({ label: 'Fit Scene to View', kbd: 'Shift+0', action: () => this.fitSceneToView() });
+    items.push({ label: 'Reset View', kbd: '0', action: () => this.resetView({ notify: true }) });
+    items.push({ label: this.paused ? 'Resume Tracing' : 'Pause Tracing', kbd: 'Space', action: () => this.togglePause() });
+
+    menu.innerHTML = items
+      .map((it, idx) =>
+        it.sep
+          ? '<div class="ctx-sep"></div>'
+          : `<button class="ctx-item${it.danger ? ' danger' : ''}" data-idx="${idx}" role="menuitem"><span>${it.label}</span>${it.kbd ? `<kbd>${it.kbd}</kbd>` : ''}</button>`
+      )
+      .join('');
+    menu.querySelectorAll('.ctx-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const it = items[Number(btn.dataset.idx)];
+        this.closeCanvasContextMenu();
+        it?.action?.();
+      });
+    });
+    menu.classList.add('open');
+    const mr = menu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(window.innerWidth - mr.width - 8, clientX));
+    const top = Math.max(8, Math.min(window.innerHeight - mr.height - 8, clientY));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  onPointerUp(e) {
     if (!this.dragState) return;
-    if (this.dragState.mode === 'pan') {
+    if (this.dragState.mode === 'pan' || this.dragState.mode === 'rotcam') {
+      const ds = this.dragState;
       this.overlay.parentElement.style.cursor = this.tool === 'select' ? 'default' : 'crosshair';
       this.dragState = null;
+      if (ds.mode === 'pan' && ds.isRightClick && !ds.moved) {
+        const cx = e?.clientX ?? ds.clientX;
+        const cy = e?.clientY ?? ds.clientY;
+        const rect = this.canvas.getBoundingClientRect();
+        this.openCanvasContextMenu(cx, cy, cx - rect.left, cy - rect.top);
+      }
+      return;
+    }
+    if (this.dragState.mode === 'penHandle') {
+      if (this.penDraft) this.penDraft.dragNodeIdx = -1;
+      this.dragState = null;
+      this.drawOverlay();
       return;
     }
     if (this.dragState.mode === 'box' && this.boxSelect) {
@@ -2078,6 +3521,12 @@ class PhotonLabApp {
         addAll('prism', this.scene.prisms);
         addAll('mirror', this.scene.mirrors);
         addAll('circle', this.scene.circles);
+        addAll('aperture', this.scene.apertures || []);
+        addAll('shape', this.scene.shapes || []);
+        if (this.scene.probe?.enabled) {
+          const pr = this.scene.probe;
+          if (pr.x >= minX && pr.x <= maxX && pr.y >= minY && pr.y <= maxY) picked.push({ kind: 'probe', id: 'probe' });
+        }
         if (picked.length === 1) {
           this.selected = picked[0];
           this.multiSelected = [];
@@ -2102,30 +3551,50 @@ class PhotonLabApp {
   }
 
   updateInspectorCache() {
-    if (!this.settings.showRayInspector || !this.scene) {
+    if (!this.scene) {
       this.inspectorCache = { rays: [], hits: [] };
+      this.probeCache = null;
       return;
     }
-    this.inspectorCache = traceInspectorRays(this.scene, this.width, this.height, 18, this.getWorldBounds());
+    const bounds = this.getWorldBounds();
+    if (this.settings.showRayInspector) {
+      this.inspectorCache = traceInspectorRays(this.scene, this.width, this.height, 18, bounds);
+    } else {
+      this.inspectorCache = { rays: [], hits: [] };
+    }
+    this.probeCache = this.scene.probe?.enabled
+      ? traceSingleProbeRay(this.scene, this.width, this.height, bounds)
+      : null;
   }
 
   updateTooltip(screenX, screenY, wx, wy) {
-    let best = null, bestD = 18 / this.cam.zoom;
-    for (const h of this.inspectorCache.hits) {
-      const d = Math.hypot(wx - h.x, wy - h.y);
-      if (d < bestD) { bestD = d; best = h; }
+    let best = null, bestD = 18 / this.cam.zoom, isProbe = false;
+    const probeActive = this.selected?.kind === 'probe' || this.tool === 'laser';
+    if (probeActive && this.probeCache?.hits) {
+      for (const h of this.probeCache.hits) {
+        const d = Math.hypot(wx - h.x, wy - h.y);
+        if (d < bestD) { bestD = d; best = h; isProbe = true; }
+      }
+    }
+    if (!best && this.settings.showRayInspector) {
+      for (const h of this.inspectorCache.hits) {
+        const d = Math.hypot(wx - h.x, wy - h.y);
+        if (d < bestD) { bestD = d; best = h; }
+      }
     }
     if (!best) {
       this.tooltip.style.display = 'none';
       return;
     }
     this.tooltip.style.display = 'block';
-    this.tooltip.style.left = `${Math.min(this.width - 150, screenX + 14)}px`;
-    this.tooltip.style.top = `${Math.max(10, screenY - 48)}px`;
+    this.tooltip.style.left = `${clamp(screenX + 14, 8, Math.max(8, this.width - 190))}px`;
+    this.tooltip.style.top = `${clamp(screenY - 58, 8, Math.max(8, this.height - 76))}px`;
+    const head = isProbe ? `#${best.index} · ` : '';
+    const extra = isProbe && best.intensity !== undefined ? `<br>I = ${(best.intensity * 100).toFixed(1)}%` : '';
     this.tooltip.innerHTML =
-      `<b>${best.tir ? 'Total Internal Refl.' : best.kind}</b><br>` +
+      `<b>${head}${best.tir ? 'Total Internal Refl.' : best.kind}</b><br>` +
       `θ<sub>i</sub> = ${best.angleDeg.toFixed(1)}°<br>` +
-      `n: ${best.n1.toFixed(2)} → ${best.n2.toFixed(2)}`;
+      `n: ${best.n1.toFixed(2)} → ${best.n2.toFixed(2)}${extra}`;
   }
 
   // ---- Live Sensor Screen Spectrum Plotter ----
@@ -2192,56 +3661,57 @@ class PhotonLabApp {
   drawGrid(ctx) {
     const step = this.gridStep();
     const z = this.cam.zoom;
-    const minWX = this.cam.x;
-    const minWY = this.cam.y;
-    const maxWX = minWX + this.width / z;
-    const maxWY = minWY + this.height / z;
-    const startX = Math.floor(minWX / step) * step;
-    const startY = Math.floor(minWY / step) * step;
+    const rot = this.cam.rot || 0;
+    const hw = this.width * 0.5;
+    const hh = this.height * 0.5;
+    const wcx = this.cam.x + hw / z;
+    const wcy = this.cam.y + hh / z;
+    const vr = this.getVisibleWorldRect();
+    const startX = Math.floor(vr.minX / step) * step;
+    const startY = Math.floor(vr.minY / step) * step;
     const major = step * 4;
 
     ctx.save();
-    ctx.lineWidth = 1;
+    ctx.translate(hw, hh);
+    if (rot !== 0) ctx.rotate(rot);
+    ctx.scale(z, z);
+    ctx.translate(-wcx, -wcy);
+    ctx.lineWidth = 1 / z;
+
     // Minor grid lines
     ctx.strokeStyle = 'rgba(255,255,255,0.045)';
     ctx.beginPath();
-    for (let wx = startX; wx <= maxWX; wx += step) {
-      const sx = Math.round((wx - minWX) * z) + 0.5;
-      ctx.moveTo(sx, 0);
-      ctx.lineTo(sx, this.height);
+    for (let wx = startX; wx <= vr.maxX; wx += step) {
+      ctx.moveTo(wx, vr.minY);
+      ctx.lineTo(wx, vr.maxY);
     }
-    for (let wy = startY; wy <= maxWY; wy += step) {
-      const sy = Math.round((wy - minWY) * z) + 0.5;
-      ctx.moveTo(0, sy);
-      ctx.lineTo(this.width, sy);
+    for (let wy = startY; wy <= vr.maxY; wy += step) {
+      ctx.moveTo(vr.minX, wy);
+      ctx.lineTo(vr.maxX, wy);
     }
     ctx.stroke();
 
     // Major grid lines
     ctx.strokeStyle = 'rgba(255,255,255,0.095)';
     ctx.beginPath();
-    for (let wx = Math.floor(minWX / major) * major; wx <= maxWX; wx += major) {
-      const sx = Math.round((wx - minWX) * z) + 0.5;
-      ctx.moveTo(sx, 0);
-      ctx.lineTo(sx, this.height);
+    for (let wx = Math.floor(vr.minX / major) * major; wx <= vr.maxX; wx += major) {
+      ctx.moveTo(wx, vr.minY);
+      ctx.lineTo(wx, vr.maxY);
     }
-    for (let wy = Math.floor(minWY / major) * major; wy <= maxWY; wy += major) {
-      const sy = Math.round((wy - minWY) * z) + 0.5;
-      ctx.moveTo(0, sy);
-      ctx.lineTo(this.width, sy);
+    for (let wy = Math.floor(vr.minY / major) * major; wy <= vr.maxY; wy += major) {
+      ctx.moveTo(vr.minX, wy);
+      ctx.lineTo(vr.maxX, wy);
     }
     ctx.stroke();
 
     // World origin axes (subtle blue crosshair)
     ctx.strokeStyle = 'rgba(108, 142, 255, 0.28)';
     ctx.beginPath();
-    if (minWX <= 0 && maxWX >= 0) {
-      const ox = Math.round(-minWX * z) + 0.5;
-      ctx.moveTo(ox, 0); ctx.lineTo(ox, this.height);
+    if (vr.minX <= 0 && vr.maxX >= 0) {
+      ctx.moveTo(0, vr.minY); ctx.lineTo(0, vr.maxY);
     }
-    if (minWY <= 0 && maxWY >= 0) {
-      const oy = Math.round(-minWY * z) + 0.5;
-      ctx.moveTo(0, oy); ctx.lineTo(this.width, oy);
+    if (vr.minY <= 0 && vr.maxY >= 0) {
+      ctx.moveTo(vr.minX, 0); ctx.lineTo(vr.maxX, 0);
     }
     ctx.stroke();
     ctx.restore();
@@ -2256,10 +3726,17 @@ class PhotonLabApp {
     if (this.settings.showGrid) this.drawGrid(ctx);
 
     const z = this.cam.zoom;
+    const rot = this.cam.rot || 0;
     const invZ = 1 / z;
+    const hw = this.width * 0.5;
+    const hh = this.height * 0.5;
+    const wcx = this.cam.x + hw / z;
+    const wcy = this.cam.y + hh / z;
     ctx.save();
-    ctx.translate(-this.cam.x * z, -this.cam.y * z);
+    ctx.translate(hw, hh);
+    if (rot !== 0) ctx.rotate(rot);
     ctx.scale(z, z);
+    ctx.translate(-wcx, -wcy);
 
     if (this.settings.showRayInspector) {
       ctx.save();
@@ -2320,8 +3797,14 @@ class PhotonLabApp {
         const pts = parabolicMirrorPoints(m, 64);
         if (!pts) continue;
         const isSel = this.isRefSelected('mirror', m.id);
+        const col = m.color || [1, 1, 1];
+        const isColored = col[0] < 0.985 || col[1] < 0.985 || col[2] < 0.985;
         ctx.save();
-        ctx.strokeStyle = isSel ? '#6c8eff' : 'rgba(255, 235, 190, 0.58)';
+        ctx.strokeStyle = isSel
+          ? '#6c8eff'
+          : isColored
+          ? `rgba(${Math.round(col[0] * 255)},${Math.round(col[1] * 255)},${Math.round(col[2] * 255)},0.78)`
+          : 'rgba(255, 235, 190, 0.58)';
         ctx.lineWidth = (isSel ? 2.4 : 1.6) * invZ;
         ctx.beginPath();
         ctx.moveTo(pts[0].x, pts[0].y);
@@ -2340,9 +3823,10 @@ class PhotonLabApp {
         const v = prismVertices(p);
         if (!v) continue;
         const isSel = this.isRefSelected('prism', p.id);
+        const oc = this.objectOverlayColors(p, isSel);
         ctx.save();
-        ctx.strokeStyle = isSel ? '#6c8eff' : 'rgba(220, 235, 255, 0.55)';
-        ctx.fillStyle = 'rgba(180, 210, 255, 0.05)';
+        ctx.strokeStyle = oc.stroke;
+        ctx.fillStyle = oc.fill;
         ctx.lineWidth = (isSel ? 2.2 : 1.3) * invZ;
         ctx.beginPath();
         ctx.moveTo(v[0].x, v[0].y);
@@ -2372,9 +3856,10 @@ class PhotonLabApp {
 
       for (const c of this.scene.circles) {
         const isSel = this.isRefSelected('circle', c.id);
+        const oc = this.objectOverlayColors(c, isSel);
         ctx.save();
-        ctx.strokeStyle = isSel ? '#6c8eff' : 'rgba(220, 240, 255, 0.52)';
-        ctx.fillStyle = 'rgba(180, 220, 255, 0.04)';
+        ctx.strokeStyle = oc.stroke;
+        ctx.fillStyle = oc.fill;
         ctx.lineWidth = (isSel ? 2.2 : 1.3) * invZ;
         ctx.beginPath();
         ctx.arc(c.cx, c.cy, c.r, 0, Math.PI * 2);
@@ -2383,6 +3868,235 @@ class PhotonLabApp {
         if (isSel && showHandles) this.drawHandle(ctx, c.cx + c.r, c.cy);
         ctx.restore();
       }
+
+      // Multi-slit / Aperture blockers
+      for (const ap of this.scene.apertures || []) {
+        const isSel = this.isRefSelected('aperture', ap.id);
+        const segs = compileApertureSegments(ap);
+        ctx.save();
+        ctx.strokeStyle = isSel ? '#6c8eff' : 'rgba(255, 210, 130, 0.5)';
+        ctx.lineWidth = 1 * invZ;
+        ctx.setLineDash([4 * invZ, 4 * invZ]);
+        ctx.beginPath();
+        ctx.moveTo(ap.x0, ap.y0);
+        ctx.lineTo(ap.x1, ap.y1);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = isSel
+          ? '#6c8eff'
+          : `rgba(${Math.round((ap.color?.[0] ?? 1) * 255)},${Math.round((ap.color?.[1] ?? 1) * 255)},${Math.round((ap.color?.[2] ?? 1) * 255)},0.85)`;
+        ctx.lineWidth = (isSel ? 3.2 : 2.6) * invZ;
+        ctx.beginPath();
+        for (const seg of segs) {
+          ctx.moveTo(seg.x0, seg.y0);
+          ctx.lineTo(seg.x1, seg.y1);
+        }
+        ctx.stroke();
+        if (isSel && showHandles) {
+          this.drawHandle(ctx, ap.x0, ap.y0);
+          this.drawHandle(ctx, ap.x1, ap.y1);
+          this.drawRotHandle(ctx, ap);
+        }
+        ctx.restore();
+      }
+
+      // Custom Bezier Glass / Lens shapes
+      for (const sh of this.scene.shapes || []) {
+        const nodes = sh.nodes || [];
+        if (nodes.length < 2) continue;
+        const isSel = this.isRefSelected('shape', sh.id);
+        const oc = this.objectOverlayColors(sh, isSel);
+        ctx.save();
+        ctx.strokeStyle = sh.closed ? oc.stroke : (isSel ? '#6c8eff' : `rgba(${Math.round((sh.color?.[0] ?? 1) * 255)},${Math.round((sh.color?.[1] ?? 1) * 255)},${Math.round((sh.color?.[2] ?? 1) * 255)},0.7)`);
+        ctx.fillStyle = sh.closed ? oc.fill : 'none';
+        ctx.lineWidth = (isSel ? 2.2 : 1.5) * invZ;
+        ctx.beginPath();
+        ctx.moveTo(nodes[0].x, nodes[0].y);
+        const spans = sh.closed && this.shapeCanClose(nodes) ? nodes.length : nodes.length - 1;
+        for (let i = 0; i < spans; i++) {
+          const a = nodes[i], b = nodes[(i + 1) % nodes.length];
+          ctx.bezierCurveTo(
+            a.x + (a.ox || 0), a.y + (a.oy || 0),
+            b.x + (b.ix || 0), b.y + (b.iy || 0),
+            b.x, b.y
+          );
+        }
+        if (sh.closed && this.shapeCanClose(nodes)) {
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.stroke();
+        if (isSel && showHandles) {
+          for (const n of nodes) {
+            if (Math.hypot(n.ix || 0, n.iy || 0) > 1) {
+              ctx.strokeStyle = 'rgba(108, 225, 255, 0.65)';
+              ctx.lineWidth = invZ;
+              ctx.beginPath();
+              ctx.moveTo(n.x, n.y);
+              ctx.lineTo(n.x + n.ix, n.y + n.iy);
+              ctx.stroke();
+              this.drawHandle(ctx, n.x + n.ix, n.y + n.iy, '#55f0c3');
+            }
+            if (Math.hypot(n.ox || 0, n.oy || 0) > 1) {
+              ctx.strokeStyle = 'rgba(108, 225, 255, 0.65)';
+              ctx.lineWidth = invZ;
+              ctx.beginPath();
+              ctx.moveTo(n.x, n.y);
+              ctx.lineTo(n.x + n.ox, n.y + n.oy);
+              ctx.stroke();
+              this.drawHandle(ctx, n.x + n.ox, n.y + n.oy, '#55f0c3');
+            }
+            this.drawHandle(ctx, n.x, n.y, '#ffffff');
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    // Active Bezier Pen draft preview
+    if (this.penDraft && this.penDraft.nodes.length > 0) {
+      const nodes = this.penDraft.nodes;
+      ctx.save();
+      ctx.strokeStyle = '#6ce1ff';
+      ctx.lineWidth = 1.8 * invZ;
+      ctx.beginPath();
+      ctx.moveTo(nodes[0].x, nodes[0].y);
+      for (let i = 0; i < nodes.length - 1; i++) {
+        const a = nodes[i], b = nodes[i + 1];
+        ctx.bezierCurveTo(
+          a.x + (a.ox || 0), a.y + (a.oy || 0),
+          b.x + (b.ix || 0), b.y + (b.iy || 0),
+          b.x, b.y
+        );
+      }
+      ctx.stroke();
+      // Dashed preview segment to cursor (uses exact start-node incoming handle when closing!)
+      if (this.penDraft.dragNodeIdx < 0) {
+        const last = nodes[nodes.length - 1];
+        const cp2x = this.penDraft.hoverStart ? nodes[0].x + (nodes[0].ix || 0) : this.penDraft.cursorX;
+        const cp2y = this.penDraft.hoverStart ? nodes[0].y + (nodes[0].iy || 0) : this.penDraft.cursorY;
+        ctx.strokeStyle = this.penDraft.hoverStart ? '#ffd86b' : 'rgba(108, 225, 255, 0.6)';
+        ctx.setLineDash([4 * invZ, 3 * invZ]);
+        ctx.beginPath();
+        ctx.moveTo(last.x, last.y);
+        ctx.bezierCurveTo(
+          last.x + (last.ox || 0), last.y + (last.oy || 0),
+          cp2x, cp2y,
+          this.penDraft.cursorX, this.penDraft.cursorY
+        );
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (Math.hypot(n.ix || 0, n.iy || 0) > 1) {
+          ctx.strokeStyle = 'rgba(85, 240, 195, 0.65)';
+          ctx.lineWidth = invZ;
+          ctx.beginPath();
+          ctx.moveTo(n.x, n.y);
+          ctx.lineTo(n.x + n.ix, n.y + n.iy);
+          ctx.stroke();
+          this.drawHandle(ctx, n.x + n.ix, n.y + n.iy, '#55f0c3');
+        }
+        if (Math.hypot(n.ox || 0, n.oy || 0) > 1) {
+          ctx.strokeStyle = 'rgba(85, 240, 195, 0.65)';
+          ctx.lineWidth = invZ;
+          ctx.beginPath();
+          ctx.moveTo(n.x, n.y);
+          ctx.lineTo(n.x + n.ox, n.y + n.oy);
+          ctx.stroke();
+          this.drawHandle(ctx, n.x + n.ox, n.y + n.oy, '#55f0c3');
+        }
+        this.drawHandle(ctx, n.x, n.y, i === 0 && this.penDraft.hoverStart ? '#ffd86b' : '#ffffff');
+      }
+      if (this.shapeCanClose(nodes) && this.penDraft.hoverStart) {
+        ctx.strokeStyle = '#ffd86b';
+        ctx.lineWidth = 1.6 * invZ;
+        ctx.beginPath();
+        ctx.arc(nodes[0].x, nodes[0].y, 9 * invZ, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Live Laser Pointer Probe ray (overlays shown only when selected or using Laser tool)
+    if (this.scene.probe?.enabled && this.probeCache) {
+      const pr = this.scene.probe;
+      const probeActive = this.selected?.kind === 'probe' || this.tool === 'laser';
+      const pc = this.probeCache.color.map((v) => Math.round(clamp(v, 0, 1) * 255));
+      const pHex = `rgb(${pc[0]},${pc[1]},${pc[2]})`;
+      ctx.save();
+      if (this.probeCache.pts.length >= 2) {
+        ctx.strokeStyle = pHex;
+        ctx.shadowColor = pHex;
+        ctx.shadowBlur = probeActive ? 8 : 5;
+        ctx.globalAlpha = probeActive ? 1.0 : 0.78;
+        ctx.lineWidth = (probeActive ? 2.0 : 1.6) * invZ;
+        ctx.beginPath();
+        ctx.moveTo(this.probeCache.pts[0].x, this.probeCache.pts[0].y);
+        for (let i = 1; i < this.probeCache.pts.length; i++) {
+          ctx.lineTo(this.probeCache.pts[i].x, this.probeCache.pts[i].y);
+        }
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.globalAlpha = 1.0;
+      }
+      if (probeActive) {
+        // Bounce markers + compact readouts
+        ctx.font = `${10 * invZ}px sans-serif`;
+        for (const h of this.probeCache.hits) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+          ctx.lineWidth = invZ;
+          ctx.beginPath();
+          ctx.moveTo(h.x - h.nx * 7 * invZ, h.y - h.ny * 7 * invZ);
+          ctx.lineTo(h.x + h.nx * 10 * invZ, h.y + h.ny * 10 * invZ);
+          ctx.stroke();
+
+          ctx.fillStyle = h.tir ? '#ff5f6d' : '#0b0e16';
+          ctx.strokeStyle = h.tir ? '#ffffff' : pHex;
+          ctx.lineWidth = 1.3 * invZ;
+          ctx.beginPath();
+          ctx.arc(h.x, h.y, 7 * invZ, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(h.index), h.x, h.y + 0.3 * invZ);
+
+          if (h.index <= 8) {
+            const tag = h.tir
+              ? `TIR ${h.angleDeg.toFixed(1)}°`
+              : `${h.angleDeg.toFixed(1)}° ${h.n1.toFixed(2)}→${h.n2.toFixed(2)}`;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'bottom';
+            ctx.fillStyle = h.tir ? '#ff8b94' : 'rgba(240, 246, 255, 0.9)';
+            ctx.fillText(tag, h.x + 9 * invZ, h.y - 4 * invZ);
+          }
+        }
+        // Aim handle
+        const rad = ((pr.angle ?? 0) * Math.PI) / 180;
+        const ax = pr.x + Math.cos(rad) * 44 * invZ;
+        const ay = pr.y + Math.sin(rad) * 44 * invZ;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+        ctx.lineWidth = 1.3 * invZ;
+        ctx.beginPath();
+        ctx.moveTo(pr.x, pr.y);
+        ctx.lineTo(ax, ay);
+        ctx.stroke();
+        this.drawHandle(ctx, ax, ay, pHex);
+      }
+      // Subtle emitter dot always clickable to reselect
+      ctx.fillStyle = pHex;
+      ctx.strokeStyle = probeActive ? '#ffffff' : 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = (probeActive ? 1.6 : 1.0) * invZ;
+      ctx.globalAlpha = probeActive ? 1.0 : 0.65;
+      ctx.beginPath();
+      ctx.arc(pr.x, pr.y, (probeActive ? 5.2 : 3.6) * invZ, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
     }
 
     // Light indicators (hidden cleanly when deselected)
@@ -2539,6 +4253,43 @@ class PhotonLabApp {
     return [s, e, ac];
   }
 
+  objectOverlayColors(obj, isSel) {
+    const col = obj?.color || [1, 1, 1];
+    const r = Math.round(clamp(col[0] ?? 1, 0, 1) * 255);
+    const g = Math.round(clamp(col[1] ?? 1, 0, 1) * 255);
+    const b = Math.round(clamp(col[2] ?? 1, 0, 1) * 255);
+    const t = clamp(obj?.transmissive ?? 1, 0, 1);
+    const d = clamp(obj?.diffuse ?? 0, 0, 1);
+    const rf = clamp(obj?.reflective ?? 0, 0, 1);
+    const isColored = col[0] < 0.985 || col[1] < 0.985 || col[2] < 0.985;
+    let fill;
+    if (t > 0.01) {
+      if (isColored) {
+        fill = `rgba(${r}, ${g}, ${b}, ${(0.14 + 0.14 * t).toFixed(3)})`;
+      } else {
+        fill = `rgba(195, 220, 255, ${(0.04 + 0.03 * t).toFixed(3)})`;
+      }
+    } else if (d > 0.01) {
+      fill = `rgba(${r}, ${g}, ${b}, ${(0.08 + 0.16 * d).toFixed(3)})`;
+    } else if (rf > 0.01) {
+      fill = `rgba(${r}, ${g}, ${b}, ${(0.05 + 0.07 * rf).toFixed(3)})`;
+    } else {
+      fill = 'rgba(18, 20, 28, 0.42)';
+    }
+    const stroke = isSel
+      ? '#6c8eff'
+      : isColored
+      ? `rgba(${r}, ${g}, ${b}, ${t > 0.01 ? 0.68 : 0.78})`
+      : t > 0.01
+      ? 'rgba(220, 235, 255, 0.56)'
+      : d > 0.01
+      ? 'rgba(235, 238, 245, 0.72)'
+      : rf > 0.01
+      ? 'rgba(240, 246, 255, 0.85)'
+      : 'rgba(170, 178, 198, 0.5)';
+    return { fill, stroke };
+  }
+
   drawLensOutline(ctx, lens, isSel) {
     const dx = lens.x1 - lens.x0, dy = lens.y1 - lens.y0;
     const L = Math.hypot(dx, dy);
@@ -2554,8 +4305,9 @@ class PhotonLabApp {
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(angle);
-    ctx.strokeStyle = isSel ? '#6c8eff' : 'rgba(220, 235, 255, 0.5)';
-    ctx.fillStyle = 'rgba(180, 215, 255, 0.05)';
+    const oc = this.objectOverlayColors(lens, isSel);
+    ctx.strokeStyle = oc.stroke;
+    ctx.fillStyle = oc.fill;
     ctx.lineWidth = (isSel ? 2.2 : 1.3) * invZ;
     ctx.beginPath();
     if (tt < 0.5) {
@@ -2603,7 +4355,9 @@ class PhotonLabApp {
       this.scene.lenses.length +
       this.scene.prisms.length +
       this.scene.mirrors.length +
-      this.scene.circles.length;
+      this.scene.circles.length +
+      (this.scene.apertures?.length || 0) +
+      (this.scene.shapes?.length || 0);
     document.getElementById('statRays').textContent = this.raysTraced.toLocaleString();
     document.getElementById('statSpeed').textContent = speed.toLocaleString();
     document.getElementById('statFPS').textContent = String(this.lastFPS);

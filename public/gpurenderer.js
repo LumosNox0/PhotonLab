@@ -30,6 +30,7 @@ out vec4 vS1;
 out vec4 vS2;
 out vec4 vSegA; // p0.xy, p1.xy
 out vec4 vSegC; // rgb.xyz, valid (1 or 0)
+out vec4 vSegE; // optical depth ext.xyz * bestT along segment
 
 uniform sampler2D uData; // Packed scene DataTexture (width=4096 or 256 per row)
 uniform int uSegOff, uSegCount;
@@ -45,6 +46,8 @@ uniform int uBandCount;
 uniform int uContinuous;
 uniform int uUseFresnel;
 uniform float uDispersionStrength;
+uniform float uBgIor;
+uniform float uBgDispersion;
 uniform int uBandOff;
 uniform vec3 uSpecNorm;
 uniform int uTexW;
@@ -166,7 +169,7 @@ void main() {
   if (uBounce == 0) {
     if (uLightCount <= 0 || uTotalWeight <= 0.0) {
       vS0 = vec4(0.0); vS1 = vec4(0.0); vS2 = vec4(1.0, 0.0, -1.0, -1.0);
-      vSegA = vec4(0.0); vSegC = vec4(0.0);
+      vSegA = vec4(0.0); vSegC = vec4(0.0); vSegE = vec4(0.0);
       return;
     }
     float pick = rand01(rng) * uTotalWeight;
@@ -216,7 +219,7 @@ void main() {
       col = lCol;
     }
 
-    medium = 1.0;
+    medium = uBgIor + dispersionOffset(lambda, uBgDispersion);
     insideType = 0;
     insideIdx = -1;
     lastHit = -1;
@@ -233,7 +236,7 @@ void main() {
     if (insideType == 0) {
       for (int k = 0; k < 64; k++) {
         if (k >= uCircCount) break;
-        vec4 cd0 = fetchTex(uCircOff + k * 3); // cx, cy, r2sq, ior
+        vec4 cd0 = fetchTex(uCircOff + k * 4); // cx, cy, r2sq, ior
         vec2 dc = pos - cd0.xy;
         if (dot(dc, dc) < cd0.z) {
           medium = cd0.w + dispersionOffset(lambda, uDispersionStrength);
@@ -243,28 +246,78 @@ void main() {
         }
       }
     }
+    if (insideType == 0 && uPrismCount > 0) {
+      uint parityLo = 0u;
+      uint parityHi = 0u;
+      for (int i = 0; i < 4096; i++) {
+        if (i >= uSegCount) break;
+        int base = uSegOff + i * 5;
+        vec4 s1 = fetchTex(base + 1);
+        int flags = int(floor(s1.w + 0.5));
+        if ((flags & 8) == 0) continue;
+        vec4 s0 = fetchTex(base);
+        bool above0 = s0.y > pos.y;
+        bool above1 = s0.w > pos.y;
+        if (above0 == above1) continue;
+        float dy = s0.w - s0.y;
+        if (abs(dy) < 1e-12) continue;
+        float xHit = s0.x + ((s0.z - s0.x) * (pos.y - s0.y)) / dy;
+        if (pos.x < xHit) {
+          vec4 s3 = fetchTex(base + 3);
+          int pid = int(floor(s3.w + 0.5));
+          if (pid >= 0 && pid < 32) parityLo ^= (1u << uint(pid));
+          else if (pid >= 32 && pid < 64) parityHi ^= (1u << uint(pid - 32));
+        }
+      }
+      if (parityLo != 0u || parityHi != 0u) {
+        int foundPid = -1;
+        for (int p = 0; p < 64; p++) {
+          if (p >= uPrismCount) break;
+          bool inP = (p < 32) ? ((parityLo & (1u << uint(p))) != 0u) : ((parityHi & (1u << uint(p - 32))) != 0u);
+          if (inP) { foundPid = p; break; }
+        }
+        if (foundPid >= 0) {
+          // Retrieve IOR from the first segment matching foundPid
+          for (int i = 0; i < 4096; i++) {
+            if (i >= uSegCount) break;
+            int base = uSegOff + i * 5;
+            vec4 s1 = fetchTex(base + 1);
+            if ((int(floor(s1.w + 0.5)) & 8) == 0) continue;
+            vec4 s3 = fetchTex(base + 3);
+            if (int(floor(s3.w + 0.5)) == foundPid) {
+              medium = s1.z + dispersionOffset(lambda, uDispersionStrength);
+              insideType = 3;
+              insideIdx = foundPid;
+              break;
+            }
+          }
+        }
+      }
+    }
   }
 
   if (col.r + col.g + col.b < 1e-4) {
     vS0 = vec4(pos, dir); vS1 = vec4(0.0, 0.0, 0.0, lambda); vS2 = vec4(medium, float(insideType), float(insideIdx), -1.0);
-    vSegA = vec4(0.0); vSegC = vec4(0.0);
+    vSegA = vec4(0.0); vSegC = vec4(0.0); vSegE = vec4(0.0);
     return;
   }
 
   float bandOff = dispersionOffset(lambda, uDispersionStrength);
+  float bgN = uBgIor + dispersionOffset(lambda, uBgDispersion);
   float bestT = 1e20;
+  float bestU = 0.0;
   int hitType = 0; // 1=seg, 2=lens, 3=circle, 4=para
   int hitIdx = -1;
   vec2 hitN = vec2(0.0, 1.0);
   int hitSub = -1; // lens side or prism id
 
-  // 1. Intersect segments (walls, prisms, gratings, sensors)
-  for (int i = 0; i < 256; i++) {
+  // 1. Intersect segments (walls, prisms, custom Bezier shapes, apertures, gratings, sensors)
+  for (int i = 0; i < 4096; i++) {
     if (i >= uSegCount) break;
     if (i == lastHit) continue;
-    int base = uSegOff + i * 4;
+    int base = uSegOff + i * 5;
     vec4 s0 = fetchTex(base);     // x0, y0, x1, y1
-    vec4 s1 = fetchTex(base + 1); // xn, yn, ior, flags(1=bound,2=grating,4=sensor,8=prism)
+    vec4 s1 = fetchTex(base + 1); // xn, yn, ior, flags(1=bound,2=grating,4=sensor,8=prism,16=smoothN)
     vec2 e = s0.zw - s0.xy;
     float denom = dir.x * e.y - dir.y * e.x;
     if (abs(denom) < 1e-9) continue;
@@ -275,6 +328,7 @@ void main() {
       float u = (dir.x * ap.y - dir.y * ap.x) * invD;
       if (u >= -1e-4 && u <= 1.0001) {
         bestT = t;
+        bestU = clamp(u, 0.0, 1.0);
         hitType = 1;
         hitIdx = i;
         hitN = s1.xy;
@@ -302,20 +356,21 @@ void main() {
     float k = p2.x;
 
     float ts0 = -1.0, ts1 = -1.0;
-    if (abs(sag) < 0.05) {
+    if (abs(k) < 1e-10) {
       if (abs(dv) > 1e-8) ts0 = -v0 / dv;
     } else {
       float A = k * du * du;
       float B = dv + 2.0 * k * u0 * du;
       float C = v0 + k * u0 * u0 - sag;
-      if (abs(A) < 1e-10) {
-        if (abs(B) > 1e-8) ts0 = -C / B;
+      if (abs(A) < 1e-12) {
+        if (abs(B) > 1e-10) ts0 = -C / B;
       } else {
         float disc = B * B - 4.0 * A * C;
         if (disc >= 0.0) {
           float sq = sqrt(disc);
-          ts0 = (-B - sq) / (2.0 * A);
-          ts1 = (-B + sq) / (2.0 * A);
+          float q = -0.5 * (B + (B >= 0.0 ? sq : -sq));
+          ts0 = q / A;
+          ts1 = (abs(q) > 1e-12) ? (C / q) : -1.0;
         }
       }
     }
@@ -340,7 +395,7 @@ void main() {
   // 3. Intersect analytic circles
   for (int i = 0; i < 64; i++) {
     if (i >= uCircCount) break;
-    vec4 c0 = fetchTex(uCircOff + i * 3); // cx, cy, r2sq, ior
+    vec4 c0 = fetchTex(uCircOff + i * 4); // cx, cy, r2sq, ior
     vec2 oc = pos - c0.xy;
     float b = dot(oc, dir);
     float c = dot(oc, oc) - c0.z;
@@ -350,7 +405,7 @@ void main() {
     float r = sqrt(c0.z);
     for (int j = 0; j < 2; j++) {
       float t = (j == 0) ? (-b - sq) : (-b + sq);
-      if (t > 2e-2 && t < bestT) {
+      if (t > 3e-3 && t < bestT) {
         vec2 hp = pos + dir * t;
         bestT = t;
         hitType = 3;
@@ -386,7 +441,7 @@ void main() {
         for (int j = 0; j < 2; j++) {
           float px = (j == 0) ? d2.y : d2.z;
           float t = (px - lo.x) / ld.x;
-          if (t > 2e-2 && t < bestT) {
+          if (t > 3e-3 && t < bestT) {
             float hy = lo.y + ld.y * t;
             if (abs(hy) <= a) {
               bestT = t;
@@ -414,7 +469,7 @@ void main() {
       float sq = sqrt(disc);
       for (int j = 0; j < 2; j++) {
         float t = (j == 0) ? (-b - sq) : (-b + sq);
-        if (t <= 2e-2 || t >= bestT) continue;
+        if (t <= 3e-3 || t >= bestT) continue;
         float hx = lo.x + ld.x * t;
         float hy = lo.y + ld.y * t;
         if (abs(hy) > a) continue;
@@ -439,7 +494,7 @@ void main() {
     if (isPlano && abs(ld.x) > 1e-8) {
       float fx = isConvex ? 0.0 : d2.z;
       float t = (fx - lo.x) / ld.x;
-      if (t > 2e-2 && t < bestT) {
+      if (t > 3e-3 && t < bestT) {
         float hy = lo.y + ld.y * t;
         if (abs(hy) <= a) {
           bestT = t;
@@ -458,7 +513,7 @@ void main() {
       for (int sgn = -1; sgn <= 1; sgn += 2) {
         float ey = float(sgn) * a;
         float t = (ey - lo.y) / ld.y;
-        if (t > 2e-2 && t < bestT) {
+        if (t > 3e-3 && t < bestT) {
           float hx = lo.x + ld.x * t;
           if (hx >= minX - 1e-3 && hx <= maxX + 1e-3) {
             bestT = t;
@@ -474,25 +529,24 @@ void main() {
 
   if (hitType == 0 || bestT > 1e19) {
     vS0 = vec4(pos, dir); vS1 = vec4(0.0, 0.0, 0.0, lambda); vS2 = vec4(medium, float(insideType), float(insideIdx), -1.0);
-    vSegA = vec4(0.0); vSegC = vec4(0.0);
+    vSegA = vec4(0.0); vSegC = vec4(0.0); vSegE = vec4(0.0);
     return;
   }
 
   vec2 nextPos = pos + dir * bestT;
+  // Beer-Lambert volumetric absorption continuously along the ray segment inside tinted glass
+  vec3 extDist = vec3(0.0);
+  if (insideType == 1 && insideIdx >= 0) {
+    extDist = fetchTex(uLensOff + insideIdx * 6 + 5).xyz * bestT;
+  } else if (insideType == 2 && insideIdx >= 0) {
+    extDist = fetchTex(uCircOff + insideIdx * 4 + 3).xyz * bestT;
+  } else if (insideType == 3 && insideIdx >= 0 && insideIdx < uPrismCount) {
+    extDist = fetchTex(uPrismOff + insideIdx).xyz * bestT;
+  }
   vSegA = vec4(pos, nextPos);
   vSegC = vec4(col, 1.0);
-
-  // Beer-Lambert volumetric absorption while traveling inside tinted glass body
-  if (insideType == 1 && insideIdx >= 0) {
-    vec4 ext = fetchTex(uLensOff + insideIdx * 6 + 5);
-    col *= exp(-ext.xyz * bestT);
-  } else if (insideType == 2 && insideIdx >= 0) {
-    vec4 ext = fetchTex(uCircOff + insideIdx * 3 + 2);
-    col *= exp(-ext.xyz * bestT);
-  } else if (insideType == 3 && insideIdx >= 0 && insideIdx < uPrismCount) {
-    vec4 ext = fetchTex(uPrismOff + insideIdx);
-    col *= exp(-ext.xyz * bestT);
-  }
+  vSegE = vec4(extDist, 0.0);
+  col *= exp(-extDist);
 
   // Extract material properties for the hit primitive
   float d1 = 0.0, r2 = 0.0, t3 = 0.0, baseIor = 1.0;
@@ -503,12 +557,18 @@ void main() {
   int nextLastHit = -1;
 
   if (hitType == 1) {
-    int base = uSegOff + hitIdx * 4;
+    int base = uSegOff + hitIdx * 5;
     vec4 s1 = fetchTex(base + 1); // xn, yn, ior, flags
     vec4 s2 = fetchTex(base + 2); // d1, r2, t3, gratingLines
     vec4 s3 = fetchTex(base + 3); // cr, cg, cb, bodyId
     baseIor = s1.z;
-    segFlags = int(s1.w + 0.5);
+    segFlags = int(floor(s1.w + 0.5));
+    if ((segFlags & 16) != 0) {
+      vec4 s4 = fetchTex(base + 4); // nx0, ny0, nx1, ny1
+      vec2 sn = mix(s4.xy, s4.zw, bestU);
+      float sl = length(sn);
+      if (sl > 1e-5) hitN = sn / sl;
+    }
     d1 = s2.x; r2 = s2.y; t3 = s2.z; gratingLines = s2.w;
     matCol = s3.xyz;
     prismBodyId = int(floor(s3.w + 0.5));
@@ -525,7 +585,7 @@ void main() {
     baseIor = p2.y; d1 = p2.z; r2 = p2.w; t3 = p3.x; matCol = p3.yzw;
     nextLastHit = 10000 + hitIdx;
   } else if (hitType == 3) {
-    int base = uCircOff + hitIdx * 3;
+    int base = uCircOff + hitIdx * 4;
     vec4 c0 = fetchTex(base);
     vec4 c1 = fetchTex(base + 1); // d1, r2, t3, 0
     vec4 c2 = fetchTex(base + 2); // cr, cg, cb, 0
@@ -546,11 +606,12 @@ void main() {
     vec2 tVec = vec2(-n.y, n.x);
     float sinI = dot(dir, tVec);
     float sinT = sinI + (m * lambda) / dSpacing;
-    if (abs(sinT) > 0.999) {
+    if (abs(sinT) > 0.99) {
       col = vec3(0.0);
     } else {
       float cosT = sqrt(max(0.0, 1.0 - sinT * sinT));
-      dir = normalize(tVec * sinT - n * cosT);
+      float gSign = (t3 > r2) ? -1.0 : 1.0;
+      dir = normalize(tVec * sinT + gSign * n * cosT);
       col *= matCol;
     }
     vS0 = vec4(nextPos + dir * 0.002, dir);
@@ -582,10 +643,10 @@ void main() {
     // Refraction with Schlick Fresnel & TIR
     float n1 = medium;
     float n2;
-    if (hitType == 2) n2 = (insideType == 1 && insideIdx == hitIdx) ? 1.0 : targetN;
-    else if (hitType == 3) n2 = (insideType == 2 && insideIdx == hitIdx) ? 1.0 : targetN;
-    else if (hitType == 1 && (segFlags & 8) != 0) n2 = (insideType == 3 && insideIdx == prismBodyId) ? 1.0 : targetN;
-    else n2 = entering ? targetN : 1.0;
+    if (hitType == 2) n2 = (insideType == 1 && insideIdx == hitIdx) ? bgN : targetN;
+    else if (hitType == 3) n2 = (insideType == 2 && insideIdx == hitIdx) ? bgN : targetN;
+    else if (hitType == 1 && (segFlags & 8) != 0) n2 = (insideType == 3 && insideIdx == prismBodyId) ? bgN : targetN;
+    else n2 = entering ? targetN : bgN;
 
     float fres = (uUseFresnel == 1) ? schlickFresnel(cosI, n1, n2) : 0.0;
     if (uUseFresnel == 1 && rand01(rng) < fres) {
@@ -618,7 +679,7 @@ void main() {
     col = vec3(0.0);
   }
 
-  float nudge = (hitType == 1 || hitType == 4) ? 0.001 : 0.008;
+  float nudge = (hitType == 1 || hitType == 4) ? 0.001 : 0.002;
   vS0 = vec4(nextPos + dir * nudge, dir);
   vS1 = vec4(col, lambda);
   vS2 = vec4(medium, float(insideType), float(insideIdx), float(nextLastHit));
@@ -634,35 +695,61 @@ const LINE_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec4 aSegA; // p0.xy, p1.xy
 layout(location = 1) in vec4 aSegC; // rgb.xyz, valid
+layout(location = 2) in vec4 aSegE; // optical depth ext.xyz * bestT
 
 uniform vec2 uCam;
 uniform float uZoom;
+uniform float uRot;
 uniform vec2 uRes;
 uniform float uEnergyScale;
 
-out vec3 vCol;
+flat out vec3 vCol0;
+flat out vec3 vExtDist;
+out float vSegT;
+
+vec2 worldToScreenPos(vec2 wp, vec2 halfRes, vec2 worldCenter, float cs, float sn) {
+  vec2 d = (wp - worldCenter) * uZoom;
+  return halfRes + vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+}
 
 void main() {
   if (aSegC.w < 0.5) {
     gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-    vCol = vec3(0.0);
+    vCol0 = vec3(0.0);
+    vExtDist = vec3(0.0);
+    vSegT = 0.0;
     return;
   }
-  vec2 wp = (gl_VertexID == 0) ? aSegA.xy : aSegA.zw;
-  vec2 sp = (wp - uCam) * uZoom;
+  vec2 halfRes = uRes * 0.5;
+  vec2 worldCenter = uCam + halfRes / uZoom;
+  float cs = cos(uRot);
+  float sn = sin(uRot);
+  vec2 p0s = worldToScreenPos(aSegA.xy, halfRes, worldCenter, cs, sn);
+  vec2 p1s = worldToScreenPos(aSegA.zw, halfRes, worldCenter, cs, sn);
+  vec2 sp = (gl_VertexID == 0) ? p0s : p1s;
   vec2 ndc = (sp / uRes) * 2.0 - 1.0;
   ndc.y = -ndc.y;
   gl_Position = vec4(ndc, 0.0, 1.0);
-  vCol = aSegC.rgb * uEnergyScale;
+  // Hardware gl.LINES steps along the major axis in screen space, hitting
+  // max(|dx|,|dy|)/length(d) pixels per unit ray length (0.707x at 45° diagonals).
+  // Computing on the rotated screen delta keeps point lights & beams isotropic at any angle.
+  vec2 d = p1s - p0s;
+  float major = max(abs(d.x), abs(d.y));
+  float angleComp = (major > 1e-4) ? (length(d) / major) : 1.0;
+  vCol0 = aSegC.rgb * uEnergyScale * angleComp;
+  vExtDist = aSegE.xyz;
+  vSegT = (gl_VertexID == 0) ? 0.0 : 1.0;
 }
 `;
 
 const LINE_FS = `#version 300 es
 precision highp float;
-in vec3 vCol;
+flat in vec3 vCol0;
+flat in vec3 vExtDist;
+in float vSegT;
 out vec4 outCol;
 void main() {
-  outCol = vec4(vCol, 1.0);
+  outCol = vec4(vCol0 * exp(-vExtDist * clamp(vSegT, 0.0, 1.0)), 1.0);
 }
 `;
 
@@ -936,7 +1023,7 @@ export class PhotonGPURenderer {
             gl,
             TRACE_VS,
             TRACE_FS,
-            ['vS0', 'vS1', 'vS2', 'vSegA', 'vSegC'],
+            ['vS0', 'vS1', 'vS2', 'vSegA', 'vSegC', 'vSegE'],
             gl.INTERLEAVED_ATTRIBS
           );
           this.lineProg = linkProgram(gl, LINE_VS, LINE_FS);
@@ -962,6 +1049,8 @@ export class PhotonGPURenderer {
             continuous: gl.getUniformLocation(this.traceProg, 'uContinuous'),
             useFresnel: gl.getUniformLocation(this.traceProg, 'uUseFresnel'),
             dispersionStrength: gl.getUniformLocation(this.traceProg, 'uDispersionStrength'),
+            bgIor: gl.getUniformLocation(this.traceProg, 'uBgIor'),
+            bgDispersion: gl.getUniformLocation(this.traceProg, 'uBgDispersion'),
             bandOff: gl.getUniformLocation(this.traceProg, 'uBandOff'),
             specNorm: gl.getUniformLocation(this.traceProg, 'uSpecNorm'),
             texW: gl.getUniformLocation(this.traceProg, 'uTexW'),
@@ -969,11 +1058,12 @@ export class PhotonGPURenderer {
           this.uLine = {
             cam: gl.getUniformLocation(this.lineProg, 'uCam'),
             zoom: gl.getUniformLocation(this.lineProg, 'uZoom'),
+            rot: gl.getUniformLocation(this.lineProg, 'uRot'),
             res: gl.getUniformLocation(this.lineProg, 'uRes'),
             energyScale: gl.getUniformLocation(this.lineProg, 'uEnergyScale'),
           };
 
-          // Single interleaved ping-pong buffer per ray: 5 * vec4 = 80 bytes stride
+          // Single interleaved ping-pong buffer per ray: 6 * vec4 = 96 bytes stride
           // Always compatible with every WebGL2 GPU (only 1 TF buffer binding!).
           this.tf = gl.createTransformFeedback();
           this.bufA = gl.createBuffer();
@@ -1004,7 +1094,7 @@ export class PhotonGPURenderer {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    const stride = 5 * 16; // vS0, vS1, vS2, vSegA, vSegC
+    const stride = 6 * 16; // vS0, vS1, vS2, vSegA, vSegC, vSegE
     for (let i = 0; i < 3; i++) {
       gl.enableVertexAttribArray(i);
       gl.vertexAttribPointer(i, 4, gl.FLOAT, false, stride, i * 16);
@@ -1019,13 +1109,16 @@ export class PhotonGPURenderer {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    const stride = 5 * 16;
+    const stride = 6 * 16;
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, stride, 3 * 16); // vSegA
     gl.vertexAttribDivisor(0, 1);
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, 4 * 16); // vSegC
     gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, stride, 5 * 16); // vSegE
+    gl.vertexAttribDivisor(2, 1);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     gl.bindVertexArray(null);
     return vao;
@@ -1035,7 +1128,7 @@ export class PhotonGPURenderer {
     if (this.rayCap >= n) return;
     const gl = this.gl;
     this.rayCap = n;
-    const floats = n * 20; // 5 * vec4 per ray
+    const floats = n * 24; // 6 * vec4 per ray
     const zero = new Float32Array(floats);
     for (const buf of [this.bufA, this.bufB]) {
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -1127,12 +1220,12 @@ export class PhotonGPURenderer {
     const bands = continuous ? [] : buildBands(bandCount, scene.dispersionStrength ?? 0.65, !!scene.accurateDispersion);
 
     const segOff = 0;
-    const segLen = Math.min(256, segments.length);
-    const lensOff = segOff + segLen * 4;
+    const segLen = Math.min(4096, segments.length);
+    const lensOff = segOff + segLen * 5;
     const lensLen = Math.min(64, lenses.length);
     const circOff = lensOff + lensLen * 6;
     const circLen = Math.min(64, circles.length);
-    const paraOff = circOff + circLen * 3;
+    const paraOff = circOff + circLen * 4;
     const paraLen = Math.min(64, parabolas.length);
     const lightOff = paraOff + paraLen * 4;
     const lightLen = Math.min(64, lights.length);
@@ -1150,26 +1243,21 @@ export class PhotonGPURenderer {
       data[o] = a; data[o + 1] = b; data[o + 2] = c; data[o + 3] = d;
     };
 
-    const INV_BEER_DIST = 1 / 120;
+    const INV_BEER_DIST = 1 / 72;
     for (let i = 0; i < segLen; i++) {
       const s = segments[i];
       const flags =
         (s.isBoundary ? 1 : 0) |
         (s.grating ? 2 : 0) |
         (s.sensor ? 4 : 0) |
-        (s.bodyType === 'prism' ? 8 : 0);
-      const base = segOff + i * 4;
+        (s.bodyType === 'prism' ? 8 : 0) |
+        (s.smoothN ? 16 : 0);
+      const base = segOff + i * 5;
       put(base, s.x0, s.y0, s.x1, s.y1);
       put(base + 1, s.xn, s.yn, s.ior ?? 1.5, flags);
       put(base + 2, s.d1 ?? 0, s.r2 ?? 0, s.t3 ?? 0, s.gratingLines ?? 600);
-      if (s.bodyType === 'prism') {
-        const er = s.cr < 0.999 ? -Math.log(Math.max(0.02, s.cr)) * INV_BEER_DIST : 0;
-        const eg = s.cg < 0.999 ? -Math.log(Math.max(0.02, s.cg)) * INV_BEER_DIST : 0;
-        const eb = s.cb < 0.999 ? -Math.log(Math.max(0.02, s.cb)) * INV_BEER_DIST : 0;
-        put(base + 3, er, eg, eb, s.bodyId ?? 0);
-      } else {
-        put(base + 3, s.cr ?? 1, s.cg ?? 1, s.cb ?? 1, -1);
-      }
+      put(base + 3, s.cr ?? 1, s.cg ?? 1, s.cb ?? 1, s.bodyType === 'prism' ? (s.bodyId ?? 0) : -1);
+      put(base + 4, s.nx0 ?? s.xn, s.ny0 ?? s.yn, s.nx1 ?? s.xn, s.ny1 ?? s.yn);
     }
 
     for (let i = 0; i < lensLen; i++) {
@@ -1189,13 +1277,14 @@ export class PhotonGPURenderer {
 
     for (let i = 0; i < circLen; i++) {
       const c = circles[i];
-      const base = circOff + i * 3;
+      const base = circOff + i * 4;
       put(base, c.cx, c.cy, c.r2sq, c.ior ?? 1.5);
       put(base + 1, c.d1 ?? 0, c.r2 ?? 0, c.t3 ?? 1, 0);
+      put(base + 2, c.cr ?? 1, c.cg ?? 1, c.cb ?? 1, 0);
       const er = c.cr < 0.999 ? -Math.log(Math.max(0.02, c.cr)) * INV_BEER_DIST : 0;
       const eg = c.cg < 0.999 ? -Math.log(Math.max(0.02, c.cg)) * INV_BEER_DIST : 0;
       const eb = c.cb < 0.999 ? -Math.log(Math.max(0.02, c.cb)) * INV_BEER_DIST : 0;
-      put(base + 2, er, eg, eb, 0);
+      put(base + 3, er, eg, eb, 0);
     }
 
     for (let i = 0; i < paraLen; i++) {
@@ -1252,6 +1341,8 @@ export class PhotonGPURenderer {
       continuous: continuous ? 1 : 0,
       useFresnel: scene.fresnel ? 1 : 0,
       dispersionStrength: scene.dispersionStrength ?? 0.65,
+      bgIor: Math.max(1.0, Math.min(2.5, scene.bgIor ?? 1.0)),
+      bgDispersion: Math.max(0.0, Math.min(2.0, scene.bgDispersion ?? 0.0)),
       totalWeight,
     };
   }
@@ -1317,6 +1408,8 @@ export class PhotonGPURenderer {
       gl.uniform1i(this.uTrace.continuous, m.continuous);
       gl.uniform1i(this.uTrace.useFresnel, m.useFresnel);
       gl.uniform1f(this.uTrace.dispersionStrength, m.dispersionStrength);
+      gl.uniform1f(this.uTrace.bgIor, m.bgIor);
+      gl.uniform1f(this.uTrace.bgDispersion, m.bgDispersion);
       gl.uniform1i(this.uTrace.bandOff, m.bandOff);
       gl.uniform3f(this.uTrace.specNorm, SPECTRUM_NORM[0], SPECTRUM_NORM[1], SPECTRUM_NORM[2]);
       gl.uniform1i(this.uTrace.texW, this.dataTexW);
@@ -1341,6 +1434,7 @@ export class PhotonGPURenderer {
       gl.useProgram(this.lineProg);
       gl.uniform2f(this.uLine.cam, cam.x, cam.y);
       gl.uniform1f(this.uLine.zoom, cam.zoom);
+      gl.uniform1f(this.uLine.rot, cam.rot || 0);
       gl.uniform2f(this.uLine.res, this.width, this.height);
       gl.uniform1f(this.uLine.energyScale, this.energyScale);
 
