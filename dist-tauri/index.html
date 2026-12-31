@@ -63,18 +63,16 @@
       <div class="tb-divider" aria-hidden="true"></div>
 
       <!-- Right Actions -->
-      <div class="tb-group tb-actions" role="group" aria-label="Help and Panel">
+      <div class="tb-group tb-actions" role="group" aria-label="Help">
         <button class="btn" id="helpHudBtn" title="Keyboard shortcuts (H)">Help</button>
-        <button class="btn tb-icon" id="toggleSidebarBtn" title="Hide sidebar panel (F)" aria-label="Toggle sidebar panel">
-          <svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>
-        </button>
       </div>
     </header>
 
     <!-- Floating Export Menu (fixed-positioned so topbar horizontal scroll never clips it) -->
     <div class="export-menu" id="exportMenu" role="menu">
       <button class="export-item" id="expPng1Btn" role="menuitem"><span>PNG Image (1×)</span><kbd>PNG</kbd></button>
-      <button class="export-item" id="expPng2Btn" role="menuitem"><span>PNG Hi-Res (2×)</span><kbd>PNG</kbd></button>
+      <button class="export-item" id="expPng2Btn" role="menuitem"><span>PNG Hi-Res (2×)</span><kbd>2×</kbd></button>
+      <button class="export-item" id="expPng4Btn" role="menuitem"><span>PNG Ultra (4×)</span><kbd>4×</kbd></button>
       <button class="export-item" id="expSvgBtn" role="menuitem"><span>SVG Vector Diagram</span><kbd>SVG</kbd></button>
       <button class="export-item" id="expJsonBtn" role="menuitem"><span>Scene File</span><kbd>JSON</kbd></button>
       <button class="export-item" id="expCsvBtn" role="menuitem"><span>Sensor Spectrum</span><kbd>CSV</kbd></button>
@@ -83,12 +81,29 @@
     </div>
 
     <div id="mainBody">
-      <!-- Smooth Slide-and-Fade Docked Sidebar -->
+      <div id="dockIndicator" class="dock-indicator" aria-hidden="true"></div>
+      <!-- Draggable, Extensible & Collapsible Sidebar -->
       <aside id="leftColumn" aria-label="Inspector panel">
+        <div class="sidebar-edge-handle" id="sidebarEdgeHandle" title="Drag to resize · Click tab to collapse/expand · Dbl-click to reset width">
+          <button class="sidebar-edge-btn" id="sidebarCollapseTab" type="button" aria-label="Collapse or expand sidebar" title="Collapse / expand sidebar (F)">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5L4 6l3.5 3.5"/></svg>
+          </button>
+        </div>
+        <div class="float-resize float-resize-w" data-sidebar-resize="w" aria-hidden="true"></div>
+        <div class="float-resize float-resize-e" data-sidebar-resize="e" aria-hidden="true"></div>
+        <div class="float-resize float-resize-s" data-sidebar-resize="s" aria-hidden="true"></div>
+        <div class="float-resize float-resize-sw" data-sidebar-resize="sw" aria-hidden="true"></div>
+        <div class="float-resize float-resize-se" data-sidebar-resize="se" aria-hidden="true"></div>
         <div class="sidebar-inner">
-          <div class="panel-header">
+          <div class="panel-header" id="sidebarHeader" title="Drag to move or detach · Double-click to collapse">
+            <span class="drag-grip" aria-hidden="true">
+              <svg viewBox="0 0 10 14"><circle cx="3" cy="3" r="1.05"/><circle cx="7" cy="3" r="1.05"/><circle cx="3" cy="7" r="1.05"/><circle cx="7" cy="7" r="1.05"/><circle cx="3" cy="11" r="1.05"/><circle cx="7" cy="11" r="1.05"/></svg>
+            </span>
             <span class="panel-title" id="contextPanelTitle">Draw</span>
             <span class="panel-tag" id="contextPanelTag">Line</span>
+            <button class="sidebar-dock-btn" id="sidebarDockBtn" type="button" title="Dock sidebar back to edge" aria-label="Dock sidebar">
+              <svg viewBox="0 0 14 14"><rect x="1.5" y="2" width="11" height="10" rx="1.4"/><path d="M5.5 2v10"/></svg>
+            </button>
           </div>
 
           <div class="sidebar-scroll">
@@ -165,7 +180,13 @@
 
             <!-- Surface Material Controls -->
             <section class="section ctx-section" data-sec="materials" id="materialsSection">
-              <div class="section-header"><span><span class="arrow">▾</span>Surface</span></div>
+              <div class="section-header">
+                <span><span class="arrow">▾</span>Surface</span>
+                <button class="btn sec-action-btn" id="eyedropperBtn" type="button" title="Pick surface material from any optic and apply to selected (E) · Samples to brush if none selected" aria-label="Material eyedropper">
+                  <svg viewBox="0 0 16 16"><path d="M12.7 3.3a1.8 1.8 0 0 0-2.5 0L8.4 5.1l2.5 2.5 1.8-1.8a1.8 1.8 0 0 0 0-2.5z"/><path d="M8.8 5.5L3.6 10.7 2.5 13.5l2.8-1.1 5.2-5.2"/></svg>
+                  <span>Pick</span>
+                </button>
+              </div>
               <div class="section-body">
                 <div class="surface-preset-grid" id="surfacePresetGrid" role="group" aria-label="Surface presets">
                   <button class="btn" data-surf="glass" title="Transmissive glass (0 / 0 / 1)">Glass</button>
@@ -191,6 +212,8 @@
                   <button class="swatch-btn" data-hex="#4cd0ff" style="--sw:#4cd0ff" title="Cyan"></button>
                   <button class="swatch-btn" data-hex="#b28cff" style="--sw:#b28cff" title="Violet"></button>
                 </div>
+                <div class="slider-box" id="rippleAmpSlider" title="Displace optic geometry into smooth sinusoidal waves for rippled glass and caustics"><div class="fill"></div><span class="s-label">Ripple</span><span class="s-val"></span></div>
+                <div class="slider-box" id="rippleFreqSlider" style="display:none" title="Ripple waves per 100px along the surface"><div class="fill"></div><span class="s-label">Wave Freq</span><span class="s-val"></span></div>
                 <div class="slider-box" id="gratingLinesSlider" style="display:none"><div class="fill"></div><span class="s-label">Lines / mm</span><span class="s-val"></span></div>
               </div>
             </section>
@@ -210,12 +233,11 @@
               <div class="section-header"><span><span class="arrow">▾</span>Optics &amp; Medium</span></div>
               <div class="section-body">
                 <div class="btn-row">
-                  <button class="btn active" id="continuousSpectrumBtn" title="Continuous 400–700nm wavelength sampling (no discrete rainbow bands)">Continuous</button>
-                  <button class="btn active" id="accurateDispersionBtn" title="Isotropic 2D smoothing for discrete bands (A)">Smooth</button>
+                  <button class="btn active" id="colorSplitBtn" title="Split white light into a continuous 400–700nm spectrum (C)">Color Split</button>
                   <button class="btn active" id="fresnelBtn" title="Schlick Fresnel reflections">Fresnel</button>
                 </div>
-                <div class="slider-box" id="dispersionSlider"><div class="fill"></div><span class="s-label">Bands</span><span class="s-val"></span></div>
-                <div class="slider-box" id="dispersionStrengthSlider"><div class="fill"></div><span class="s-label">Dispersion</span><span class="s-val"></span></div>
+                <div class="slider-box" id="dispersionStrengthSlider" title="Chromatic spread strength across wavelengths"><div class="fill"></div><span class="s-label">Dispersion</span><span class="s-val"></span></div>
+                <div class="slider-box" id="blendSlider" title="Blend smoothly between sharp spectral lines and a soft continuous rainbow"><div class="fill"></div><span class="s-label">Blending</span><span class="s-val"></span></div>
                 <div class="row" style="margin-top:2px">
                   <label for="bgMaterialSelect">BG Medium</label>
                   <select id="bgMaterialSelect" aria-label="Background medium material"></select>
@@ -316,6 +338,7 @@
                 <div class="section-body">
                   <div class="check-grid">
                     <label><input type="checkbox" id="toggleRayInspector" /> Rays (I)</label>
+                    <label id="multiOrderLabel" title="Branch diffraction gratings into -1, 0, and +1 orders in the Ray Inspector"><input type="checkbox" id="toggleMultiOrder" /> Multi-order (±1)</label>
                     <label><input type="checkbox" id="toggleOutlines" checked /> Outlines</label>
                     <label><input type="checkbox" id="toggleGrid" checked /> Grid</label>
                     <label><input type="checkbox" id="toggleSnap" /> Snap</label>
@@ -354,15 +377,6 @@
                       <option value="3">High</option>
                     </select>
                   </div>
-                  <div class="row">
-                    <label for="defaultDispersionSelect">Start Bands</label>
-                    <select id="defaultDispersionSelect">
-                      <option value="1">1 (Mono)</option>
-                      <option value="6">6</option>
-                      <option value="10">10</option>
-                      <option value="12">12</option>
-                    </select>
-                  </div>
                 </div>
               </section>
             </div>
@@ -387,7 +401,10 @@
           <canvas id="histogramImage"></canvas>
           <canvas id="overlayCanvas"></canvas>
 
-          <div class="canvas-hud">
+          <div class="canvas-hud" id="canvasHud">
+            <button class="hud-grip" id="hudGrip" type="button" title="Drag toolbar · Double-click to reset position" aria-label="Move toolbar">
+              <svg viewBox="0 0 10 14"><circle cx="3" cy="3" r="1.05"/><circle cx="7" cy="3" r="1.05"/><circle cx="3" cy="7" r="1.05"/><circle cx="7" cy="7" r="1.05"/><circle cx="3" cy="11" r="1.05"/><circle cx="7" cy="11" r="1.05"/></svg>
+            </button>
             <div class="zoom-group" title="Zoom / Reset view">
               <button class="btn" id="zoomOutBtn" title="Zoom out (−)" aria-label="Zoom out">
                 <svg viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg>
@@ -406,7 +423,7 @@
                 <svg viewBox="0 0 16 16"><path d="M11.5 4.5H14V2"/><path d="M13.5 4.8A5.8 5.8 0 1 0 13 10"/></svg>
               </button>
             </div>
-            <button class="btn hud-icon-btn" id="fitHudBtn" title="Fit scene to view (Shift+0)" aria-label="Fit scene to view">
+            <button class="btn hud-icon-btn" id="fitHudBtn" title="Toggle fullscreen" aria-label="Toggle fullscreen">
               <svg viewBox="0 0 16 16"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
             </button>
             <button class="btn hud-icon-btn" id="pauseHudBtn" title="Pause / Resume tracing (Space)" aria-label="Pause tracing">
@@ -416,14 +433,25 @@
           </div>
 
           <div class="sensor-plot-card" id="sensorPlotCard" style="display:none">
-            <div class="sensor-plot-head">
-              <span>Sensor Spectrum</span>
+            <div class="sensor-plot-head" id="sensorPlotHead" title="Drag to move · Double-click to reset">
+              <span class="sensor-title-wrap">
+                <span class="drag-grip mini" aria-hidden="true">
+                  <svg viewBox="0 0 10 14"><circle cx="3" cy="3" r="1.05"/><circle cx="7" cy="3" r="1.05"/><circle cx="3" cy="7" r="1.05"/><circle cx="7" cy="7" r="1.05"/><circle cx="3" cy="11" r="1.05"/><circle cx="7" cy="11" r="1.05"/></svg>
+                </span>
+                <span>Sensor Spectrum</span>
+              </span>
               <span id="sensorPlotMeta">Peak —</span>
             </div>
-            <canvas id="sensorPlotCanvas" width="220" height="72"></canvas>
+            <div class="sensor-canvas-wrap">
+              <canvas id="sensorPlotCanvas" width="220" height="72"></canvas>
+            </div>
+            <div class="panel-resize-corner" id="sensorResizeCorner" title="Drag to resize · Double-click to reset" aria-hidden="true"></div>
           </div>
 
-          <div class="canvas-footer-bar">
+          <div class="canvas-footer-bar" id="canvasFooterBar">
+            <button class="footer-grip" id="footerGrip" type="button" title="Drag status bar · Double-click to reset position" aria-label="Move status bar">
+              <svg viewBox="0 0 10 14"><circle cx="3" cy="3" r="1.05"/><circle cx="7" cy="3" r="1.05"/><circle cx="3" cy="7" r="1.05"/><circle cx="7" cy="7" r="1.05"/><circle cx="3" cy="11" r="1.05"/><circle cx="7" cy="11" r="1.05"/></svg>
+            </button>
             <div class="canvas-hint" id="canvasHint">
               Wheel zooms · Shift+Wheel / [ ] rotates · R/M/Alt-drag pans · 0 resets view · Shift snaps 5°
             </div>
@@ -431,6 +459,10 @@
           </div>
           <div class="drop-overlay" id="dropOverlay" aria-hidden="true">
             <div class="drop-overlay-card">Drop scene JSON to import</div>
+          </div>
+          <div class="canvas-status-overlay" id="canvasStatusOverlay" role="status" aria-live="polite" hidden>
+            <span class="status-spinner" aria-hidden="true"></span>
+            <span id="canvasStatusText">Working…</span>
           </div>
           <div class="toast-banner" id="toastBanner" role="status" aria-live="polite"></div>
           <div class="ctx-menu" id="canvasCtxMenu" role="menu"></div>
@@ -442,9 +474,14 @@
 
   <!-- Help Modal -->
   <div id="helpModal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
-    <div class="help-card">
-      <div class="help-head">
-        <h2 id="helpTitle">Photon Lab Shortcuts</h2>
+    <div class="help-card" id="helpCard">
+      <div class="help-head" id="helpHead" title="Drag to move · Double-click to center">
+        <span class="help-title-wrap">
+          <span class="drag-grip" aria-hidden="true">
+            <svg viewBox="0 0 10 14"><circle cx="3" cy="3" r="1.05"/><circle cx="7" cy="3" r="1.05"/><circle cx="3" cy="7" r="1.05"/><circle cx="7" cy="7" r="1.05"/><circle cx="3" cy="11" r="1.05"/><circle cx="7" cy="11" r="1.05"/></svg>
+          </span>
+          <h2 id="helpTitle">Photon Lab Shortcuts</h2>
+        </span>
         <button class="btn" id="closeHelpBtn">Close</button>
       </div>
       <div class="help-cols">
@@ -457,8 +494,10 @@
             <kbd>R-Click</kbd><span>Quick context menu</span>
             <kbd>0 / Shift+0</kbd><span>Reset view · Fit scene</span>
             <kbd>F / H</kbd><span>Toggle sidebar · Help</span>
+            <kbd>Drag Panel Header</kbd><span>Float or re-dock panels</span>
+            <kbd>Drag Panel Edge</kbd><span>Resize width or height</span>
             <kbd>Space</kbd><span>Pause / resume trace</span>
-            <kbd>I / A / Q</kbd><span>Rays · Smooth · Quality</span>
+            <kbd>I / C / Q</kbd><span>Rays · Color Split · Quality</span>
           </div>
         </div>
         <div class="help-group">
@@ -468,7 +507,7 @@
             <kbd>W / L / B</kbd><span>Line · Bi-Lens · Plano</span>
             <kbd>P / M / O</kbd><span>Prism · Mirror · Circle</span>
             <kbd>G / D / T / N</kbd><span>Grating · Sensor · Aperture · Pen</span>
-            <kbd>S / K</kbd><span>Light · Laser Probe</span>
+            <kbd>S / K / E</kbd><span>Light · Laser · Eyedropper</span>
             <kbd>Dbl-Click Slider</kbd><span>Type exact numeric value</span>
             <kbd>Wheel on Slider</kbd><span>Fine step (Shift: 10×)</span>
             <kbd>R / Ctrl+D / Del</kbd><span>Flip · Duplicate · Delete</span>
@@ -478,6 +517,7 @@
           </div>
         </div>
       </div>
+      <div class="panel-resize-corner" id="helpResizeCorner" title="Drag to resize · Double-click to reset" aria-hidden="true"></div>
     </div>
   </div>
 

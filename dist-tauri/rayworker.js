@@ -16,10 +16,15 @@ import {
   SPECTRUM_NORM,
   wavelengthToRGB,
   dispersionOffset,
-  buildBands,
   compileScenePrimitives,
   pointInLens,
+  pointInCircle,
   findContainingPrism,
+  intersectRayBezier,
+  intersectRayWavySeg,
+  intersectRayWavyParabola,
+  intersectRayWavyCircle,
+  intersectRayWavyLens,
   schlickFresnel,
   clamp,
 } from './optics.js';
@@ -39,6 +44,14 @@ let scratchBloom = null;
 // Fast Liang-Barsky clip to viewport [0, w-1] x [0, h-1] before Wu pixel stepping
 function wuLineRGB(buf, width, height, x0, y0, x1, y1, rr, rg, rb, extDR = 0, extDG = 0, extDB = 0) {
   if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return;
+  if (!Number.isFinite(rr) || !Number.isFinite(rg) || !Number.isFinite(rb)) return;
+  rr = rr > 0 ? Math.min(rr, 1e6) : 0;
+  rg = rg > 0 ? Math.min(rg, 1e6) : 0;
+  rb = rb > 0 ? Math.min(rb, 1e6) : 0;
+  extDR = Number.isFinite(extDR) && extDR > 0 ? Math.min(extDR, 40) : 0;
+  extDG = Number.isFinite(extDG) && extDG > 0 ? Math.min(extDG, 40) : 0;
+  extDB = Number.isFinite(extDB) && extDB > 0 ? Math.min(extDB, 40) : 0;
+  if (rr === 0 && rg === 0 && rb === 0) return;
   const maxW = width - 1;
   const maxH = height - 1;
   const ddx = x1 - x0;
@@ -132,6 +145,9 @@ function wuLineRGB(buf, width, height, x0, y0, x1, y1, rr, rg, rb, extDR = 0, ex
       const w0 = 1 - f;
       const p0 = ix * hX + iy * hY;
       const p1 = p0 + hY;
+      if (!Number.isFinite(curR)) curR = 0; else if (curR > 1e6) curR = 1e6;
+      if (!Number.isFinite(curG)) curG = 0; else if (curG > 1e6) curG = 1e6;
+      if (!Number.isFinite(curB)) curB = 0; else if (curB > 1e6) curB = 1e6;
       if (p0 >= 0 && p0 < size) {
         const o0 = p0 * 3;
         buf[o0] += curR * w0;
@@ -176,7 +192,9 @@ function traceScene(msg) {
   const wcx = vx + hw / vz;
   const wcy = vy + hh / vz;
   const sensorOnly = !!msg.sensorOnly;
-  const rgbBuf = sensorOnly ? null : new Float32Array(width * height * 3);
+  const safePixels = width * height;
+  if (!Number.isFinite(safePixels) || safePixels <= 0 || safePixels > 16_777_216) return;
+  const rgbBuf = sensorOnly ? null : new Float32Array(safePixels * 3);
   const lights = scene.lights && scene.lights.length ? scene.lights : [];
 
   const sensorOut = new Map();
@@ -188,19 +206,12 @@ function traceScene(msg) {
     return { rgbBuf, sensorOut, width, height, zoom: vz };
   }
 
-  const { segments, lenses, circles, parabolas, prisms } = compileScenePrimitives(scene, width, height, bounds);
-  const bandCount = clamp(Math.round(scene.bandCount || 1), 1, 12);
-  const continuousSpectrum = scene.continuousSpectrum !== false && bandCount > 1;
-  const accurateDispersion = !!scene.accurateDispersion;
-  const dispersionStrength = scene.dispersionStrength ?? 0.65;
+  const { segments, lenses, circles, parabolas, prisms, beziers } = compileScenePrimitives(scene, width, height, bounds);
+  const colorSplitting = scene.colorSplitting !== undefined ? !!scene.colorSplitting : (scene.bandCount ?? 1) > 1;
+  const dispersionStrength = colorSplitting ? (scene.dispersionStrength ?? 0.65) : 0;
   const bgIor = clamp(scene.bgIor ?? 1.0, 1.0, 2.5);
-  const bgDispersion = clamp(scene.bgDispersion ?? 0.0, 0.0, 2.0);
+  const bgDispersion = colorSplitting ? clamp(scene.bgDispersion ?? 0.0, 0.0, 2.0) : 0;
   const useFresnel = !!scene.fresnel;
-
-  const bands = continuousSpectrum
-    ? null
-    : buildBands(bandCount, dispersionStrength, accurateDispersion);
-  const nBands = continuousSpectrum ? 1 : bands.length;
   const normR = SPECTRUM_NORM[0] || 0.33;
   const normG = SPECTRUM_NORM[1] || 0.33;
   const normB = SPECTRUM_NORM[2] || 0.33;
@@ -235,6 +246,7 @@ function traceScene(msg) {
   const lensLen = lenses.length;
   const circLen = circles.length;
   const paraLen = parabolas.length;
+  const bezLen = beziers.length;
   const rand = Math.random;
   const sqrt = Math.sqrt;
   const sin = Math.sin;
@@ -293,8 +305,7 @@ function traceScene(msg) {
       if (!initLens) {
         for (let k = 0; k < circLen; k++) {
           const c = circles[k];
-          const dcx = emitX - c.cx, dcy = emitY - c.cy;
-          if (dcx * dcx + dcy * dcy < c.r2sq) {
+          if (pointInCircle(emitX, emitY, c)) {
             initCircle = c;
             break;
           }
@@ -303,41 +314,33 @@ function traceScene(msg) {
 
       let initPrismId = -1;
       if (!initLens && !initCircle) {
-        initPrismId = findContainingPrism(emitX, emitY, prisms);
+        initPrismId = findContainingPrism(emitX, emitY, prisms, beziers, segments);
       }
 
-      for (let bi = 0; bi < nBands; bi++) {
-        let lambda = 550;
-        let bOffset = 0;
-        let rayR = lr;
-        let rayG = lg;
-        let rayB = lb;
+      let lambda = 550;
+      let bOffset = 0;
+      let rayR = lr;
+      let rayG = lg;
+      let rayB = lb;
+      if (colorSplitting) {
+        const u = (phiOffset + ri * 0.6180339887498949) % 1;
+        lambda = LAMBDA_VIOLET + u * (LAMBDA_RED - LAMBDA_VIOLET);
+        bOffset = dispersionOffset(lambda, dispersionStrength);
+        const sc = wavelengthToRGB(lambda);
+        rayR = lr * (sc[0] / normR);
+        rayG = lg * (sc[1] / normG);
+        rayB = lb * (sc[2] / normB);
+      }
+      if (rayR + rayG + rayB < 1e-4) continue;
 
-        if (continuousSpectrum) {
-          const u = (phiOffset + ri * 0.6180339887498949) % 1;
-          lambda = LAMBDA_VIOLET + u * (LAMBDA_RED - LAMBDA_VIOLET);
-          bOffset = dispersionOffset(lambda, dispersionStrength);
-          const sc = wavelengthToRGB(lambda);
-          rayR = lr * (sc[0] / normR);
-          rayG = lg * (sc[1] / normG);
-          rayB = lb * (sc[2] / normB);
-        } else {
-          const band = bands[bi];
-          lambda = band.lambda;
-          bOffset = band.offset;
-          rayR = lr * band.color[0];
-          rayG = lg * band.color[1];
-          rayB = lb * band.color[2];
-        }
-        if (rayR + rayG + rayB < 1e-4) continue;
-
-        const bgN = bgIor + dispersionOffset(lambda, bgDispersion);
+      const bgN = bgIor + (colorSplitting ? dispersionOffset(lambda, bgDispersion) : 0);
         let rx = emitX;
         let ry = emitY;
         let rdx = emitDX;
         let rdy = emitDY;
         let lastSeg = null;
         let lastParabola = null;
+        let lastBezier = null;
         let insideLens = initLens;
         let insideCircle = initCircle;
         let insidePrismId = initPrismId;
@@ -352,15 +355,27 @@ function traceScene(msg) {
         let bounces = 64;
         while (bounces-- > 0) {
           let bestDist = 1e30;
-          let bestType = 0; // 1 = seg, 2 = lens, 3 = circle, 4 = parabola
+          let bestType = 0; // 1 = seg, 2 = lens, 3 = circle, 4 = parabola, 5 = bezier
           let bestObj = null;
           let bestNX = 0;
           let bestNY = 0;
           let bestU = 0;
 
-          // Segments
+          // Segments (straight or exact equation-driven sine-wave)
           for (let si = 0; si < segLen; si++) {
             const s = segments[si];
+            if (s.waveAmp > 0) {
+              const hit = intersectRayWavySeg(rx, ry, rdx, rdy, s, s === lastSeg ? 0.02 : 1e-4, bestDist);
+              if (hit) {
+                bestDist = hit.t;
+                bestType = 1;
+                bestObj = s;
+                bestNX = hit.nx;
+                bestNY = hit.ny;
+                bestU = 0;
+              }
+              continue;
+            }
             if (s === lastSeg) continue;
             const sdx = s.x1 - s.x0;
             const sdy = s.y1 - s.y0;
@@ -388,9 +403,34 @@ function traceScene(msg) {
             bestU = u;
           }
 
-          // Lenses + thick concave rim caps
+          // Exact cubic & rippled Bezier curves
+          for (let bi = 0; bi < bezLen; bi++) {
+            const bz = beziers[bi];
+            const hit = intersectRayBezier(rx, ry, rdx, rdy, bz, bz === lastBezier ? 0.05 : 1e-3, bestDist);
+            if (hit) {
+              bestDist = hit.t;
+              bestType = 5;
+              bestObj = bz;
+              bestNX = hit.nx;
+              bestNY = hit.ny;
+              bestU = hit.u;
+            }
+          }
+
+          // Lenses + thick concave rim caps (exact analytic or sine-wave equation)
           for (let lk = 0; lk < lensLen; lk++) {
             const l = lenses[lk];
+            if (l.waveAmp > 0) {
+              const hit = intersectRayWavyLens(rx, ry, rdx, rdy, l, 0.02, bestDist);
+              if (hit) {
+                bestDist = hit.t;
+                bestType = 2;
+                bestObj = l;
+                bestNX = hit.nx;
+                bestNY = hit.ny;
+              }
+              continue;
+            }
             const ox = (rx - l.cx) * l.cos + (ry - l.cy) * l.sin;
             const oy = -(rx - l.cx) * l.sin + (ry - l.cy) * l.cos;
             const dx = rdx * l.cos + rdy * l.sin;
@@ -468,9 +508,20 @@ function traceScene(msg) {
             }
           }
 
-          // Circles
+          // Circles (exact analytic or polar sine-wave equation)
           for (let ck = 0; ck < circLen; ck++) {
             const c = circles[ck];
+            if (c.waveAmp > 0) {
+              const hit = intersectRayWavyCircle(rx, ry, rdx, rdy, c, 0.02, bestDist);
+              if (hit) {
+                bestDist = hit.t;
+                bestType = 3;
+                bestObj = c;
+                bestNX = hit.nx;
+                bestNY = hit.ny;
+              }
+              continue;
+            }
             const ocx = rx - c.cx;
             const ocy = ry - c.cy;
             const bv = ocx * rdx + ocy * rdy;
@@ -491,9 +542,21 @@ function traceScene(msg) {
             }
           }
 
-          // Analytic parabolic mirrors
+          // Analytic parabolic mirrors (exact quadratic or sine-wave equation)
           for (let pk = 0; pk < paraLen; pk++) {
             const pm = parabolas[pk];
+            const minT = pm === lastParabola ? 0.02 : 1e-4;
+            if (pm.waveAmp > 0) {
+              const hit = intersectRayWavyParabola(rx, ry, rdx, rdy, pm, minT, bestDist);
+              if (hit) {
+                bestDist = hit.t;
+                bestType = 4;
+                bestObj = pm;
+                bestNX = hit.nx;
+                bestNY = hit.ny;
+              }
+              continue;
+            }
             const ox = rx - pm.cx;
             const oy = ry - pm.cy;
             const u0 = ox * pm.tx + oy * pm.ty;
@@ -504,7 +567,6 @@ function traceScene(msg) {
             const A = k * du * du;
             const B = 2 * k * u0 * du + dv;
             const C = k * u0 * u0 + v0 - pm.sag;
-            const minT = pm === lastParabola ? 1e-2 : 1e-4;
             if (A > -1e-12 && A < 1e-12) {
               if (B > -1e-12 && B < 1e-12) continue;
               const t = -C / B;
@@ -646,11 +708,13 @@ function traceScene(msg) {
             rx = hx; ry = hy;
             lastSeg = null;
             lastParabola = null;
+            lastBezier = null;
           } else if (bestType === 4) {
             const pm = bestObj;
             rx = hx; ry = hy;
             lastSeg = null;
             lastParabola = pm;
+            lastBezier = null;
             const rRoll = rand();
             if (rRoll < pm.d1) {
               let nx = bestNX, ny = bestNY;
@@ -698,9 +762,9 @@ function traceScene(msg) {
             }
           } else {
             const s = bestObj;
-            if (s.isBoundary) break;
+            if (bestType === 1 && s.isBoundary) break;
 
-            if (s.sensor) {
+            if (bestType === 1 && s.sensor) {
               const sBuf = sensorOut.get(s.srcId);
               if (sBuf) {
                 const biIdx = Math.min(SENSOR_BINS - 1, Math.max(0, Math.floor(bestU * SENSOR_BINS))) * 3;
@@ -711,10 +775,11 @@ function traceScene(msg) {
             }
 
             rx = hx; ry = hy;
-            lastSeg = s;
+            lastSeg = bestType === 1 ? s : null;
+            lastBezier = bestType === 5 ? s : null;
             lastParabola = null;
 
-            if (s.grating) {
+            if (bestType === 1 && s.grating) {
               let nx = bestNX, ny = bestNY;
               let dot = rdx * nx + rdy * ny;
               if (dot > 0) { nx = -nx; ny = -ny; dot = -dot; }
@@ -801,7 +866,6 @@ function traceScene(msg) {
 
           if (rayR + rayG + rayB < 1e-4) break;
         }
-      }
     }
   }
 
@@ -943,18 +1007,26 @@ function renderBuffer(msg) {
   const gamma = clamp(scene.gamma ?? 2.2, 0.8, 3.2);
   const invGamma = 1 / gamma;
   const bloom = clamp(scene.bloom ?? 0.15, 0, 1.5);
-  const continuous = scene.continuousSpectrum !== false && (scene.bandCount || 1) > 1;
-  const doSmooth = !continuous && scene.accurateDispersion && (scene.bandCount || 1) > 1;
+  const colorSplit = scene.colorSplitting !== undefined ? !!scene.colorSplitting : (scene.bandCount ?? 1) > 1;
+  const blend = colorSplit ? clamp(scene.spectrumBlend ?? 0.5, 0, 1) : 0;
 
   let src = accumulator;
   let mul = scale;
-  if (doSmooth || bloom > 0.01) {
+  if (blend > 0.005 || bloom > 0.01) {
     if (!scratchWork || scratchWork.length !== n3) {
       scratchWork = new Float32Array(n3);
     }
-    if (doSmooth) {
-      smoothIsotropic3x3(accumulator, scratchWork, w, h);
-      for (let i = 0; i < n3; i++) scratchWork[i] *= scale;
+    if (blend > 0.005) {
+      // Two separable 3x3 binomial passes == true 5x5 binomial Gaussian, blended continuously with sharp HDR
+      if (!scratchBloom || scratchBloom.length !== n3) {
+        scratchBloom = new Float32Array(n3);
+      }
+      smoothIsotropic3x3(accumulator, scratchBloom, w, h);
+      smoothIsotropic3x3(scratchBloom, scratchWork, w, h);
+      const invBlend = 1 - blend;
+      for (let i = 0; i < n3; i++) {
+        scratchWork[i] = (accumulator[i] * invBlend + scratchWork[i] * blend) * scale;
+      }
     } else {
       for (let i = 0; i < n3; i++) scratchWork[i] = accumulator[i] * scale;
     }

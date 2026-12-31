@@ -7,6 +7,12 @@ import {
   rgbToHex,
   prismVertices,
   parabolicMirrorPoints,
+  circlePerimeterPoints,
+  segmentWavyPoints,
+  mirrorWavyPoints,
+  prismWavyPoints,
+  lensWavyPoints,
+  shapeWavyData,
   traceInspectorRays,
   compileApertureSegments,
   flattenShapePolyline,
@@ -153,6 +159,7 @@ class BarSlider {
 // Display & GPU raytracing engine lives in ./gpurenderer.js (PhotonGPURenderer)
 
 const SETTINGS_KEY = 'photonlab-settings-v1';
+const LAYOUT_KEY = 'photonlab-ui-layout-v1';
 const QUALITY_FACTORS = [0.35, 1.0, 2.5];
 const BASE_GRID_STEP = 24;
 const MIN_ZOOM = 0.15;
@@ -166,6 +173,18 @@ class PhotonLabApp {
     this.display = new PhotonGPURenderer(this.canvas);
     this.display.onFallback = () => {
       this.forceCPU = true;
+      this.clearBusyStatus();
+      this.updateRendererBadge();
+      this.restartTrace();
+    };
+    this.display.onContextLost = () => {
+      this.setBusyStatus('WebGL context lost — restoring…');
+    };
+    this.display.onContextRestored = () => {
+      this.clearBusyStatus();
+      this.gpuSceneDirty = true;
+      this.gpuResetDirty = true;
+      this.gpuRenderDirty = true;
       this.updateRendererBadge();
       this.restartTrace();
     };
@@ -175,11 +194,14 @@ class PhotonLabApp {
     this.toastEl = document.getElementById('toastBanner');
     this.ctxMenuEl = document.getElementById('canvasCtxMenu');
     this.dropOverlayEl = document.getElementById('dropOverlay');
+    this.statusOverlayEl = document.getElementById('canvasStatusOverlay');
+    this.statusTextEl = document.getElementById('canvasStatusText');
     this.sensorCard = document.getElementById('sensorPlotCard');
     this.sensorCanvas = document.getElementById('sensorPlotCanvas');
     this.sensorCtx = this.sensorCanvas.getContext('2d');
     this.sensorMeta = document.getElementById('sensorPlotMeta');
     this._toastTimer = null;
+    this._exporting = false;
 
     const cores = navigator.hardwareConcurrency || 4;
     this.numBatchWorkers = Math.min(6, Math.max(2, cores - 1));
@@ -200,8 +222,8 @@ class PhotonLabApp {
       showGrid: true,
       snapToGrid: false,
       showRayInspector: false,
+      multiOrderInspector: false,
       defaultQuality: 2,
-      defaultDispersion: 10,
     };
     this.loadSettings();
 
@@ -221,6 +243,8 @@ class PhotonLabApp {
       slitWidth: 18,
       slitSpacing: 48,
       probeLambda: 550,
+      rippleAmp: 0,
+      rippleFreq: 6,
     };
 
     this.scene = null;
@@ -228,6 +252,9 @@ class PhotonLabApp {
     this.multiSelected = [];
     this.selectedLightId = null;
     this.hoverLightId = null;
+    this.hoverEyedropper = null;
+    this.probeHover = null;
+    this._prevToolBeforeEyedropper = 'segment';
     this.boxSelect = null; // world-space { x0, y0, x1, y1 }
     this.penDraft = null; // { nodes: [{x,y,ix,iy,ox,oy}], hoverStart: false, dragNodeIdx: -1, cursorX, cursorY }
     this.undoStack = [];
@@ -259,9 +286,13 @@ class PhotonLabApp {
     this.lastDrawTool = 'segment';
     this._sidebarAnimating = false;
     this._sidebarTimer = null;
+    this.uiLayout = this.createDefaultUILayout();
+    this.loadUILayout();
 
     this.initUI();
+    this.initDraggableLayout();
     this.applySettings();
+    this.applyUILayout();
     this.resize(false);
     this.updateRendererBadge();
 
@@ -272,7 +303,6 @@ class PhotonLabApp {
     } else {
       this.scene = buildPreset('blank', this.width, this.height);
       this.scene.quality = this.settings.defaultQuality || 2;
-      this.scene.bandCount = this.settings.defaultDispersion || 10;
       this.selectFirstLight();
       document.getElementById('presetSelect').value = 'blank';
     }
@@ -282,12 +312,26 @@ class PhotonLabApp {
     this.restartTrace();
     this.drawOverlay();
 
-    window.addEventListener('resize', () => this.resize(true));
-    document.addEventListener('fullscreenchange', () => requestAnimationFrame(() => this.resize(true)));
+    window.addEventListener('resize', () => {
+      this.clampUILayout();
+      this.resize(true);
+    });
+    document.addEventListener('fullscreenchange', () => requestAnimationFrame(() => {
+      const fsBtn = document.getElementById('fitHudBtn');
+      const isFs = !!document.fullscreenElement;
+      if (fsBtn) {
+        fsBtn.classList.toggle('active', isFs);
+        fsBtn.title = isFs ? 'Exit fullscreen' : 'Toggle fullscreen';
+        fsBtn.setAttribute('aria-label', isFs ? 'Exit fullscreen' : 'Toggle fullscreen');
+      }
+      this.clampUILayout();
+      this.resize(true);
+    }));
     const workspace = document.getElementById('workspace');
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObs = new ResizeObserver(() => {
         if (this._sidebarAnimating) return;
+        this.clampFloatingOverlays();
         this.resize(true);
       });
       this._resizeObs.observe(workspace);
@@ -314,6 +358,43 @@ class PhotonLabApp {
     }
   }
 
+  escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  formatCompactCount(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v < 0) return '0';
+    if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+    if (v >= 100_000) return `${Math.round(v / 1_000)}K`;
+    if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`;
+    return Math.round(v).toLocaleString();
+  }
+
+  setBusyStatus(msg) {
+    if (!this.statusOverlayEl) return;
+    if (this.statusTextEl) this.statusTextEl.textContent = msg || 'Working…';
+    this.statusOverlayEl.hidden = false;
+  }
+
+  clearBusyStatus() {
+    if (!this.statusOverlayEl) return;
+    this.statusOverlayEl.hidden = true;
+  }
+
+  syncHistoryButtons() {
+    const undoBtn = document.getElementById('undoBtn');
+    const redoBtn = document.getElementById('redoBtn');
+    if (undoBtn) undoBtn.disabled = !(this.undoStack?.length > 0);
+    if (redoBtn) redoBtn.disabled = !(this.redoStack?.length > 0);
+  }
+
   showToast(msg, duration = 1600) {
     if (!this.toastEl) return;
     this.toastEl.textContent = msg;
@@ -336,6 +417,12 @@ class PhotonLabApp {
         let didWork = false;
         if (this.gpuSceneDirty) {
           this.display.uploadScene(this.scene, this.width, this.height, this.getWorldBounds());
+          if (this.display.sceneOverflow?.truncated && !this._warnedSceneOverflow) {
+            this._warnedSceneOverflow = true;
+            this.showToast('Scene exceeds GPU limit; extra objects skipped', 3200);
+          } else if (!this.display.sceneOverflow?.truncated) {
+            this._warnedSceneOverflow = false;
+          }
           this.gpuSceneDirty = false;
           this.gpuResetDirty = true;
         }
@@ -615,6 +702,16 @@ class PhotonLabApp {
         this._workerFailed = true;
         this.sensorPending = false;
         console.error('[Worker Fallback Failed]', err?.message || String(err));
+        if (!this._warnedWorkerFail) {
+          this._warnedWorkerFail = true;
+          this.showToast(
+            this.usingGPUTrace()
+              ? 'Sensor worker unavailable; GPU view continues'
+              : 'Background raytracing workers unavailable',
+            3600
+          );
+        }
+        this.drawSensorPlot();
       });
   }
 
@@ -649,6 +746,18 @@ class PhotonLabApp {
         return;
       }
       console.error('[Worker Error]', detail || `${isClassic ? 'Classic' : 'Module'} worker failed to run`);
+      w._dead = true;
+      try { w.terminate(); } catch { /* ignore */ }
+      if (this.interactive === w) this.interactive = null;
+      this.batchWorkers = this.batchWorkers.filter((bw) => bw !== w);
+      if (role === 'interactive' && !this.batchWorkers.length && isClassic) {
+        this._workerFailed = true;
+      }
+      if (!this._warnedWorkerError) {
+        this._warnedWorkerError = true;
+        this.showToast('A background raytracing worker stopped', 3000);
+      }
+      if (role === 'interactive') this.drawSensorPlot();
     });
     w.addEventListener('message', (e) => this.onWorkerMessage(w, e.data));
     return w;
@@ -686,6 +795,11 @@ class PhotonLabApp {
       console.error('[Worker Job Error]', msg.error, msg.stack);
       w._pending = Math.max(0, w._pending - 1);
       if (w === this.interactive) this.sensorPending = false;
+      if (!this._warnedWorkerJobError) {
+        this._warnedWorkerJobError = true;
+        this.showToast('Background raytracing error — try reloading preset', 3000);
+      }
+      if (w === this.interactive) this.drawSensorPlot();
       return;
     }
     w._pending = Math.max(0, w._pending - 1);
@@ -777,7 +891,9 @@ class PhotonLabApp {
     this.drawSensorPlot();
     if (!this.usingGPUTrace()) {
       const iw = this.ensureInteractiveWorker();
-      if (iw && iw._pending === 0) this.sendFirstTrace();
+      if (iw && iw._pending === 0) {
+        this.sendFirstTrace();
+      }
     }
   }
 
@@ -786,9 +902,7 @@ class PhotonLabApp {
     const iw = this.ensureInteractiveWorker();
     if (!iw) return;
     const qf = QUALITY_FACTORS[(this.scene.quality || 2) - 1] || 1;
-    const continuous = this.scene.continuousSpectrum !== false && (this.scene.bandCount || 1) > 1;
-    const bandScale = continuous ? 1 : Math.max(1, Math.sqrt(this.scene.bandCount || 1));
-    const numRays = Math.max(160, Math.round((this.speedEstimate / 26 / bandScale) * qf));
+    const numRays = Math.max(160, Math.round((this.speedEstimate / 26) * qf));
     iw._pending++;
     iw.postMessage({
       job: 'firstTrace',
@@ -828,10 +942,8 @@ class PhotonLabApp {
   startBatchJobs() {
     if (this.usingGPUTrace() || this.paused || this.reachedRayTarget()) return;
     const qf = QUALITY_FACTORS[(this.scene.quality || 2) - 1] || 1;
-    const continuous = this.scene.continuousSpectrum !== false && (this.scene.bandCount || 1) > 1;
-    const bandScale = continuous ? 1 : Math.max(1, Math.sqrt(this.scene.bandCount || 1));
     const numRays = Math.round(
-      clamp((this.raysTraced * 0.14 + this.speedEstimate * 0.12) * qf / bandScale, 250 * qf, 18000 * qf)
+      clamp((this.raysTraced * 0.14 + this.speedEstimate * 0.12) * qf, 250 * qf, 18000 * qf)
     );
     const bounds = this.getWorldBounds();
     const view = { ...this.cam };
@@ -867,68 +979,115 @@ class PhotonLabApp {
   }
 
   normalizeLight(l, i = 0) {
+    const fin = (v, fb = 0) => (Number.isFinite(Number(v)) ? Number(v) : fb);
+    const col = Array.isArray(l?.color) ? l.color : [1, 1, 1];
     return {
-      id: l.id || nextId('light' + i),
-      type: l.type || 'point',
-      x: l.x ?? this.cam.x + (this.width * 0.5) / this.cam.zoom,
-      y: l.y ?? this.cam.y + (this.height * 0.5) / this.cam.zoom,
-      angle: l.angle ?? 0,
-      spread: l.spread ?? 40,
-      width: l.width ?? 100,
-      color: Array.isArray(l.color) ? l.color.slice(0, 3) : [1, 1, 1],
-      intensity: l.intensity ?? 1,
+      id: typeof l?.id === 'string' && l.id ? l.id.slice(0, 64) : nextId('light' + i),
+      type: l?.type === 'beam' || l?.type === 'spot' ? l.type : 'point',
+      x: clamp(fin(l?.x, this.cam.x + (this.width * 0.5) / this.cam.zoom), -1e5, 1e5),
+      y: clamp(fin(l?.y, this.cam.y + (this.height * 0.5) / this.cam.zoom), -1e5, 1e5),
+      angle: clamp(fin(l?.angle, 0), -3600, 3600),
+      spread: clamp(fin(l?.spread, 40), 0, 360),
+      width: clamp(fin(l?.width, 100), 0, 10000),
+      color: [clamp(col[0] ?? 1, 0, 1), clamp(col[1] ?? 1, 0, 1), clamp(col[2] ?? 1, 0, 1)],
+      intensity: clamp(fin(l?.intensity, 1), 0.05, 20),
     };
   }
 
   normalizeScene(s) {
+    const safe = s && typeof s === 'object' ? s : {};
+    const fin = (v, fb = 0) => (Number.isFinite(Number(v)) ? Number(v) : fb);
+    const arr = (a, max) => (Array.isArray(a) ? a.slice(0, max) : []);
+    const col3 = (c) => (Array.isArray(c) ? [clamp(c[0] ?? 1, 0, 1), clamp(c[1] ?? 1, 0, 1), clamp(c[2] ?? 1, 0, 1)] : [1, 1, 1]);
+    const safeId = (id, prefix) => (typeof id === 'string' && id ? id.slice(0, 64) : nextId(prefix));
+    const safeCoord = (v, fb = 0) => clamp(fin(v, fb), -1e5, 1e5);
+    const segObj = (o, prefix) => ({
+      ...o,
+      id: safeId(o.id, prefix),
+      x0: safeCoord(o.x0), y0: safeCoord(o.y0),
+      x1: safeCoord(o.x1), y1: safeCoord(o.y1),
+      diffuse: clamp(o.diffuse ?? 0, 0, 1),
+      reflective: clamp(o.reflective ?? 0, 0, 1),
+      transmissive: clamp(o.transmissive ?? 0, 0, 1),
+      ior: clamp(o.ior ?? 1.5, 1.0, 2.5),
+      gratingLines: clamp(fin(o.gratingLines, 600), 50, 2400),
+      color: col3(o.color),
+      rippleAmp: clamp(o.rippleAmp ?? 0, 0, 1),
+      rippleFreq: clamp(o.rippleFreq ?? 6, 0.5, 24),
+    });
     return {
-      lights: (s.lights || []).map((l, i) => this.normalizeLight(l, i)),
-      segments: (s.segments || []).map((o) => ({ ...o, id: o.id || nextId('seg'), color: o.color || [1, 1, 1] })),
-      lenses: (s.lenses || []).map((o) => ({ ...o, id: o.id || nextId('lens'), shape: o.shape || 'bi', color: o.color || [1, 1, 1] })),
-      prisms: (s.prisms || []).map((o) => ({ ...o, id: o.id || nextId('prism'), color: o.color || [1, 1, 1] })),
-      mirrors: (s.mirrors || []).map((o) => ({ ...o, id: o.id || nextId('mirror'), color: o.color || [1, 1, 1] })),
-      circles: (s.circles || []).map((o) => ({ ...o, id: o.id || nextId('circle'), color: o.color || [1, 1, 1] })),
-      apertures: (s.apertures || []).map((o) => ({
-        ...o,
-        id: o.id || nextId('ap'),
-        slits: clamp(Math.round(o.slits ?? 2), 1, 12),
-        slitWidth: clamp(o.slitWidth ?? 18, 2, 160),
-        slitSpacing: clamp(o.slitSpacing ?? 48, 4, 400),
-        color: o.color || [1, 1, 1],
+      lights: arr(safe.lights, 64).map((l, i) => this.normalizeLight(l, i)),
+      segments: arr(safe.segments, 2000).map((o) => segObj(o || {}, 'seg')),
+      lenses: arr(safe.lenses, 64).map((o) => ({
+        ...segObj(o || {}, 'lens'),
+        shape: o?.shape === 'plano' ? 'plano' : 'bi',
+        r: clamp(fin(o?.r, 16), 2, 1000),
+        f: clamp(fin(o?.f, 800), -5000, 5000),
       })),
-      shapes: (s.shapes || []).map((o) => ({
-        ...o,
-        id: o.id || nextId('shape'),
-        closed: !!o.closed,
-        ior: clamp(o.ior ?? 1.517, 1.0, 2.5),
-        diffuse: o.diffuse ?? 0,
-        reflective: o.reflective ?? 0,
-        transmissive: o.transmissive ?? 1,
-        color: o.color || [1, 1, 1],
-        nodes: Array.isArray(o.nodes) ? o.nodes.map((n) => ({
-          x: n.x ?? 0, y: n.y ?? 0, ix: n.ix ?? 0, iy: n.iy ?? 0, ox: n.ox ?? 0, oy: n.oy ?? 0,
-        })) : [],
+      prisms: arr(safe.prisms, 64).map((o) => segObj(o || {}, 'prism')),
+      mirrors: arr(safe.mirrors, 64).map((o) => ({
+        ...segObj(o || {}, 'mirror'),
+        f: clamp(fin(o?.f, 600), -5000, 5000),
       })),
-      probe: s.probe && s.probe.enabled ? {
+      circles: arr(safe.circles, 64).map((o) => ({
+        ...(o || {}),
+        id: safeId(o?.id, 'circle'),
+        cx: safeCoord(o?.cx), cy: safeCoord(o?.cy),
+        r: clamp(fin(o?.r, 40), 2, 5000),
+        diffuse: clamp(o?.diffuse ?? 0, 0, 1),
+        reflective: clamp(o?.reflective ?? 0, 0, 1),
+        transmissive: clamp(o?.transmissive ?? 1, 0, 1),
+        ior: clamp(o?.ior ?? 1.52, 1.0, 2.5),
+        color: col3(o?.color),
+        rippleAmp: clamp(o?.rippleAmp ?? 0, 0, 1),
+        rippleFreq: clamp(o?.rippleFreq ?? 6, 0.5, 24),
+      })),
+      apertures: arr(safe.apertures, 32).map((o) => ({
+        ...(o || {}),
+        id: safeId(o?.id, 'ap'),
+        x0: safeCoord(o?.x0), y0: safeCoord(o?.y0),
+        x1: safeCoord(o?.x1), y1: safeCoord(o?.y1),
+        slits: clamp(Math.round(fin(o?.slits, 2)), 1, 12),
+        slitWidth: clamp(fin(o?.slitWidth, 18), 2, 400),
+        slitSpacing: clamp(fin(o?.slitSpacing, 48), 4, 600),
+        color: col3(o?.color),
+      })),
+      shapes: arr(safe.shapes, 128).map((o) => ({
+        ...(o || {}),
+        id: safeId(o?.id, 'shape'),
+        closed: !!o?.closed,
+        ior: clamp(o?.ior ?? 1.517, 1.0, 2.5),
+        diffuse: clamp(o?.diffuse ?? 0, 0, 1),
+        reflective: clamp(o?.reflective ?? 0, 0, 1),
+        transmissive: clamp(o?.transmissive ?? 1, 0, 1),
+        rippleAmp: clamp(o?.rippleAmp ?? 0, 0, 1),
+        rippleFreq: clamp(o?.rippleFreq ?? 6, 0.5, 24),
+        color: col3(o?.color),
+        nodes: arr(o?.nodes, 512).map((n) => ({
+          x: safeCoord(n?.x), y: safeCoord(n?.y),
+          ix: clamp(fin(n?.ix, 0), -1e4, 1e4), iy: clamp(fin(n?.iy, 0), -1e4, 1e4),
+          ox: clamp(fin(n?.ox, 0), -1e4, 1e4), oy: clamp(fin(n?.oy, 0), -1e4, 1e4),
+        })),
+      })),
+      probe: safe.probe && safe.probe.enabled ? {
         enabled: true,
-        x: s.probe.x ?? 0,
-        y: s.probe.y ?? 0,
-        angle: s.probe.angle ?? 0,
-        lambda: clamp(s.probe.lambda ?? 550, 400, 700),
+        x: safeCoord(safe.probe.x),
+        y: safeCoord(safe.probe.y),
+        angle: clamp(fin(safe.probe.angle, 0), -3600, 3600),
+        lambda: clamp(safe.probe.lambda ?? 550, 400, 700),
       } : null,
-      exposure: clamp(s.exposure ?? 0.62, 0, 1),
-      bgIor: clamp(s.bgIor ?? 1.0, 1.0, 2.5),
-      bgDispersion: clamp(s.bgDispersion ?? 0.0, 0.0, 2.0),
-      bandCount: clamp(Math.round(s.bandCount ?? 10), 1, 12),
-      continuousSpectrum: s.continuousSpectrum !== undefined ? !!s.continuousSpectrum : true,
-      dispersionStrength: clamp(s.dispersionStrength ?? 0.9, 0, 2),
-      accurateDispersion: s.accurateDispersion !== undefined ? !!s.accurateDispersion : true,
-      fresnel: s.fresnel !== undefined ? !!s.fresnel : true,
-      toneMap: s.toneMap || 'aces',
-      gamma: clamp(s.gamma ?? 2.2, 0.8, 3.2),
-      bloom: clamp(s.bloom ?? 0.25, 0, 1.5),
-      quality: clamp(Math.round(s.quality ?? 2), 1, 3),
-      maxRays: clamp(Math.round(s.maxRays ?? 0), 0, 2000000),
+      exposure: clamp(safe.exposure ?? 0.62, 0, 1),
+      bgIor: clamp(safe.bgIor ?? 1.0, 1.0, 2.5),
+      bgDispersion: clamp(safe.bgDispersion ?? 0.0, 0.0, 2.0),
+      colorSplitting: safe.colorSplitting !== undefined ? !!safe.colorSplitting : (safe.bandCount ?? 10) > 1,
+      dispersionStrength: clamp(safe.dispersionStrength ?? 0.9, 0, 2),
+      spectrumBlend: clamp(safe.spectrumBlend ?? 0.5, 0, 1),
+      fresnel: safe.fresnel !== undefined ? !!safe.fresnel : true,
+      toneMap: safe.toneMap === 'linear' || safe.toneMap === 'reinhard' || safe.toneMap === 'aces' ? safe.toneMap : 'aces',
+      gamma: clamp(safe.gamma ?? 2.2, 0.8, 3.2),
+      bloom: clamp(safe.bloom ?? 0.25, 0, 1.5),
+      quality: clamp(Math.round(fin(safe.quality, 2)), 1, 3),
+      maxRays: clamp(Math.round(fin(safe.maxRays, 0)), 0, 2000000),
     };
   }
 
@@ -975,14 +1134,26 @@ class PhotonLabApp {
 
   checkpoint() {
     this.redoStack.length = 0;
-    this.undoStack.push(structuredClone(this.scene));
-    if (this.undoStack.length > 60) this.undoStack.shift();
+    try {
+      const snap = structuredClone(this.scene);
+      const size = JSON.stringify(snap).length;
+      this.undoStack.push(snap);
+      if (!this._undoSizes) this._undoSizes = [];
+      this._undoSizes.push(size);
+      let total = this._undoSizes.reduce((a, b) => a + b, 0);
+      while (this.undoStack.length > 60 || (total > 4_000_000 && this.undoStack.length > 1)) {
+        this.undoStack.shift();
+        total -= this._undoSizes.shift() || 0;
+      }
+    } catch { /* ignore out-of-memory clone */ }
+    this.syncHistoryButtons();
   }
 
   undo() {
-    if (!this.undoStack.length) { this.showToast('Nothing to undo'); return; }
+    if (!this.undoStack.length) { this.showToast('Nothing to undo'); this.syncHistoryButtons(); return; }
     this.redoStack.push(structuredClone(this.scene));
     this.scene = this.undoStack.pop();
+    if (this._undoSizes?.length) this._undoSizes.pop();
     if (!this.getSelectedObject()) this.selected = null;
     this.multiSelected = this.multiSelected.filter((r) => this.findObject(r));
     if (!this.getSelectedLight()) this.selectFirstLight();
@@ -993,8 +1164,9 @@ class PhotonLabApp {
   }
 
   redo() {
-    if (!this.redoStack.length) { this.showToast('Nothing to redo'); return; }
+    if (!this.redoStack.length) { this.showToast('Nothing to redo'); this.syncHistoryButtons(); return; }
     this.undoStack.push(structuredClone(this.scene));
+    if (this._undoSizes) this._undoSizes.push(JSON.stringify(this.scene).length);
     this.scene = this.redoStack.pop();
     if (!this.getSelectedObject()) this.selected = null;
     this.multiSelected = this.multiSelected.filter((r) => this.findObject(r));
@@ -1008,7 +1180,7 @@ class PhotonLabApp {
   updateHash() {
     try {
       const h = encodeSceneHash(this.scene);
-      if (h.length < 18000) history.replaceState(null, '', '#' + h);
+      if (h && h.length < 18000) history.replaceState(null, '', '#' + h);
     } catch { /* ignore */ }
   }
 
@@ -1030,13 +1202,19 @@ class PhotonLabApp {
     document.getElementById('themeSelect').value = this.settings.theme;
     document.getElementById('uiStyleSelect').value = this.settings.uiStyle;
     document.getElementById('defaultQualitySelect').value = String(this.settings.defaultQuality);
-    document.getElementById('defaultDispersionSelect').value = String(this.settings.defaultDispersion);
     document.getElementById('toggleStats').checked = this.settings.showStats;
     document.getElementById('toggleOutlines').checked = this.settings.showOutlines;
     document.getElementById('toggleGrid').checked = this.settings.showGrid;
     document.getElementById('toggleSnap').checked = !!this.settings.snapToGrid;
     document.getElementById('toggleRayInspector').checked = this.settings.showRayInspector;
     document.getElementById('inspectorHudBtn').classList.toggle('active', this.settings.showRayInspector);
+    const moChk = document.getElementById('toggleMultiOrder');
+    const moLbl = document.getElementById('multiOrderLabel');
+    if (moChk) {
+      moChk.checked = !!this.settings.multiOrderInspector;
+      moChk.disabled = !this.settings.showRayInspector;
+    }
+    if (moLbl) moLbl.classList.toggle('controls-disabled', !this.settings.showRayInspector);
     document.getElementById('statsBar').style.display = this.settings.showStats ? 'flex' : 'none';
     requestAnimationFrame(() => this.resize(true));
   }
@@ -1067,13 +1245,20 @@ class PhotonLabApp {
     if (this.tool === 'shape' && t !== 'shape' && this.penDraft) {
       this.penDraft = null;
     }
+    if (t === 'eyedropper' && this.tool !== 'eyedropper') {
+      this._prevToolBeforeEyedropper = this.tool || 'segment';
+    }
+    if (t !== 'eyedropper' && this.hoverEyedropper) {
+      this.hoverEyedropper = null;
+      this.tooltip.style.display = 'none';
+    }
     this.tool = t;
     const isDrawTool =
       t === 'segment' || t === 'lens' || t === 'plano' || t === 'prism' ||
       t === 'mirror' || t === 'circle' || t === 'shape' || t === 'grating' ||
       t === 'aperture' || t === 'sensor';
     if (isDrawTool) this.lastDrawTool = t;
-    if (!skipModeSwitch) {
+    if (!skipModeSwitch && t !== 'eyedropper') {
       if (t === 'select') this.panelMode = 'select';
       else if (t === 'light' || t === 'laser') this.panelMode = 'lights';
       else if (isDrawTool) this.panelMode = 'draw';
@@ -1082,6 +1267,8 @@ class PhotonLabApp {
     document.querySelectorAll('[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === t);
     });
+    const eyeBtn = document.getElementById('eyedropperBtn');
+    if (eyeBtn) eyeBtn.classList.toggle('active', t === 'eyedropper');
     const hints = {
       select: 'Select: click/box-select · drag handles, Bezier nodes & laser · Wheel zooms · R-drag pans',
       segment: 'Line: drag wall/mirror/filter · Shift snaps 5° · R-drag pans',
@@ -1096,6 +1283,7 @@ class PhotonLabApp {
       shape: 'Pen: click corner · drag Bezier curve · click start node to close · Enter finish · Backspace undo · Esc cancel',
       laser: 'Laser Probe: drag to place & aim precision ray · Shift snaps 5°',
       light: 'Light: click anywhere to place a light source (point/spot/beam)',
+      eyedropper: 'Eyedropper: Click an optic to apply its material to selected (or sample if none selected) · Esc cancels',
     };
     this.hintEl.textContent = hints[t] || '';
     this.overlay.parentElement.style.cursor = t === 'select' ? 'default' : 'crosshair';
@@ -1110,7 +1298,21 @@ class PhotonLabApp {
     });
 
     const presetSel = document.getElementById('presetSelect');
-    presetSel.innerHTML = PRESET_LIST.map((p) => `<option value="${p.id}">${p.label}</option>`).join('');
+    const presetGroups = [];
+    const presetMap = new Map();
+    for (const p of PRESET_LIST) {
+      const g = p.group || '';
+      if (!presetMap.has(g)) {
+        const arr = [];
+        presetMap.set(g, arr);
+        presetGroups.push([g, arr]);
+      }
+      presetMap.get(g).push(p);
+    }
+    presetSel.innerHTML = presetGroups.map(([g, items]) => {
+      const opts = items.map((p) => `<option value="${p.id}">${p.label}</option>`).join('');
+      return g ? `<optgroup label="${g}">${opts}</optgroup>` : opts;
+    }).join('');
     presetSel.addEventListener('change', () => {
       this.checkpoint();
       this.cam = { x: 0, y: 0, zoom: 1, rot: 0 };
@@ -1120,6 +1322,7 @@ class PhotonLabApp {
       this.selected = null;
       this.multiSelected = [];
       this.probeCache = null;
+      this.probeHover = null;
       this.tooltip.style.display = 'none';
       this.selectFirstLight();
       this.syncAllControls();
@@ -1141,6 +1344,7 @@ class PhotonLabApp {
       this.scene.shapes = [];
       this.scene.probe = null;
       this.probeCache = null;
+      this.probeHover = null;
       this.tooltip.style.display = 'none';
       this.scene.lights = [this.normalizeLight({ type: 'point' })];
       this.selected = null;
@@ -1184,6 +1388,7 @@ class PhotonLabApp {
     });
     document.getElementById('expPng1Btn').addEventListener('click', () => { this.exportPNG(1); closeExportMenu(); });
     document.getElementById('expPng2Btn').addEventListener('click', () => { this.exportPNG(2); closeExportMenu(); });
+    document.getElementById('expPng4Btn')?.addEventListener('click', () => { this.exportPNG(4); closeExportMenu(); });
     document.getElementById('expSvgBtn').addEventListener('click', () => { this.exportSVG(); closeExportMenu(); });
     document.getElementById('expJsonBtn').addEventListener('click', () => { this.exportJSON(); closeExportMenu(); });
     document.getElementById('expCsvBtn').addEventListener('click', () => { this.exportSensorCSV(); closeExportMenu(); });
@@ -1196,7 +1401,15 @@ class PhotonLabApp {
     });
     const importSceneText = (text) => {
       try {
+        if (typeof text !== 'string' || text.length > 5_000_000) {
+          this.showToast('Scene file too large (max 5 MB)');
+          return;
+        }
         const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object') {
+          this.showToast('Invalid scene JSON');
+          return;
+        }
         this.checkpoint();
         this.cam = { x: 0, y: 0, zoom: 1, rot: 0 };
         this.syncZoomUI();
@@ -1221,8 +1434,18 @@ class PhotonLabApp {
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
       if (!file) return;
-      importSceneText(await file.text());
-      fileInput.value = '';
+      if (file.size > 5_000_000) {
+        this.showToast('Scene file too large (max 5 MB)');
+        fileInput.value = '';
+        return;
+      }
+      try {
+        importSceneText(await file.text());
+      } catch {
+        this.showToast('Could not read scene file');
+      } finally {
+        fileInput.value = '';
+      }
     });
 
     document.querySelectorAll('[data-tool]').forEach((btn) => {
@@ -1368,6 +1591,35 @@ class PhotonLabApp {
       diffuse: this.makeMaterialSlider('diffuseSlider', 'diffuse'),
       reflective: this.makeMaterialSlider('reflectiveSlider', 'reflective'),
       transmissive: this.makeMaterialSlider('transmissiveSlider', 'transmissive'),
+      rippleAmp: new BarSlider(document.getElementById('rippleAmpSlider'), {
+        min: 0, max: 1, step: 0.01, value: 0, format: (v) => `${Math.round(v * 100)}%`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => {
+          this.brush.rippleAmp = v;
+          const freqEl = document.getElementById('rippleFreqSlider');
+          if (freqEl) freqEl.style.display = v > 0.005 ? 'flex' : 'none';
+          const obj = this.getSelectedObject();
+          if (obj && this.selected?.kind !== 'light' && this.selected?.kind !== 'probe' && this.selected?.kind !== 'aperture' && !obj.sensor && !obj.grating) {
+            obj.rippleAmp = v;
+            obj.rippleFreq = obj.rippleFreq ?? this.brush.rippleFreq;
+            this.restartTrace();
+          }
+        },
+        onEnd: () => this.updateHash(),
+      }),
+      rippleFreq: new BarSlider(document.getElementById('rippleFreqSlider'), {
+        min: 0.5, max: 24, step: 0.5, value: 6, format: (v) => `${v.toFixed(1).replace(/\.0$/, '')}×`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => {
+          this.brush.rippleFreq = v;
+          const obj = this.getSelectedObject();
+          if (obj && this.selected?.kind !== 'light' && this.selected?.kind !== 'probe' && this.selected?.kind !== 'aperture' && !obj.sensor && !obj.grating) {
+            obj.rippleFreq = v;
+            this.restartTrace();
+          }
+        },
+        onEnd: () => this.updateHash(),
+      }),
       gratingLines: new BarSlider(document.getElementById('gratingLinesSlider'), {
         min: 100, max: 1600, step: 10, value: 750, format: (v) => `${Math.round(v)}`,
         onBegin: () => this.checkpoint(),
@@ -1413,16 +1665,16 @@ class PhotonLabApp {
         },
         onEnd: () => this.updateHash(),
       }),
-      dispersion: new BarSlider(document.getElementById('dispersionSlider'), {
-        min: 1, max: 12, step: 1, value: 10, format: (v) => `${Math.round(v)}`,
-        onBegin: () => this.checkpoint(),
-        onChange: (v) => { this.scene.bandCount = Math.round(v); this.restartTrace(); },
-        onEnd: () => this.updateHash(),
-      }),
       dispersionStrength: new BarSlider(document.getElementById('dispersionStrengthSlider'), {
         min: 0, max: 2.0, step: 0.05, value: 0.9,
         onBegin: () => this.checkpoint(),
         onChange: (v) => { this.scene.dispersionStrength = v; this.restartTrace(); },
+        onEnd: () => this.updateHash(),
+      }),
+      blend: new BarSlider(document.getElementById('blendSlider'), {
+        min: 0, max: 1, step: 0.01, value: 0.5, format: (v) => `${Math.round(v * 100)}%`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => { this.scene.spectrumBlend = v; this.requestRender(); },
         onEnd: () => this.updateHash(),
       }),
       apSlits: new BarSlider(document.getElementById('apSlitsSlider'), {
@@ -1536,6 +1788,12 @@ class PhotonLabApp {
       btn.addEventListener('click', () => syncMatColor(btn.dataset.hex));
     });
 
+    document.getElementById('eyedropperBtn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.tool === 'eyedropper') this.setTool(this._prevToolBeforeEyedropper || 'segment', { skipModeSwitch: true });
+      else this.setTool('eyedropper', { skipModeSwitch: true });
+    });
+
     // Quick 1-click surface presets (Glass / Mirror / Matte / Block)
     const surfPresets = {
       glass: { diffuse: 0, reflective: 0, transmissive: 1, label: 'Glass' },
@@ -1568,19 +1826,12 @@ class PhotonLabApp {
       });
     });
 
-    document.getElementById('continuousSpectrumBtn').addEventListener('click', () => {
+    document.getElementById('colorSplitBtn').addEventListener('click', () => {
       this.checkpoint();
-      this.scene.continuousSpectrum = !this.scene.continuousSpectrum;
-      document.getElementById('continuousSpectrumBtn').classList.toggle('active', this.scene.continuousSpectrum);
+      this.scene.colorSplitting = !this.scene.colorSplitting;
+      this.syncColorSplitUI();
       this.updateHash();
       this.restartTrace();
-    });
-    document.getElementById('accurateDispersionBtn').addEventListener('click', () => {
-      this.checkpoint();
-      this.scene.accurateDispersion = !this.scene.accurateDispersion;
-      document.getElementById('accurateDispersionBtn').classList.toggle('active', this.scene.accurateDispersion);
-      this.updateHash();
-      this.requestRender();
     });
     document.getElementById('fresnelBtn').addEventListener('click', () => {
       this.checkpoint();
@@ -1600,13 +1851,23 @@ class PhotonLabApp {
       this.settings.showRayInspector = !!on;
       document.getElementById('toggleRayInspector').checked = this.settings.showRayInspector;
       document.getElementById('inspectorHudBtn').classList.toggle('active', this.settings.showRayInspector);
-      if (!on) this.tooltip.style.display = 'none';
+      const moChk = document.getElementById('toggleMultiOrder');
+      const moLbl = document.getElementById('multiOrderLabel');
+      if (moChk) moChk.disabled = !this.settings.showRayInspector;
+      if (moLbl) moLbl.classList.toggle('controls-disabled', !this.settings.showRayInspector);
+      if (!on && !this.probeHover) this.tooltip.style.display = 'none';
       this.saveSettings();
       this.updateInspectorCache();
       this.drawOverlay();
     };
     document.getElementById('toggleRayInspector').addEventListener('change', (e) => setInspector(e.target.checked));
     document.getElementById('inspectorHudBtn').addEventListener('click', () => setInspector(!this.settings.showRayInspector));
+    document.getElementById('toggleMultiOrder')?.addEventListener('change', (e) => {
+      this.settings.multiOrderInspector = !!e.target.checked;
+      this.saveSettings();
+      this.updateInspectorCache();
+      this.drawOverlay();
+    });
 
     // Zoom & rotate HUD buttons
     document.getElementById('zoomInBtn').addEventListener('click', () => this.zoomAt(this.width * 0.5, this.height * 0.5, this.cam.zoom * 1.25));
@@ -1615,7 +1876,7 @@ class PhotonLabApp {
       if (e.shiftKey) this.fitSceneToView();
       else this.resetView({ notify: true });
     });
-    document.getElementById('fitHudBtn').addEventListener('click', () => this.fitSceneToView());
+    document.getElementById('fitHudBtn').addEventListener('click', () => this.toggleFullscreen());
     document.getElementById('rotCCWBtn').addEventListener('click', (e) => this.rotateBy(e.shiftKey ? -5 : -15));
     document.getElementById('rotCWBtn').addEventListener('click', (e) => this.rotateBy(e.shiftKey ? 5 : 15));
     document.getElementById('rotResetBtn').addEventListener('click', () => this.setRotation(0));
@@ -1671,16 +1932,14 @@ class PhotonLabApp {
       this.settings.defaultQuality = parseInt(e.target.value, 10);
       this.saveSettings();
     });
-    document.getElementById('defaultDispersionSelect').addEventListener('change', (e) => {
-      this.settings.defaultDispersion = parseInt(e.target.value, 10);
-      this.saveSettings();
-    });
 
     const helpModal = document.getElementById('helpModal');
-    document.getElementById('helpHudBtn').addEventListener('click', () => helpModal.classList.add('open'));
+    document.getElementById('helpHudBtn').addEventListener('click', () => {
+      helpModal.classList.add('open');
+      this.clampHelpCard();
+    });
     document.getElementById('closeHelpBtn').addEventListener('click', () => helpModal.classList.remove('open'));
     helpModal.addEventListener('click', (e) => { if (e.target === helpModal) helpModal.classList.remove('open'); });
-    document.getElementById('toggleSidebarBtn').addEventListener('click', () => this.toggleSidebar());
 
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     this.canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
@@ -1700,7 +1959,12 @@ class PhotonLabApp {
       }
     });
     this.canvas.addEventListener('pointerleave', () => {
-      if (this.hoverLightId) { this.hoverLightId = null; this.drawOverlay(); }
+      if (this.hoverLightId || this.hoverEyedropper || this.probeHover) {
+        this.hoverLightId = null;
+        this.hoverEyedropper = null;
+        this.probeHover = null;
+        this.drawOverlay();
+      }
       this.tooltip.style.display = 'none';
       this.coordsEl?.classList.remove('visible');
     });
@@ -1737,7 +2001,15 @@ class PhotonLabApp {
       this.dropOverlayEl?.classList.remove('active');
       const file = e.dataTransfer?.files?.[0];
       if (!file) return;
-      this._importSceneText?.(await file.text());
+      if (file.size > 5_000_000) {
+        this.showToast('Scene file too large (max 5 MB)');
+        return;
+      }
+      try {
+        this._importSceneText?.(await file.text());
+      } catch {
+        this.showToast('Could not read scene file');
+      }
     });
 
     window.addEventListener('keydown', (e) => {
@@ -1787,7 +2059,20 @@ class PhotonLabApp {
         this.nudgeSelection(dx, dy);
         return;
       }
-      if (k === 'escape') { helpModal.classList.remove('open'); this.clearSelection(); return; }
+      if (k === 'escape') {
+        helpModal.classList.remove('open');
+        if (this.tool === 'eyedropper') {
+          this.setTool(this._prevToolBeforeEyedropper || 'segment', { skipModeSwitch: true });
+          return;
+        }
+        this.clearSelection();
+        return;
+      }
+      if (k === 'e') {
+        if (this.tool === 'eyedropper') this.setTool(this._prevToolBeforeEyedropper || 'segment', { skipModeSwitch: true });
+        else this.setTool('eyedropper', { skipModeSwitch: true });
+        return;
+      }
       const toolMap = {
         v: 'select', w: 'segment', l: 'lens', b: 'plano', p: 'prism', m: 'mirror',
         o: 'circle', g: 'grating', d: 'sensor', t: 'aperture', n: 'shape', k: 'laser', s: 'light',
@@ -1796,12 +2081,13 @@ class PhotonLabApp {
       if (k === 'i') { setInspector(!this.settings.showRayInspector); return; }
       if (k === 'h') { helpModal.classList.toggle('open'); return; }
       if (k === 'f') { this.toggleSidebar(); return; }
-      if (k === 'a') {
+      if (k === 'c') {
         this.checkpoint();
-        this.scene.accurateDispersion = !this.scene.accurateDispersion;
-        document.getElementById('accurateDispersionBtn').classList.toggle('active', this.scene.accurateDispersion);
+        this.scene.colorSplitting = !this.scene.colorSplitting;
+        this.syncColorSplitUI();
         this.updateHash();
-        this.requestRender();
+        this.restartTrace();
+        this.showToast(`Color Split: ${this.scene.colorSplitting ? 'On' : 'Off'}`);
         return;
       }
       if (k === 'q') {
@@ -1844,6 +2130,22 @@ class PhotonLabApp {
     this.showToast(this.paused ? 'Tracing paused' : 'Tracing resumed', 1200);
   }
 
+  async toggleFullscreen() {
+    try {
+      if (!document.fullscreenElement) {
+        if (!document.documentElement.requestFullscreen) {
+          this.showToast('Fullscreen is not supported here');
+          return;
+        }
+        await document.documentElement.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      this.showToast('Fullscreen unavailable');
+    }
+  }
+
   makeMaterialSlider(id, key) {
     return new BarSlider(document.getElementById(id), {
       min: 0, max: 1, step: 0.01, value: this.brush[key],
@@ -1872,9 +2174,810 @@ class PhotonLabApp {
     });
   }
 
+  createDefaultUILayout() {
+    return {
+      sidebar: {
+        mode: 'dock-left', // 'dock-left' | 'dock-right' | 'float'
+        lastDock: 'dock-left',
+        collapsed: false,
+        shaded: false,
+        width: null,       // null uses CSS --sidebar-w default
+        height: null,      // floating height px
+        x: null,           // floating left px
+        y: null,           // floating top px
+        mobileHeight: null,
+      },
+      hud: { x: null, y: null },
+      sensor: { x: null, y: null, width: null, height: null },
+      footer: { x: null, y: null },
+      help: { x: null, y: null, width: null, height: null },
+    };
+  }
+
+  loadUILayout() {
+    try {
+      const raw = localStorage.getItem(LAYOUT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      const def = this.createDefaultUILayout();
+      for (const k of Object.keys(def)) {
+        if (parsed[k] && typeof parsed[k] === 'object') {
+          Object.assign(def[k], parsed[k]);
+        }
+      }
+      if (!['dock-left', 'dock-right', 'float'].includes(def.sidebar.mode)) def.sidebar.mode = 'dock-left';
+      if (!['dock-left', 'dock-right'].includes(def.sidebar.lastDock)) def.sidebar.lastDock = 'dock-left';
+      this.uiLayout = def;
+    } catch { /* ignore */ }
+  }
+
+  saveUILayout() {
+    try {
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify(this.uiLayout));
+    } catch { /* ignore */ }
+  }
+
+  isMobileLayout() {
+    return window.innerWidth <= 720;
+  }
+
+  defaultSidebarWidth() {
+    const cs = getComputedStyle(document.body);
+    return parseFloat(cs.getPropertyValue('--sidebar-w')) || 266;
+  }
+
+  topBarHeight() {
+    return document.getElementById('topBar')?.getBoundingClientRect().height || 46;
+  }
+
+  applyUILayout() {
+    const app = document.getElementById('app');
+    const panel = document.getElementById('leftColumn');
+    const s = this.uiLayout.sidebar;
+    const isMob = this.isMobileLayout();
+
+    const effectiveMode = isMob ? 'dock-left' : s.mode;
+    const isFloat = effectiveMode === 'float';
+    const isRight = effectiveMode === 'dock-right';
+
+    app.classList.toggle('sidebar-floating', isFloat);
+    app.classList.toggle('sidebar-dock-right', isRight);
+    app.classList.toggle('sidebar-dock-left', effectiveMode === 'dock-left');
+    app.classList.toggle('sidebar-collapsed', !isFloat && !!s.collapsed);
+    panel.classList.toggle('sidebar-shaded', isFloat && !!s.shaded);
+
+    if (isMob) {
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.width = '';
+      panel.style.flexBasis = '';
+      if (s.mobileHeight && !s.collapsed) {
+        const mh = clamp(s.mobileHeight, 120, Math.max(180, window.innerHeight * 0.8));
+        panel.style.height = `${mh}px`;
+        panel.style.flexBasis = `${mh}px`;
+      } else {
+        panel.style.height = '';
+        panel.style.flexBasis = '';
+      }
+    } else if (isFloat) {
+      const topMin = this.topBarHeight() + 6;
+      const maxW = Math.max(240, window.innerWidth - 20);
+      const maxH = Math.max(180, window.innerHeight - topMin - 10);
+      const w = clamp(s.width ?? this.defaultSidebarWidth(), 210, Math.min(620, maxW));
+      const h = clamp(s.height ?? Math.min(640, maxH), 160, maxH);
+      const x = clamp(s.x ?? 18, 6, Math.max(6, window.innerWidth - w - 6));
+      const y = clamp(s.y ?? topMin + 10, topMin, Math.max(topMin, window.innerHeight - (s.shaded ? 46 : Math.min(h, 120))));
+      s.width = w; s.height = h; s.x = x; s.y = y;
+      panel.style.left = `${x}px`;
+      panel.style.top = `${y}px`;
+      panel.style.width = `${w}px`;
+      panel.style.flexBasis = '';
+      panel.style.height = s.shaded ? '' : `${h}px`;
+    } else {
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.height = '';
+      if (s.collapsed) {
+        panel.style.width = '';
+        panel.style.flexBasis = '';
+      } else if (s.width) {
+        const maxW = Math.min(580, Math.max(260, window.innerWidth * 0.6));
+        const w = clamp(s.width, 200, maxW);
+        panel.style.width = `${w}px`;
+        panel.style.flexBasis = `${w}px`;
+      } else {
+        panel.style.width = '';
+        panel.style.flexBasis = '';
+      }
+    }
+
+    const edgeBtn = document.getElementById('sidebarCollapseTab');
+    if (edgeBtn) {
+      edgeBtn.setAttribute('aria-expanded', String(!s.collapsed));
+      edgeBtn.title = s.collapsed ? 'Expand sidebar (F)' : 'Collapse sidebar (F)';
+    }
+    const dockBtn = document.getElementById('sidebarDockBtn');
+    if (dockBtn) {
+      dockBtn.title = s.lastDock === 'dock-right' ? 'Dock sidebar to right edge' : 'Dock sidebar to left edge';
+    }
+
+    this.applyFloatingOverlays();
+    this.clampHelpCard();
+  }
+
+  applyFloatingOverlays() {
+    const ws = document.getElementById('workspace');
+    if (!ws) return;
+    const wsW = ws.clientWidth || window.innerWidth;
+    const wsH = ws.clientHeight || window.innerHeight;
+
+    // HUD toolbar
+    const hud = document.getElementById('canvasHud');
+    if (hud) {
+      const h = this.uiLayout.hud;
+      if (h.x !== null && h.y !== null) {
+        const w = hud.offsetWidth || 260;
+        const hh = hud.offsetHeight || 28;
+        h.x = clamp(h.x, 6, Math.max(6, wsW - w - 6));
+        h.y = clamp(h.y, 6, Math.max(6, wsH - hh - 6));
+        hud.style.left = `${h.x}px`;
+        hud.style.top = `${h.y}px`;
+        hud.style.right = 'auto';
+      } else {
+        hud.style.left = '';
+        hud.style.top = '';
+        hud.style.right = '';
+      }
+    }
+
+    // Sensor Spectrum Card
+    const sc = this.sensorCard;
+    if (sc) {
+      const sn = this.uiLayout.sensor;
+      if (sn.width !== null) {
+        sn.width = clamp(sn.width, 170, Math.min(580, Math.max(200, wsW - 20)));
+        sc.style.width = `${sn.width}px`;
+      } else {
+        sc.style.width = '';
+      }
+      if (sn.height !== null) {
+        sn.height = clamp(sn.height, 96, Math.min(360, Math.max(120, wsH - 20)));
+        sc.style.height = `${sn.height}px`;
+      } else {
+        sc.style.height = '';
+      }
+      if (sn.x !== null && sn.y !== null) {
+        const w = sc.offsetWidth || sn.width || 242;
+        const hh = sc.offsetHeight || sn.height || 108;
+        sn.x = clamp(sn.x, 6, Math.max(6, wsW - w - 6));
+        sn.y = clamp(sn.y, 6, Math.max(6, wsH - hh - 6));
+        sc.style.left = `${sn.x}px`;
+        sc.style.top = `${sn.y}px`;
+        sc.style.right = 'auto';
+        sc.style.bottom = 'auto';
+      } else {
+        sc.style.left = '';
+        sc.style.top = '';
+        sc.style.right = '';
+        sc.style.bottom = '';
+      }
+    }
+
+    // Footer bar
+    const ft = document.getElementById('canvasFooterBar');
+    if (ft) {
+      const f = this.uiLayout.footer;
+      if (f.x !== null && f.y !== null) {
+        const w = Math.min(ft.offsetWidth || 320, wsW - 12);
+        const hh = ft.offsetHeight || 24;
+        f.x = clamp(f.x, 6, Math.max(6, wsW - w - 6));
+        f.y = clamp(f.y, 6, Math.max(6, wsH - hh - 6));
+        ft.style.left = `${f.x}px`;
+        ft.style.top = `${f.y}px`;
+        ft.style.bottom = 'auto';
+        ft.style.right = 'auto';
+      } else {
+        ft.style.left = '';
+        ft.style.top = '';
+        ft.style.bottom = '';
+        ft.style.right = '';
+      }
+    }
+  }
+
+  clampFloatingOverlays() {
+    this.applyFloatingOverlays();
+  }
+
+  clampHelpCard() {
+    const card = document.getElementById('helpCard');
+    if (!card) return;
+    const h = this.uiLayout.help;
+    if (h.width !== null) {
+      h.width = clamp(h.width, 300, Math.max(300, window.innerWidth - 20));
+      card.style.width = `${h.width}px`;
+    } else {
+      card.style.width = '';
+    }
+    if (h.height !== null) {
+      h.height = clamp(h.height, 220, Math.max(220, window.innerHeight - 20));
+      card.style.height = `${h.height}px`;
+    } else {
+      card.style.height = '';
+    }
+    if (h.x !== null && h.y !== null) {
+      card.classList.add('is-positioned');
+      const w = card.offsetWidth || h.width || 640;
+      const hh = card.offsetHeight || h.height || 380;
+      h.x = clamp(h.x, 8, Math.max(8, window.innerWidth - Math.min(w, window.innerWidth - 16) - 8));
+      h.y = clamp(h.y, 8, Math.max(8, window.innerHeight - Math.min(hh, window.innerHeight - 16) - 8));
+      card.style.left = `${h.x}px`;
+      card.style.top = `${h.y}px`;
+    } else {
+      card.classList.remove('is-positioned');
+      card.style.left = '';
+      card.style.top = '';
+    }
+  }
+
+  clampUILayout() {
+    this.applyUILayout();
+    this.drawSensorPlot();
+  }
+
+  resetUILayout() {
+    this.uiLayout = this.createDefaultUILayout();
+    this.saveUILayout();
+    this.applyUILayout();
+    this.drawSensorPlot();
+    requestAnimationFrame(() => this.resize(true));
+    this.showToast('UI layout reset');
+  }
+
+  initDraggableLayout() {
+    const app = document.getElementById('app');
+    const panel = document.getElementById('leftColumn');
+    const header = document.getElementById('sidebarHeader');
+    const edgeHandle = document.getElementById('sidebarEdgeHandle');
+    const edgeBtn = document.getElementById('sidebarCollapseTab');
+    const dockBtn = document.getElementById('sidebarDockBtn');
+    const dockInd = document.getElementById('dockIndicator');
+    const ws = document.getElementById('workspace');
+
+    let resizeRaf = 0;
+    const scheduleCanvasResize = () => {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        this.resize(true);
+      });
+    };
+
+    // 1. Sidebar Edge Handle — click collapses/expands, drag resizes width (or mobile height), dbl-click resets width
+    if (edgeHandle) {
+      let drag = null;
+      const clearDrag = () => {
+        if (!drag) return;
+        const wasMoved = drag.moved;
+        const finalCollapsed = drag.collapsedDuring;
+        drag = null;
+        panel.classList.remove('is-interacting', 'is-resizing-edge');
+        document.body.classList.remove('ui-dragging');
+        this._sidebarAnimating = false;
+        if (wasMoved) {
+          if (finalCollapsed !== undefined) this.uiLayout.sidebar.collapsed = finalCollapsed;
+          this.saveUILayout();
+          this.applyUILayout();
+          this.resize(true);
+        } else {
+          this.toggleSidebar();
+        }
+      };
+
+      edgeHandle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || this.uiLayout.sidebar.mode === 'float') return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { edgeHandle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        const s = this.uiLayout.sidebar;
+        const rect = panel.getBoundingClientRect();
+        drag = {
+          id: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          startW: s.collapsed ? 0 : (rect.width || s.width || this.defaultSidebarWidth()),
+          startH: s.collapsed ? 0 : (rect.height || s.mobileHeight || window.innerHeight * 0.38),
+          startedCollapsed: !!s.collapsed,
+          moved: false,
+          collapsedDuring: undefined,
+        };
+      });
+
+      edgeHandle.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const dx = e.clientX - drag.startX;
+        const dy = e.clientY - drag.startY;
+        const isMob = this.isMobileLayout();
+        const dist = isMob ? Math.abs(dy) : Math.abs(dx);
+        if (!drag.moved && dist < 5) return;
+
+        if (!drag.moved) {
+          drag.moved = true;
+          this._sidebarAnimating = true;
+          panel.classList.add('is-interacting', 'is-resizing-edge');
+          document.body.classList.add('ui-dragging');
+        }
+
+        const s = this.uiLayout.sidebar;
+        if (isMob) {
+          const targetH = drag.startH - dy;
+          if (targetH < 84) {
+            app.classList.add('sidebar-collapsed');
+            panel.style.height = '';
+            panel.style.flexBasis = '';
+            drag.collapsedDuring = true;
+          } else {
+            const mh = clamp(targetH, 120, Math.max(180, window.innerHeight * 0.8));
+            app.classList.remove('sidebar-collapsed');
+            panel.style.height = `${mh}px`;
+            panel.style.flexBasis = `${mh}px`;
+            s.mobileHeight = mh;
+            drag.collapsedDuring = false;
+          }
+        } else {
+          const isRight = s.mode === 'dock-right';
+          const delta = isRight ? -dx : dx;
+          const targetW = drag.startW + delta;
+          if (drag.startedCollapsed && targetW < 36) {
+            drag.collapsedDuring = true;
+            return;
+          }
+          if (targetW < 105) {
+            app.classList.add('sidebar-collapsed');
+            panel.style.width = '';
+            panel.style.flexBasis = '';
+            drag.collapsedDuring = true;
+          } else {
+            const maxW = Math.min(580, Math.max(260, window.innerWidth * 0.6));
+            const w = clamp(targetW, 200, maxW);
+            app.classList.remove('sidebar-collapsed');
+            panel.style.width = `${w}px`;
+            panel.style.flexBasis = `${w}px`;
+            s.width = w;
+            drag.collapsedDuring = false;
+          }
+        }
+        if (edgeBtn) {
+          const col = !!drag.collapsedDuring;
+          edgeBtn.setAttribute('aria-expanded', String(!col));
+          edgeBtn.title = col ? 'Expand sidebar (F)' : 'Collapse sidebar (F)';
+        }
+        scheduleCanvasResize();
+      });
+
+      edgeHandle.addEventListener('pointerup', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        try { edgeHandle.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        clearDrag();
+      });
+      edgeHandle.addEventListener('pointercancel', clearDrag);
+      edgeHandle.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.isMobileLayout()) this.uiLayout.sidebar.mobileHeight = null;
+        else this.uiLayout.sidebar.width = null;
+        this.uiLayout.sidebar.collapsed = false;
+        this.saveUILayout();
+        this.applyUILayout();
+        requestAnimationFrame(() => this.resize(true));
+        this.showToast('Sidebar size reset');
+      });
+      edgeBtn?.addEventListener('click', (e) => {
+        if (e.detail === 0) this.toggleSidebar();
+      });
+    }
+
+    // Re-dock button on floating sidebar header
+    dockBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const s = this.uiLayout.sidebar;
+      s.mode = s.lastDock || 'dock-left';
+      s.shaded = false;
+      s.collapsed = false;
+      this.saveUILayout();
+      this.applyUILayout();
+      requestAnimationFrame(() => this.resize(true));
+      this.showToast(s.mode === 'dock-right' ? 'Docked to right' : 'Docked to left');
+    });
+
+    // 2. Sidebar Header Drag — detach to float, move freely, snap-dock near left/right edge, dbl-click shade/collapse
+    if (header) {
+      let drag = null;
+      const updateDockHint = (clientX) => {
+        const mb = document.getElementById('mainBody')?.getBoundingClientRect();
+        if (!mb) return null;
+        const nearL = clientX - mb.left < 30;
+        const nearR = mb.right - clientX < 30;
+        dockInd?.classList.toggle('left', nearL);
+        dockInd?.classList.toggle('right', !nearL && nearR);
+        return nearL ? 'dock-left' : nearR ? 'dock-right' : null;
+      };
+
+      header.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || e.target.closest('button') || this.isMobileLayout()) return;
+        e.preventDefault();
+        try { header.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        const rect = panel.getBoundingClientRect();
+        drag = {
+          id: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          offX: e.clientX - rect.left,
+          offY: e.clientY - rect.top,
+          startW: rect.width || this.uiLayout.sidebar.width || this.defaultSidebarWidth(),
+          startH: rect.height || this.uiLayout.sidebar.height || 560,
+          detached: this.uiLayout.sidebar.mode === 'float',
+          moved: false,
+          snapSide: null,
+        };
+      });
+
+      header.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const dx = e.clientX - drag.startX;
+        const dy = e.clientY - drag.startY;
+        if (!drag.moved && Math.hypot(dx, dy) < 10) return;
+
+        const s = this.uiLayout.sidebar;
+        if (!drag.moved) {
+          drag.moved = true;
+          panel.classList.add('is-interacting');
+          document.body.classList.add('ui-dragging');
+          if (!drag.detached) {
+            s.lastDock = s.mode === 'dock-right' ? 'dock-right' : 'dock-left';
+            s.mode = 'float';
+            s.collapsed = false;
+            s.shaded = false;
+            s.width = clamp(drag.startW, 210, 580);
+            s.height = clamp(drag.startH, 240, Math.max(280, window.innerHeight - this.topBarHeight() - 28));
+            drag.detached = true;
+            app.classList.add('sidebar-floating');
+            app.classList.remove('sidebar-collapsed', 'sidebar-dock-right');
+            panel.style.width = `${s.width}px`;
+            panel.style.height = `${s.height}px`;
+            panel.style.flexBasis = '';
+            scheduleCanvasResize();
+          }
+        }
+
+        const topMin = this.topBarHeight() + 6;
+        const w = s.width ?? this.defaultSidebarWidth();
+        const x = clamp(e.clientX - drag.offX, 6, Math.max(6, window.innerWidth - w - 6));
+        const y = clamp(e.clientY - drag.offY, topMin, Math.max(topMin, window.innerHeight - 46));
+        s.x = x;
+        s.y = y;
+        panel.style.left = `${x}px`;
+        panel.style.top = `${y}px`;
+        drag.snapSide = updateDockHint(e.clientX);
+      });
+
+      const endHeaderDrag = (e) => {
+        if (!drag || (e && e.pointerId !== drag.id)) return;
+        const d = drag;
+        drag = null;
+        try { if (e) header.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        panel.classList.remove('is-interacting');
+        document.body.classList.remove('ui-dragging');
+        dockInd?.classList.remove('left', 'right');
+        if (d.moved) {
+          const s = this.uiLayout.sidebar;
+          if (d.snapSide) {
+            s.mode = d.snapSide;
+            s.lastDock = d.snapSide;
+            s.collapsed = false;
+            s.shaded = false;
+          }
+          this.saveUILayout();
+          this.applyUILayout();
+          requestAnimationFrame(() => this.resize(true));
+        }
+      };
+
+      header.addEventListener('pointerup', endHeaderDrag);
+      header.addEventListener('pointercancel', endHeaderDrag);
+      header.addEventListener('dblclick', (e) => {
+        if (e.target.closest('button')) return;
+        const s = this.uiLayout.sidebar;
+        if (s.mode === 'float' && !this.isMobileLayout()) {
+          s.shaded = !s.shaded;
+          this.saveUILayout();
+          this.applyUILayout();
+        } else {
+          this.toggleSidebar();
+        }
+      });
+    }
+
+    // 3. Floating Sidebar Multi-Edge Resize Handles (E, W, S, SE, SW)
+    panel.querySelectorAll('[data-sidebar-resize]').forEach((h) => {
+      const dir = h.dataset.sidebarResize;
+      let drag = null;
+      h.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || this.uiLayout.sidebar.mode !== 'float' || this.isMobileLayout()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { h.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        const r = panel.getBoundingClientRect();
+        drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, left: r.left, top: r.top, w: r.width, h: r.height };
+        panel.classList.add('is-interacting');
+        document.body.classList.add('ui-dragging');
+      });
+      h.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const s = this.uiLayout.sidebar;
+        const dx = e.clientX - drag.startX;
+        const dy = e.clientY - drag.startY;
+        const maxW = Math.min(620, Math.max(240, window.innerWidth - 16));
+        const maxH = Math.max(180, window.innerHeight - drag.top - 8);
+        if (dir.includes('e')) {
+          s.width = clamp(drag.w + dx, 210, Math.min(maxW, window.innerWidth - drag.left - 6));
+          panel.style.width = `${s.width}px`;
+        }
+        if (dir.includes('w')) {
+          const right = drag.left + drag.w;
+          const nw = clamp(drag.w - dx, 210, Math.min(maxW, right - 6));
+          s.width = nw;
+          s.x = right - nw;
+          panel.style.width = `${nw}px`;
+          panel.style.left = `${s.x}px`;
+        }
+        if (dir.includes('s')) {
+          s.height = clamp(drag.h + dy, 160, maxH);
+          panel.style.height = `${s.height}px`;
+        }
+      });
+      const finish = (e) => {
+        if (!drag || (e && e.pointerId !== drag.id)) return;
+        drag = null;
+        try { if (e) h.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        panel.classList.remove('is-interacting');
+        document.body.classList.remove('ui-dragging');
+        this.saveUILayout();
+      };
+      h.addEventListener('pointerup', finish);
+      h.addEventListener('pointercancel', finish);
+      h.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        this.uiLayout.sidebar.width = null;
+        this.uiLayout.sidebar.height = null;
+        this.saveUILayout();
+        this.applyUILayout();
+      });
+    });
+
+    // Helper for workspace-relative draggable overlays
+    const bindWorkspaceDrag = (handle, target, stateObj, onReset) => {
+      if (!handle || !target || !ws) return;
+      let drag = null;
+      handle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { handle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        const wsR = ws.getBoundingClientRect();
+        const tR = target.getBoundingClientRect();
+        drag = { id: e.pointerId, offX: e.clientX - tR.left, offY: e.clientY - tR.top, wsR, w: tR.width, h: tR.height };
+        target.classList.add('is-dragging', 'is-interacting');
+        document.body.classList.add('ui-dragging');
+      });
+      handle.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const x = clamp(e.clientX - drag.wsR.left - drag.offX, 6, Math.max(6, drag.wsR.width - drag.w - 6));
+        const y = clamp(e.clientY - drag.wsR.top - drag.offY, 6, Math.max(6, drag.wsR.height - drag.h - 6));
+        stateObj.x = x;
+        stateObj.y = y;
+        target.style.left = `${x}px`;
+        target.style.top = `${y}px`;
+        target.style.right = 'auto';
+        target.style.bottom = 'auto';
+      });
+      const finish = (e) => {
+        if (!drag || (e && e.pointerId !== drag.id)) return;
+        drag = null;
+        try { if (e) handle.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        target.classList.remove('is-dragging', 'is-interacting');
+        document.body.classList.remove('ui-dragging');
+        this.saveUILayout();
+      };
+      handle.addEventListener('pointerup', finish);
+      handle.addEventListener('pointercancel', finish);
+      handle.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onReset();
+        this.saveUILayout();
+        this.applyFloatingOverlays();
+      });
+    };
+
+    // 4. Canvas HUD Toolbar (draggable)
+    bindWorkspaceDrag(
+      document.getElementById('hudGrip'),
+      document.getElementById('canvasHud'),
+      this.uiLayout.hud,
+      () => { this.uiLayout.hud.x = null; this.uiLayout.hud.y = null; this.showToast('Toolbar position reset'); }
+    );
+
+    // 5. Sensor Spectrum Card (draggable + resizable)
+    bindWorkspaceDrag(
+      document.getElementById('sensorPlotHead'),
+      this.sensorCard,
+      this.uiLayout.sensor,
+      () => {
+        this.uiLayout.sensor = { x: null, y: null, width: null, height: null };
+        this.applyFloatingOverlays();
+        this.drawSensorPlot();
+        this.showToast('Sensor card reset');
+      }
+    );
+    const sensorCorner = document.getElementById('sensorResizeCorner');
+    if (sensorCorner && this.sensorCard && ws) {
+      let drag = null;
+      sensorCorner.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { sensorCorner.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        const wsR = ws.getBoundingClientRect();
+        const r = this.sensorCard.getBoundingClientRect();
+        drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, w: r.width, h: r.height, left: r.left - wsR.left, top: r.top - wsR.top, wsW: wsR.width, wsH: wsR.height };
+        // Lock top-left while resizing so corner moves smoothly
+        this.uiLayout.sensor.x = drag.left;
+        this.uiLayout.sensor.y = drag.top;
+        this.sensorCard.style.left = `${drag.left}px`;
+        this.sensorCard.style.top = `${drag.top}px`;
+        this.sensorCard.style.right = 'auto';
+        this.sensorCard.style.bottom = 'auto';
+        this.sensorCard.classList.add('is-interacting');
+        document.body.classList.add('ui-dragging');
+      });
+      sensorCorner.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const nw = clamp(drag.w + (e.clientX - drag.startX), 170, Math.min(580, drag.wsW - drag.left - 6));
+        const nh = clamp(drag.h + (e.clientY - drag.startY), 96, Math.min(360, drag.wsH - drag.top - 6));
+        this.uiLayout.sensor.width = nw;
+        this.uiLayout.sensor.height = nh;
+        this.sensorCard.style.width = `${nw}px`;
+        this.sensorCard.style.height = `${nh}px`;
+        this.drawSensorPlot();
+      });
+      const finish = (e) => {
+        if (!drag || (e && e.pointerId !== drag.id)) return;
+        drag = null;
+        try { if (e) sensorCorner.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        this.sensorCard.classList.remove('is-interacting');
+        document.body.classList.remove('ui-dragging');
+        this.saveUILayout();
+      };
+      sensorCorner.addEventListener('pointerup', finish);
+      sensorCorner.addEventListener('pointercancel', finish);
+      sensorCorner.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        this.uiLayout.sensor.width = null;
+        this.uiLayout.sensor.height = null;
+        this.saveUILayout();
+        this.applyFloatingOverlays();
+        this.drawSensorPlot();
+      });
+    }
+
+    // 6. Canvas Footer Bar (draggable)
+    bindWorkspaceDrag(
+      document.getElementById('footerGrip'),
+      document.getElementById('canvasFooterBar'),
+      this.uiLayout.footer,
+      () => { this.uiLayout.footer.x = null; this.uiLayout.footer.y = null; this.showToast('Status bar position reset'); }
+    );
+
+    // 7. Help Modal Card (draggable + resizable)
+    const helpCard = document.getElementById('helpCard');
+    const helpHead = document.getElementById('helpHead');
+    const helpCorner = document.getElementById('helpResizeCorner');
+    if (helpCard && helpHead) {
+      let drag = null;
+      helpHead.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || e.target.closest('button')) return;
+        e.preventDefault();
+        try { helpHead.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        const r = helpCard.getBoundingClientRect();
+        drag = { id: e.pointerId, offX: e.clientX - r.left, offY: e.clientY - r.top, w: r.width, h: r.height };
+        helpCard.classList.add('is-positioned');
+        document.body.classList.add('ui-dragging');
+      });
+      helpHead.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const x = clamp(e.clientX - drag.offX, 8, Math.max(8, window.innerWidth - drag.w - 8));
+        const y = clamp(e.clientY - drag.offY, 8, Math.max(8, window.innerHeight - drag.h - 8));
+        this.uiLayout.help.x = x;
+        this.uiLayout.help.y = y;
+        helpCard.style.left = `${x}px`;
+        helpCard.style.top = `${y}px`;
+      });
+      const finish = (e) => {
+        if (!drag || (e && e.pointerId !== drag.id)) return;
+        drag = null;
+        try { if (e) helpHead.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        document.body.classList.remove('ui-dragging');
+        this.saveUILayout();
+      };
+      helpHead.addEventListener('pointerup', finish);
+      helpHead.addEventListener('pointercancel', finish);
+      helpHead.addEventListener('dblclick', (e) => {
+        if (e.target.closest('button')) return;
+        this.uiLayout.help.x = null;
+        this.uiLayout.help.y = null;
+        this.saveUILayout();
+        this.clampHelpCard();
+      });
+    }
+    if (helpCard && helpCorner) {
+      let drag = null;
+      helpCorner.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { helpCorner.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        const r = helpCard.getBoundingClientRect();
+        drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, w: r.width, h: r.height, left: r.left, top: r.top };
+        this.uiLayout.help.x = r.left;
+        this.uiLayout.help.y = r.top;
+        helpCard.classList.add('is-positioned');
+        helpCard.style.left = `${r.left}px`;
+        helpCard.style.top = `${r.top}px`;
+        document.body.classList.add('ui-dragging');
+      });
+      helpCorner.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const nw = clamp(drag.w + (e.clientX - drag.startX), 300, window.innerWidth - drag.left - 8);
+        const nh = clamp(drag.h + (e.clientY - drag.startY), 220, window.innerHeight - drag.top - 8);
+        this.uiLayout.help.width = nw;
+        this.uiLayout.help.height = nh;
+        helpCard.style.width = `${nw}px`;
+        helpCard.style.height = `${nh}px`;
+      });
+      const finish = (e) => {
+        if (!drag || (e && e.pointerId !== drag.id)) return;
+        drag = null;
+        try { if (e) helpCorner.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        document.body.classList.remove('ui-dragging');
+        this.saveUILayout();
+      };
+      helpCorner.addEventListener('pointerup', finish);
+      helpCorner.addEventListener('pointercancel', finish);
+      helpCorner.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        this.uiLayout.help.width = null;
+        this.uiLayout.help.height = null;
+        this.saveUILayout();
+        this.clampHelpCard();
+      });
+    }
+  }
+
   toggleSidebar(forceOpen = null) {
     const app = document.getElementById('app');
     const panel = document.getElementById('leftColumn');
+    const s = this.uiLayout.sidebar;
+
+    if (s.mode === 'float' && !this.isMobileLayout()) {
+      const shouldShade = forceOpen === null ? !s.shaded : !forceOpen;
+      if (shouldShade === !!s.shaded) return;
+      s.shaded = shouldShade;
+      this.saveUILayout();
+      this.applyUILayout();
+      return;
+    }
+
     const currentlyCollapsed = app.classList.contains('sidebar-collapsed');
     const shouldCollapse = forceOpen === null ? !currentlyCollapsed : !forceOpen;
     if (shouldCollapse === currentlyCollapsed) return;
@@ -1892,6 +2995,7 @@ class PhotonLabApp {
         this._sidebarEndHandler = null;
       }
       this._sidebarAnimating = false;
+      this.clampFloatingOverlays();
       this.resize(true);
     };
 
@@ -1903,10 +3007,9 @@ class PhotonLabApp {
     panel.addEventListener('transitionend', this._sidebarEndHandler);
     this._sidebarTimer = setTimeout(finish, 320);
 
-    app.classList.toggle('sidebar-collapsed', shouldCollapse);
-    const btn = document.getElementById('toggleSidebarBtn');
-    btn.title = shouldCollapse ? 'Show sidebar panel (F)' : 'Hide sidebar panel (F)';
-    btn.classList.toggle('active', shouldCollapse);
+    s.collapsed = shouldCollapse;
+    this.saveUILayout();
+    this.applyUILayout();
   }
 
   downloadBlob(blob, filename) {
@@ -1922,15 +3025,82 @@ class PhotonLabApp {
   }
 
   exportPNG(scale = 1) {
+    if (this._exporting) return;
+    if (this.display.contextLost) {
+      this.showToast('WebGL context restoring — please wait');
+      return;
+    }
     const incOverlay = document.getElementById('expOverlaysChk')?.checked;
     const filename = scale > 1 ? `photon-lab-${scale}x.png` : 'photon-lab.png';
-    const a = document.createElement('a');
-    a.download = filename;
-    a.href = this.display.toDataURL(incOverlay ? this.overlay : null, scale);
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    this.showToast(`Exported ${filename}`);
+    const expBtns = ['expPng1Btn', 'expPng2Btn', 'expPng4Btn'].map((id) => document.getElementById(id)).filter(Boolean);
+    const finish = () => {
+      this._exporting = false;
+      this.clearBusyStatus();
+      expBtns.forEach((b) => { b.disabled = false; });
+    };
+    this._exporting = true;
+    expBtns.forEach((b) => { b.disabled = true; });
+    this.setBusyStatus(`Rendering ${scale}× PNG…`);
+    setTimeout(() => {
+      let asyncBlob = false;
+      try {
+        if (this.usingGPUTrace()) {
+          if (this.gpuSceneDirty) {
+            this.display.uploadScene(this.scene, this.width, this.height, this.getWorldBounds());
+            this.gpuSceneDirty = false;
+            this.gpuResetDirty = true;
+          }
+          if (this.gpuResetDirty) {
+            this.display.clearAccum(this.cam.zoom);
+            this.raysTraced = 0;
+            this.gpuResetDirty = false;
+          }
+          if (this.display.raysTraced < 16384 && (this.scene.lights?.length || 0) > 0) {
+            this.display.traceBatch(32768, this.cam);
+            this.raysTraced = this.display.raysTraced;
+          }
+          this.display.composite(this.scene);
+          this.gpuRenderDirty = false;
+        } else if (this.display.mode === 'gpu-post') {
+          this.display.composite(this.scene);
+        }
+        const drawOverlayFn = incOverlay ? (ctx) => this.drawOverlay(ctx, { forExport: true }) : null;
+        const outCanvas = this.display.renderExportCanvas(this.scene, this.cam, scale, drawOverlayFn);
+        const dimLabel = `${outCanvas.width}×${outCanvas.height}`;
+        if (outCanvas.toBlob) {
+          asyncBlob = true;
+          outCanvas.toBlob((blob) => {
+            try {
+              if (!blob) { this.showToast('PNG export failed'); return; }
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.download = filename;
+              a.href = url;
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+              this.showToast(`Exported ${dimLabel} PNG`);
+            } finally {
+              finish();
+            }
+          }, 'image/png');
+        } else {
+          const a = document.createElement('a');
+          a.download = filename;
+          a.href = outCanvas.toDataURL('image/png');
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          this.showToast(`Exported ${dimLabel} PNG`);
+        }
+      } catch (err) {
+        console.error('PNG export failed:', err);
+        this.showToast('PNG export failed');
+      } finally {
+        if (!asyncBlob) finish();
+      }
+    }, 24);
   }
 
   exportJSON() {
@@ -1944,13 +3114,13 @@ class PhotonLabApp {
     if (!this.lastSensorData) { this.showToast('Sensor spectrum not ready yet'); return; }
     const target = (this.selected?.kind === 'segment' && sensors.find((s) => s.id === this.selected.id)) || sensors[0];
     const data = this.lastSensorData[target.id];
-    if (!data || !data.length) { this.showToast('No sensor hits recorded yet'); return; }
-    const bins = data.length / 3;
+    const bins = data ? Math.floor(data.length / 3) : 0;
+    if (bins < 2) { this.showToast('No sensor hits recorded yet'); return; }
     const rows = ['position_pct,red,green,blue,luminance'];
     for (let i = 0; i < bins; i++) {
-      const r = data[i * 3] || 0;
-      const g = data[i * 3 + 1] || 0;
-      const b = data[i * 3 + 2] || 0;
+      const r = Number.isFinite(data[i * 3]) ? data[i * 3] : 0;
+      const g = Number.isFinite(data[i * 3 + 1]) ? data[i * 3 + 1] : 0;
+      const b = Number.isFinite(data[i * 3 + 2]) ? data[i * 3 + 2] : 0;
       const lum = r + g + b;
       rows.push(`${((i / (bins - 1)) * 100).toFixed(2)},${r.toFixed(6)},${g.toFixed(6)},${b.toFixed(6)},${lum.toFixed(6)}`);
     }
@@ -1968,15 +3138,46 @@ class PhotonLabApp {
   }
 
   exportSVG() {
-    const W = this.width;
-    const H = this.height;
-    const tx = (x, y) => this.worldToScreen(x, y)[0].toFixed(2);
-    const ty = (x, y) => this.worldToScreen(x, y)[1].toFixed(2);
+    const W = Math.max(1, Number.isFinite(this.width) ? this.width : 1280);
+    const H = Math.max(1, Number.isFinite(this.height) ? this.height : 720);
+    const tx = (x, y) => {
+      const v = this.worldToScreen(x, y)[0];
+      return (Number.isFinite(v) ? clamp(v, -1e6, 1e6) : 0).toFixed(2);
+    };
+    const ty = (x, y) => {
+      const v = this.worldToScreen(x, y)[1];
+      return (Number.isFinite(v) ? clamp(v, -1e6, 1e6) : 0).toFixed(2);
+    };
     const incOverlays = document.getElementById('expOverlaysChk')?.checked;
+    const exposure = clamp(this.scene.exposure ?? 0.56, 0, 1);
+    const bloom = clamp(this.scene.bloom ?? 0.15, 0, 1.5);
+    const invGamma = 1 / clamp(this.scene.gamma ?? 2.2, 0.8, 3.2);
+    const colorSplit = this.scene.colorSplitting !== undefined ? !!this.scene.colorSplitting : (this.scene.bandCount ?? 1) > 1;
+    const blend = colorSplit ? clamp(this.scene.spectrumBlend ?? 0.5, 0, 1) : 0;
+    const toneMapMode = this.scene.toneMap || 'aces';
+    const mapTone = (x) => {
+      const v = Math.max(0, x);
+      if (toneMapMode === 'aces') return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0, 1);
+      if (toneMapMode === 'reinhard') return v / (1 + v);
+      return clamp(v, 0, 1);
+    };
+    const expGain = Math.exp(-1.8 + 8.4 * exposure) * 0.04;
+    const useBloomFilter = bloom > 0.02;
     const parts = [
       `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`,
-      `<rect width="${W}" height="${H}" fill="#08090f"/>`,
     ];
+    if (useBloomFilter) {
+      const blurStd = (1.2 + bloom * 3.8).toFixed(2);
+      const glowOp = clamp(bloom * 0.72, 0.05, 1).toFixed(3);
+      parts.push(
+        `<defs><filter id="plBloom" x="-20%" y="-20%" width="140%" height="140%">` +
+        `<feGaussianBlur stdDeviation="${blurStd}" result="blur"/>` +
+        `<feComponentTransfer in="blur" result="glow"><feFuncA type="linear" slope="${glowOp}"/></feComponentTransfer>` +
+        `<feMerge><feMergeNode in="glow"/><feMergeNode in="SourceGraphic"/></feMerge>` +
+        `</filter></defs>`
+      );
+    }
+    parts.push(`<rect width="${W}" height="${H}" fill="#08090f"/>`);
 
     // Grid
     if (incOverlays && this.settings.showGrid) {
@@ -1996,14 +3197,33 @@ class PhotonLabApp {
       parts.push(`<path d="${gLines}" stroke="rgba(255,255,255,0.06)" stroke-width="1" fill="none"/>`);
     }
 
-    // Crisp vector rays
-    const traced = traceInspectorRays(this.scene, W, H, 36, this.getWorldBounds());
-    parts.push('<g fill="none" stroke-linecap="round" stroke-linejoin="round" style="mix-blend-mode:screen">');
+    // Crisp vector rays weighted by light intensity, exposure, tone map, gamma, blending & bloom
+    const traced = traceInspectorRays(this.scene, W, H, 36, this.getWorldBounds(), {
+      multiOrder: !!this.settings.multiOrderInspector,
+    });
+    const filterAttr = useBloomFilter ? ' filter="url(#plBloom)"' : '';
+    const strokeW = (1.15 + blend * 0.85).toFixed(2);
+    parts.push(`<g fill="none" stroke-linecap="round" stroke-linejoin="round" style="mix-blend-mode:screen"${filterAttr}>`);
+    let svgRayCount = 0;
     for (const r of traced.rays) {
+      if (svgRayCount >= 400) break;
       if (!r.pts || r.pts.length < 2) continue;
-      const col = rgbToHex(r.color);
-      const pts = r.pts.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ');
-      parts.push(`<polyline points="${pts}" stroke="${col}" stroke-width="1.35" stroke-opacity="0.72"/>`);
+      const validPts = r.pts.filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y));
+      if (validPts.length < 2) continue;
+      const inten = Number.isFinite(r.intensity) ? Math.max(0.05, r.intensity) : 1;
+      const lin = inten * expGain;
+      const tm = mapTone(lin);
+      const opacity = clamp(Math.pow(tm, invGamma), 0.04, 1);
+      const safeCol = Array.isArray(r.color) ? r.color : [1, 1, 1];
+      const colRgb = safeCol.slice(0, 3).map((ch) => {
+        const c = Number.isFinite(ch) ? Math.max(0, ch) : 0;
+        const m = mapTone(c * lin);
+        return clamp(Math.pow(m, invGamma) / Math.max(0.05, opacity), 0, 1);
+      });
+      const col = rgbToHex(colRgb);
+      const pts = validPts.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ');
+      parts.push(`<polyline points="${pts}" stroke="${col}" stroke-width="${strokeW}" stroke-opacity="${opacity.toFixed(3)}"/>`);
+      svgRayCount++;
     }
     parts.push('</g>');
 
@@ -2012,7 +3232,12 @@ class PhotonLabApp {
       for (const s of this.scene.segments) {
         const col = s.sensor ? '#55f0c3' : s.grating ? '#82e1ff' : rgbToHex(s.color);
         const dash = s.grating ? ' stroke-dasharray="4 4"' : s.sensor ? ' stroke-dasharray="6 3"' : '';
-        parts.push(`<line x1="${tx(s.x0, s.y0)}" y1="${ty(s.x0, s.y0)}" x2="${tx(s.x1, s.y1)}" y2="${ty(s.x1, s.y1)}" stroke="${col}" stroke-width="1.8"${dash}/>`);
+        if (!s.grating && !s.sensor && (s.rippleAmp ?? 0) > 0.005) {
+          const wpts = segmentWavyPoints(s);
+          parts.push(`<polyline points="${wpts.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ')}" fill="none" stroke="${col}" stroke-width="1.8"/>`);
+        } else {
+          parts.push(`<line x1="${tx(s.x0, s.y0)}" y1="${ty(s.x0, s.y0)}" x2="${tx(s.x1, s.y1)}" y2="${ty(s.x1, s.y1)}" stroke="${col}" stroke-width="1.8"${dash}/>`);
+        }
       }
       // Multi-slit apertures
       for (const ap of this.scene.apertures || []) {
@@ -2022,7 +3247,7 @@ class PhotonLabApp {
       }
       // Custom Bezier shapes
       for (const sh of this.scene.shapes || []) {
-        const poly = flattenShapePolyline(sh);
+        const poly = (sh.rippleAmp ?? 0) > 0.005 ? shapeWavyData(sh).poly : flattenShapePolyline(sh);
         if (poly.length < 2) continue;
         const pts = poly.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ');
         const oc = this.objectOverlayColors(sh, false);
@@ -2034,7 +3259,7 @@ class PhotonLabApp {
       }
       // Parabolic mirrors
       for (const m of this.scene.mirrors) {
-        const pts = parabolicMirrorPoints(m, 64);
+        const pts = (m.rippleAmp ?? 0) > 0.005 ? mirrorWavyPoints(m, 64) : parabolicMirrorPoints(m, 64);
         if (!pts) continue;
         const col = m.color || [1, 1, 1];
         const isColored = col[0] < 0.985 || col[1] < 0.985 || col[2] < 0.985;
@@ -2043,7 +3268,7 @@ class PhotonLabApp {
       }
       // Prisms
       for (const p of this.scene.prisms) {
-        const v = prismVertices(p);
+        const v = (p.rippleAmp ?? 0) > 0.005 ? prismWavyPoints(p) : prismVertices(p);
         if (!v) continue;
         const oc = this.objectOverlayColors(p, false);
         parts.push(`<polygon points="${v.map((pt) => `${tx(pt.x, pt.y)},${ty(pt.x, pt.y)}`).join(' ')}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
@@ -2051,10 +3276,23 @@ class PhotonLabApp {
       // Circles
       for (const c of this.scene.circles) {
         const oc = this.objectOverlayColors(c, false);
-        parts.push(`<circle cx="${tx(c.cx, c.cy)}" cy="${ty(c.cx, c.cy)}" r="${(c.r * this.cam.zoom).toFixed(2)}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
+        if ((c.rippleAmp ?? 0) > 0.005) {
+          const pts = circlePerimeterPoints(c, 96);
+          parts.push(`<polygon points="${pts.map((pt) => `${tx(pt.x, pt.y)},${ty(pt.x, pt.y)}`).join(' ')}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
+        } else {
+          parts.push(`<circle cx="${tx(c.cx, c.cy)}" cy="${ty(c.cx, c.cy)}" r="${(c.r * this.cam.zoom).toFixed(2)}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
+        }
       }
-      // Lenses (sampled exact perimeter polyline)
+      // Lenses (sampled exact perimeter polyline, wavy when rippled)
       for (const l of this.scene.lenses) {
+        const oc = this.objectOverlayColors(l, false);
+        if ((l.rippleAmp ?? 0) > 0.005) {
+          const wpts = lensWavyPoints(l, 28);
+          if (wpts && wpts.length >= 3) {
+            parts.push(`<polygon points="${wpts.map((pt) => `${tx(pt.x, pt.y)},${ty(pt.x, pt.y)}`).join(' ')}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
+          }
+          continue;
+        }
         const dx = l.x1 - l.x0, dy = l.y1 - l.y0;
         const L = Math.hypot(dx, dy);
         if (L < 1) continue;
@@ -2103,7 +3341,6 @@ class PhotonLabApp {
             poly.push(toW(-rimX, -a));
           }
         }
-        const oc = this.objectOverlayColors(l, false);
         parts.push(`<polygon points="${poly.join(' ')}" fill="${oc.fill}" stroke="${oc.stroke}" stroke-width="1.5"/>`);
       }
       // Lights
@@ -2128,14 +3365,18 @@ class PhotonLabApp {
     this.sliders.exposure.setValue(this.scene.exposure);
     this.sliders.gamma.setValue(this.scene.gamma);
     this.sliders.bloom.setValue(this.scene.bloom);
-    this.sliders.dispersion.setValue(this.scene.bandCount);
     this.sliders.dispersionStrength.setValue(this.scene.dispersionStrength);
+    this.sliders.blend?.setValue(this.scene.spectrumBlend ?? 0.5);
     this.syncBgControls();
     this.sliders.ior.setValue(this.brush.ior);
     this.sliders.curvature.setValue(this.brush.f);
     this.sliders.diffuse.setValue(this.brush.diffuse);
     this.sliders.reflective.setValue(this.brush.reflective);
     this.sliders.transmissive.setValue(this.brush.transmissive);
+    this.sliders.rippleAmp?.setValue(this.brush.rippleAmp ?? 0);
+    this.sliders.rippleFreq?.setValue(this.brush.rippleFreq ?? 6);
+    const freqEl = document.getElementById('rippleFreqSlider');
+    if (freqEl) freqEl.style.display = (this.brush.rippleAmp ?? 0) > 0.005 ? 'flex' : 'none';
     this.sliders.gratingLines.setValue(this.brush.gratingLines);
     this.sliders.apSlits?.setValue(this.brush.slits);
     this.sliders.apWidth?.setValue(this.brush.slitWidth);
@@ -2148,13 +3389,22 @@ class PhotonLabApp {
     this.syncSurfacePresetUI();
     document.getElementById('toneMapSelect').value = this.scene.toneMap;
     document.getElementById('maxRaysSelect').value = String(this.scene.maxRays || 0);
-    document.getElementById('continuousSpectrumBtn').classList.toggle('active', this.scene.continuousSpectrum !== false);
-    document.getElementById('accurateDispersionBtn').classList.toggle('active', this.scene.accurateDispersion);
+    this.syncColorSplitUI();
     document.getElementById('fresnelBtn').classList.toggle('active', this.scene.fresnel);
     this.syncQualityButtons();
     this.syncLightControls();
     this.syncSelectionUI();
+    this.syncHistoryButtons();
     this.updateStats();
+  }
+
+  syncColorSplitUI() {
+    const on = !!this.scene?.colorSplitting;
+    document.getElementById('colorSplitBtn')?.classList.toggle('active', on);
+    const dispEl = document.getElementById('dispersionStrengthSlider');
+    const blendEl = document.getElementById('blendSlider');
+    if (dispEl) dispEl.style.display = on ? 'flex' : 'none';
+    if (blendEl) blendEl.style.display = on ? 'flex' : 'none';
   }
 
   syncSwatchHighlight(containerSel, hex) {
@@ -2189,6 +3439,86 @@ class PhotonLabApp {
     return 'glass';
   }
 
+  sampleMaterialFromObject(kind, obj) {
+    if (!obj || kind === 'light' || kind === 'probe') return false;
+    if ('diffuse' in obj) this.brush.diffuse = clamp(obj.diffuse ?? 0, 0, 1);
+    if ('reflective' in obj) this.brush.reflective = clamp(obj.reflective ?? 0, 0, 1);
+    if ('transmissive' in obj) this.brush.transmissive = clamp(obj.transmissive ?? 1, 0, 1);
+    if ('ior' in obj) this.brush.ior = clamp(obj.ior ?? 1.517, 1.0, 2.5);
+    if (Array.isArray(obj.color)) this.brush.color = obj.color.slice(0, 3);
+    if (kind !== 'aperture' && !obj.sensor && !obj.grating) {
+      this.brush.rippleAmp = clamp(obj.rippleAmp ?? 0, 0, 1);
+      this.brush.rippleFreq = clamp(obj.rippleFreq ?? 6, 0.5, 24);
+    }
+    if (obj.grating && obj.gratingLines) this.brush.gratingLines = obj.gratingLines;
+    this.syncAllControls();
+    const parts = [this.describeSurface(obj)];
+    if ('ior' in obj && !obj.sensor && !obj.grating) parts.push(`n=${(obj.ior ?? 1.5).toFixed(2)}`);
+    if ((obj.rippleAmp ?? 0) > 0.005) parts.push(`rip ${Math.round(obj.rippleAmp * 100)}%`);
+    this.showToast(`Sampled: ${parts.join(' · ')}`);
+    return true;
+  }
+
+  applyBrushMaterialToObject(kind, obj) {
+    if (!obj || kind === 'light' || kind === 'probe') return false;
+    this.checkpoint();
+    if ('diffuse' in obj) obj.diffuse = this.brush.diffuse;
+    if ('reflective' in obj) obj.reflective = this.brush.reflective;
+    if ('transmissive' in obj) obj.transmissive = this.brush.transmissive;
+    if ('ior' in obj && !obj.sensor && !obj.grating) obj.ior = this.brush.ior;
+    if (Array.isArray(this.brush.color)) obj.color = this.brush.color.slice(0, 3);
+    if (kind !== 'aperture' && !obj.sensor && !obj.grating) {
+      obj.rippleAmp = this.brush.rippleAmp ?? 0;
+      obj.rippleFreq = this.brush.rippleFreq ?? 6;
+    }
+    if (obj.grating) obj.gratingLines = this.brush.gratingLines;
+    this.syncSelectionUI();
+    this.updateHash();
+    this.restartTrace();
+    this.showToast(`Applied ${this.describeSurface(this.brush)} material`);
+    return true;
+  }
+
+  applyMaterialFromObjectToTargets(srcKind, srcObj, targetRefs) {
+    if (!srcObj || srcKind === 'light' || srcKind === 'probe' || !targetRefs.length) return false;
+    this.checkpoint();
+    // Keep brush synced to the picked material as well
+    if ('diffuse' in srcObj) this.brush.diffuse = clamp(srcObj.diffuse ?? 0, 0, 1);
+    if ('reflective' in srcObj) this.brush.reflective = clamp(srcObj.reflective ?? 0, 0, 1);
+    if ('transmissive' in srcObj) this.brush.transmissive = clamp(srcObj.transmissive ?? 1, 0, 1);
+    if ('ior' in srcObj) this.brush.ior = clamp(srcObj.ior ?? 1.517, 1.0, 2.5);
+    if (Array.isArray(srcObj.color)) this.brush.color = srcObj.color.slice(0, 3);
+    if (srcKind !== 'aperture' && !srcObj.sensor && !srcObj.grating) {
+      this.brush.rippleAmp = clamp(srcObj.rippleAmp ?? 0, 0, 1);
+      this.brush.rippleFreq = clamp(srcObj.rippleFreq ?? 6, 0.5, 24);
+    }
+    if (srcObj.grating && srcObj.gratingLines) this.brush.gratingLines = srcObj.gratingLines;
+
+    let count = 0;
+    for (const ref of targetRefs) {
+      const dst = this.findObject(ref);
+      if (!dst || ref.kind === 'light' || ref.kind === 'probe') continue;
+      if ('diffuse' in dst) dst.diffuse = this.brush.diffuse;
+      if ('reflective' in dst) dst.reflective = this.brush.reflective;
+      if ('transmissive' in dst) dst.transmissive = this.brush.transmissive;
+      if ('ior' in dst && !dst.sensor && !dst.grating) dst.ior = this.brush.ior;
+      if (Array.isArray(this.brush.color)) dst.color = this.brush.color.slice(0, 3);
+      if (ref.kind !== 'aperture' && !dst.sensor && !dst.grating) {
+        dst.rippleAmp = this.brush.rippleAmp ?? 0;
+        dst.rippleFreq = this.brush.rippleFreq ?? 6;
+      }
+      if (dst.grating && srcObj.gratingLines) dst.gratingLines = srcObj.gratingLines;
+      count++;
+    }
+    this.syncAllControls();
+    this.updateHash();
+    this.restartTrace();
+    const desc = this.describeSurface(srcObj);
+    const label = count > 1 ? `Applied ${desc} to ${count} selected` : `Applied ${desc} to selected`;
+    this.showToast(label);
+    return count > 0;
+  }
+
   syncBgMaterialSelect() {
     const sel = document.getElementById('bgMaterialSelect');
     if (!sel) return;
@@ -2210,45 +3540,72 @@ class PhotonLabApp {
 
   syncLightControls() {
     const list = document.getElementById('lightsList');
-    list.innerHTML = this.scene.lights
-      .map((l, i) => {
-        const sel = l.id === this.selectedLightId ? 'selected' : '';
-        const typeLabel = l.type === 'beam' ? 'Beam' : l.type === 'spot' ? 'Spot' : 'Pt';
-        return `<div class="light-item ${sel}" data-id="${l.id}">
-          <span><span class="light-swatch" style="background:${rgbToHex(l.color)}"></span>L${i + 1} · ${typeLabel}</span>
-          <span style="color:var(--text-faint)">${(l.intensity ?? 1).toFixed(1)}×</span>
-        </div>`;
-      })
-      .join('');
-    list.querySelectorAll('.light-item').forEach((el) => {
-      el.addEventListener('click', () => {
-        this.selectedLightId = el.dataset.id;
-        this.selected = { kind: 'light', id: el.dataset.id };
-        this.multiSelected = [];
-        this.panelMode = 'lights';
-        this.syncModeTabs();
-        this.syncLightControls();
-        this.syncSelectionUI();
-        this.drawOverlay();
+    const lights = this.scene?.lights || [];
+    if (!lights.length) {
+      list.innerHTML = '<div class="empty-list-msg">No light sources — click + Light</div>';
+    } else {
+      list.innerHTML = lights
+        .map((l, i) => {
+          const sel = l.id === this.selectedLightId ? 'selected' : '';
+          const typeLabel = l.type === 'beam' ? 'Beam' : l.type === 'spot' ? 'Spot' : 'Pt';
+          const inten = Number.isFinite(l.intensity) ? l.intensity : 1;
+          return `<div class="light-item ${sel}" data-id="${this.escapeHtml(l.id)}">
+            <span><span class="light-swatch" style="background:${rgbToHex(l.color)}"></span>L${i + 1} · ${typeLabel}</span>
+            <span style="color:var(--text-faint)">${inten.toFixed(1)}×</span>
+          </div>`;
+        })
+        .join('');
+      list.querySelectorAll('.light-item').forEach((el) => {
+        el.addEventListener('click', () => {
+          this.selectedLightId = el.dataset.id;
+          this.selected = { kind: 'light', id: el.dataset.id };
+          this.multiSelected = [];
+          this.panelMode = 'lights';
+          this.syncModeTabs();
+          this.syncLightControls();
+          this.syncSelectionUI();
+          this.drawOverlay();
+        });
       });
-    });
+    }
 
     const l = this.getSelectedLight();
-    if (!l) return;
-    document.getElementById('lightTypeSelect').value = l.type || 'point';
+    const typeSel = document.getElementById('lightTypeSelect');
+    const colIn = document.getElementById('lightColorInput');
+    const colPick = document.getElementById('lightColorPicker');
+    const remBtn = document.getElementById('removeLightBtn');
+    const sliderEls = ['lightIntensitySlider', 'lightAngleSlider', 'lightSpreadSlider', 'lightWidthSlider', 'lightSwatches']
+      .map((id) => document.getElementById(id))
+      .filter(Boolean);
+
+    if (!l) {
+      if (typeSel) typeSel.disabled = true;
+      if (colIn) colIn.disabled = true;
+      if (colPick) colPick.disabled = true;
+      if (remBtn) remBtn.disabled = true;
+      sliderEls.forEach((el) => el.classList.add('controls-disabled'));
+      return;
+    }
+
+    if (typeSel) {
+      typeSel.disabled = false;
+      typeSel.value = l.type || 'point';
+    }
+    if (colIn) colIn.disabled = false;
+    if (colPick) colPick.disabled = false;
+    sliderEls.forEach((el) => el.classList.remove('controls-disabled'));
     const hex = rgbToHex(l.color);
-    document.getElementById('lightColorInput').value = hex;
-    document.getElementById('lightColorPicker').value = hex;
+    if (colIn) colIn.value = hex;
+    if (colPick) colPick.value = hex;
     this.syncSwatchHighlight('#lightSwatches', hex);
-    this.sliders.lightIntensity.setValue(l.intensity ?? 1);
-    this.sliders.lightAngle.setValue(l.angle ?? 0);
-    this.sliders.lightSpread.setValue(l.spread ?? 40);
-    this.sliders.lightWidth.setValue(l.width ?? 80);
+    this.sliders.lightIntensity.setValue(Number.isFinite(l.intensity) ? l.intensity : 1);
+    this.sliders.lightAngle.setValue(Number.isFinite(l.angle) ? l.angle : 0);
+    this.sliders.lightSpread.setValue(Number.isFinite(l.spread) ? l.spread : 40);
+    this.sliders.lightWidth.setValue(Number.isFinite(l.width) ? l.width : 80);
     document.getElementById('lightAngleSlider').style.display = l.type === 'point' ? 'none' : 'flex';
     document.getElementById('lightSpreadSlider').style.display = l.type === 'spot' ? 'flex' : 'none';
     document.getElementById('lightWidthSlider').style.display = l.type === 'beam' ? 'flex' : 'none';
-    const remBtn = document.getElementById('removeLightBtn');
-    if (remBtn) remBtn.disabled = this.scene.lights.length <= 1;
+    if (remBtn) remBtn.disabled = lights.length <= 1;
   }
 
   syncSelectionUI() {
@@ -2369,6 +3726,17 @@ class PhotonLabApp {
       document.getElementById('matColorPicker').value = hex;
       this.syncSwatchHighlight('#matSwatches', hex);
     }
+    const canRipple = kind !== 'aperture' && !obj.grating && !obj.sensor;
+    if (canRipple) {
+      this.brush.rippleAmp = clamp(obj.rippleAmp ?? 0, 0, 1);
+      this.brush.rippleFreq = clamp(obj.rippleFreq ?? 6, 0.5, 24);
+      this.sliders.rippleAmp?.setValue(this.brush.rippleAmp);
+      this.sliders.rippleFreq?.setValue(this.brush.rippleFreq);
+    }
+    const rAmpEl = document.getElementById('rippleAmpSlider');
+    const rFreqEl = document.getElementById('rippleFreqSlider');
+    if (rAmpEl) rAmpEl.style.display = canRipple ? 'flex' : 'none';
+    if (rFreqEl) rFreqEl.style.display = canRipple && (obj.rippleAmp ?? 0) > 0.005 ? 'flex' : 'none';
     this.syncContextPanel();
   }
 
@@ -2511,6 +3879,12 @@ class PhotonLabApp {
     const showCurvature = eff === 'lens' || eff === 'plano' || eff === 'mirror';
     const showObjOptics = showIor || showCurvature;
 
+    const showRipple = showMaterial && !isSpecialSeg && eff !== 'grating' && eff !== 'sensor' && eff !== 'aperture';
+    const rAmpEl = document.getElementById('rippleAmpSlider');
+    const rFreqEl = document.getElementById('rippleFreqSlider');
+    const effRipAmp = selKind && obj && showRipple ? (obj.rippleAmp ?? 0) : (this.brush.rippleAmp ?? 0);
+    if (rAmpEl) rAmpEl.style.display = showRipple ? 'flex' : 'none';
+    if (rFreqEl) rFreqEl.style.display = showRipple && effRipAmp > 0.005 ? 'flex' : 'none';
     ctxSelBlock.style.display = 'flex';
     apWrap.style.display = showAperture ? 'block' : 'none';
     if (apControls) apControls.style.display = showAperture ? 'flex' : 'none';
@@ -2523,7 +3897,7 @@ class PhotonLabApp {
     matGrid.style.display = showIor ? 'grid' : 'none';
     iorEl.style.display = showIor ? 'flex' : 'none';
     curvEl.style.display = showCurvature ? 'flex' : 'none';
-    // Keep Continuous / Smooth / Fresnel, Bands, Dispersion & BG Medium always accessible inside Draw mode!
+    // Keep Color Split / Fresnel, Dispersion, Blending & BG Medium always accessible inside Draw mode!
     globalOptSec.style.display = mode === 'draw' && !isLightOrProbe ? 'block' : 'none';
   }
 
@@ -2780,6 +4154,8 @@ class PhotonLabApp {
       diffuse: this.brush.diffuse,
       reflective: this.brush.reflective,
       transmissive: this.brush.transmissive,
+      rippleAmp: this.brush.rippleAmp ?? 0,
+      rippleFreq: this.brush.rippleFreq ?? 6,
       color: this.brush.color.slice(),
     };
     this.scene.shapes.push(sh);
@@ -2881,21 +4257,38 @@ class PhotonLabApp {
       if (Math.hypot(x - l.x, y - l.y) < tol(14)) return { kind: 'light', id: l.id, part: 'body' };
     }
     for (const c of this.scene.circles) {
-      if (Math.abs(Math.hypot(x - c.cx, y - c.cy) - c.r) < tol(12) || Math.hypot(x - c.cx, y - c.cy) < c.r * 0.45) {
+      if ((c.rippleAmp ?? 0) > 0.005) {
+        const poly = circlePerimeterPoints(c, 72);
+        for (let i = 0; i < poly.length; i++) {
+          const a = poly[i], b = poly[(i + 1) % poly.length];
+          if (this.distToSeg(x, y, a.x, a.y, b.x, b.y) < tol(12)) return { kind: 'circle', id: c.id, part: 'body' };
+        }
+        if (this.pointInPoly(x, y, poly)) return { kind: 'circle', id: c.id, part: 'body' };
+      } else if (Math.abs(Math.hypot(x - c.cx, y - c.cy) - c.r) < tol(12) || Math.hypot(x - c.cx, y - c.cy) < c.r * 0.45) {
         return { kind: 'circle', id: c.id, part: 'body' };
       }
     }
     for (const p of this.scene.prisms) {
-      const v = prismVertices(p);
-      if (!v) continue;
-      for (let i = 0; i < 3; i++) {
-        if (this.distToSeg(x, y, v[i].x, v[i].y, v[(i + 1) % 3].x, v[(i + 1) % 3].y) < tol(11)) {
-          return { kind: 'prism', id: p.id, part: 'body' };
+      if ((p.rippleAmp ?? 0) > 0.005) {
+        const poly = prismWavyPoints(p);
+        if (!poly || poly.length < 3) continue;
+        for (let i = 0; i < poly.length; i++) {
+          const a = poly[i], b = poly[(i + 1) % poly.length];
+          if (this.distToSeg(x, y, a.x, a.y, b.x, b.y) < tol(11)) return { kind: 'prism', id: p.id, part: 'body' };
+        }
+        if (this.pointInPoly(x, y, poly)) return { kind: 'prism', id: p.id, part: 'body' };
+      } else {
+        const v = prismVertices(p);
+        if (!v) continue;
+        for (let i = 0; i < 3; i++) {
+          if (this.distToSeg(x, y, v[i].x, v[i].y, v[(i + 1) % 3].x, v[(i + 1) % 3].y) < tol(11)) {
+            return { kind: 'prism', id: p.id, part: 'body' };
+          }
         }
       }
     }
     for (const sh of this.scene.shapes || []) {
-      const poly = flattenShapePolyline(sh);
+      const poly = (sh.rippleAmp ?? 0) > 0.005 ? shapeWavyData(sh).poly : flattenShapePolyline(sh);
       if (poly.length < 2) continue;
       const edgeCount = sh.closed && poly.length >= 3 ? poly.length : poly.length - 1;
       for (let i = 0; i < edgeCount; i++) {
@@ -2912,13 +4305,44 @@ class PhotonLabApp {
       if (this.distToSeg(x, y, ap.x0, ap.y0, ap.x1, ap.y1) < tol(14)) return { kind: 'aperture', id: ap.id, part: 'body' };
     }
     for (const l of this.scene.lenses) {
-      if (this.distToSeg(x, y, l.x0, l.y0, l.x1, l.y1) < tol(16)) return { kind: 'lens', id: l.id, part: 'body' };
+      if ((l.rippleAmp ?? 0) > 0.005) {
+        const poly = lensWavyPoints(l, 24);
+        if (poly && poly.length >= 3) {
+          for (let i = 0; i < poly.length; i++) {
+            const a = poly[i], b = poly[(i + 1) % poly.length];
+            if (this.distToSeg(x, y, a.x, a.y, b.x, b.y) < tol(12)) return { kind: 'lens', id: l.id, part: 'body' };
+          }
+          if (this.pointInPoly(x, y, poly)) return { kind: 'lens', id: l.id, part: 'body' };
+        }
+      } else if (this.distToSeg(x, y, l.x0, l.y0, l.x1, l.y1) < tol(16)) {
+        return { kind: 'lens', id: l.id, part: 'body' };
+      }
     }
     for (const m of this.scene.mirrors) {
-      if (this.distToSeg(x, y, m.x0, m.y0, m.x1, m.y1) < tol(16)) return { kind: 'mirror', id: m.id, part: 'body' };
+      if ((m.rippleAmp ?? 0) > 0.005) {
+        const pts = mirrorWavyPoints(m, 48);
+        if (pts && pts.length >= 2) {
+          for (let i = 0; i < pts.length - 1; i++) {
+            if (this.distToSeg(x, y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) < tol(12)) {
+              return { kind: 'mirror', id: m.id, part: 'body' };
+            }
+          }
+        }
+      } else if (this.distToSeg(x, y, m.x0, m.y0, m.x1, m.y1) < tol(16)) {
+        return { kind: 'mirror', id: m.id, part: 'body' };
+      }
     }
     for (const s of this.scene.segments) {
-      if (this.distToSeg(x, y, s.x0, s.y0, s.x1, s.y1) < tol(11)) return { kind: 'segment', id: s.id, part: 'body' };
+      if (!s.grating && !s.sensor && (s.rippleAmp ?? 0) > 0.005) {
+        const pts = segmentWavyPoints(s);
+        for (let i = 0; i < pts.length - 1; i++) {
+          if (this.distToSeg(x, y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) < tol(11)) {
+            return { kind: 'segment', id: s.id, part: 'body' };
+          }
+        }
+      } else if (this.distToSeg(x, y, s.x0, s.y0, s.x1, s.y1) < tol(11)) {
+        return { kind: 'segment', id: s.id, part: 'body' };
+      }
     }
     return null;
   }
@@ -2954,6 +4378,25 @@ class PhotonLabApp {
 
     const [wx, wy] = this.rawWorldXY(e);
     const [sx, sy] = this.snapWorldXY(e);
+
+    if (this.tool === 'eyedropper') {
+      const hit = this.hitTest(wx, wy);
+      if (!hit || hit.kind === 'light' || hit.kind === 'probe') {
+        this.showToast('Click an optic to pick its material');
+        return;
+      }
+      const obj = this.findObject(hit);
+      if (!obj) return;
+      const targets = this.activeSelectionRefs().filter((r) => r.kind !== 'light' && r.kind !== 'probe');
+      const isSoleSame = targets.length === 1 && targets[0].kind === hit.kind && targets[0].id === hit.id;
+      if (targets.length > 0 && !isSoleSame) {
+        this.applyMaterialFromObjectToTargets(hit.kind, obj, targets);
+      } else {
+        this.sampleMaterialFromObject(hit.kind, obj);
+      }
+      this.setTool(this._prevToolBeforeEyedropper || 'segment', { skipModeSwitch: true });
+      return;
+    }
 
     const lightHit = this.scene.lights.find((l) => Math.hypot(wx - l.x, wy - l.y) < 14 / this.cam.zoom);
     if (this.tool === 'select' || (lightHit && this.tool !== 'light' && e.shiftKey)) {
@@ -3082,7 +4525,9 @@ class PhotonLabApp {
       obj = {
         id, cx: x, cy: y, r: 8 / this.cam.zoom,
         ior: this.brush.ior, diffuse: this.brush.diffuse, reflective: this.brush.reflective,
-        transmissive: this.brush.transmissive, color: this.brush.color.slice(),
+        transmissive: this.brush.transmissive,
+        rippleAmp: this.brush.rippleAmp ?? 0, rippleFreq: this.brush.rippleFreq ?? 6,
+        color: this.brush.color.slice(),
       };
       this.scene.circles.push(obj);
     } else if (kind === 'lens' || kind === 'plano') {
@@ -3090,7 +4535,9 @@ class PhotonLabApp {
         id, shape: kind === 'plano' ? 'plano' : 'bi',
         x0: x, y0: y, x1: x, y1: y, r: 12, f: this.brush.f,
         ior: this.brush.ior, diffuse: this.brush.diffuse, reflective: this.brush.reflective,
-        transmissive: this.brush.transmissive, color: this.brush.color.slice(),
+        transmissive: this.brush.transmissive,
+        rippleAmp: this.brush.rippleAmp ?? 0, rippleFreq: this.brush.rippleFreq ?? 6,
+        color: this.brush.color.slice(),
       };
       this.scene.lenses.push(obj);
       kind = 'lens';
@@ -3099,6 +4546,7 @@ class PhotonLabApp {
         id, x0: x, y0: y, x1: x, y1: y,
         ior: this.brush.ior, diffuse: this.brush.diffuse, reflective: this.brush.reflective,
         transmissive: this.brush.transmissive,
+        rippleAmp: this.brush.rippleAmp ?? 0, rippleFreq: this.brush.rippleFreq ?? 6,
         color: this.brush.color.slice(),
       };
       this.scene.prisms.push(obj);
@@ -3106,6 +4554,7 @@ class PhotonLabApp {
       obj = {
         id, x0: x, y0: y, x1: x, y1: y, f: this.brush.f ?? -950,
         ior: 1.5, diffuse: 0, reflective: 1, transmissive: 0,
+        rippleAmp: this.brush.rippleAmp ?? 0, rippleFreq: this.brush.rippleFreq ?? 6,
         color: this.brush.color.slice(),
       };
       this.scene.mirrors.push(obj);
@@ -3141,6 +4590,7 @@ class PhotonLabApp {
         id, x0: x, y0: y, x1: x, y1: y,
         diffuse: this.brush.diffuse, reflective: this.brush.reflective,
         transmissive: this.brush.transmissive, ior: this.brush.ior,
+        rippleAmp: this.brush.rippleAmp ?? 0, rippleFreq: this.brush.rippleFreq ?? 6,
         color: this.brush.color.slice(),
       };
       this.scene.segments.push(obj);
@@ -3182,6 +4632,38 @@ class PhotonLabApp {
       this.coordsEl.classList.add('visible');
     }
     if (!this.dragState) {
+      if (this.tool === 'eyedropper') {
+        const hit = this.hitTest(wx, wy);
+        const valid = hit && hit.kind !== 'light' && hit.kind !== 'probe' ? { kind: hit.kind, id: hit.id } : null;
+        const prev = this.hoverEyedropper;
+        const changed = (valid?.kind !== prev?.kind) || (valid?.id !== prev?.id);
+        this.hoverEyedropper = valid;
+        if (valid) {
+          const obj = this.findObject(valid);
+          if (obj) {
+            const hex = rgbToHex(obj.color || [1, 1, 1]);
+            const targets = this.activeSelectionRefs().filter((r) => r.kind !== 'light' && r.kind !== 'probe');
+            const isSoleSame = targets.length === 1 && targets[0].kind === valid.kind && targets[0].id === valid.id;
+            const willApply = targets.length > 0 && !isSoleSame;
+            const mode = willApply
+              ? (targets.length > 1 ? `Click: Apply to ${targets.length} selected` : 'Click: Apply to selected')
+              : 'Click: Sample to brush';
+            const surf = this.describeSurface(obj);
+            const iorStr = 'ior' in obj && !obj.sensor && !obj.grating ? ` · n=${(obj.ior ?? 1.5).toFixed(2)}` : '';
+            const ripStr = (obj.rippleAmp ?? 0) > 0.005 ? ` · Rip ${Math.round(obj.rippleAmp * 100)}%` : '';
+            this.tooltip.style.display = 'block';
+            this.tooltip.style.left = `${clamp(screenX + 14, 8, Math.max(8, this.width - 210))}px`;
+            this.tooltip.style.top = `${clamp(screenY - 52, 8, Math.max(8, this.height - 70))}px`;
+            this.tooltip.innerHTML =
+              `<b><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${hex};border:1px solid rgba(255,255,255,0.4);vertical-align:middle;margin-right:4px"></span>${valid.kind} · ${surf}</b><br>` +
+              `${hex}${iorStr}${ripStr}<br><span style="opacity:0.72">${mode}</span>`;
+          }
+        } else {
+          this.tooltip.style.display = 'none';
+        }
+        if (changed) this.drawOverlay();
+        return;
+      }
       if (this.penDraft && this.penDraft.nodes.length > 0) {
         let [cx, cy] = this.snapWorldXY(e);
         const nodes = this.penDraft.nodes;
@@ -3196,12 +4678,22 @@ class PhotonLabApp {
         this.penDraft.hoverStart = hoverStart;
         this.drawOverlay();
       }
+      const hasProbePath = !!(this.scene.probe?.enabled && this.probeCache?.pts?.length >= 2);
+      const prevProbeHover = this.probeHover;
+      const nextProbeHover = hasProbePath ? this.hitTestProbe(wx, wy) : null;
+      const probeHoverChanged =
+        (nextProbeHover?.hitIdx ?? -1) !== (prevProbeHover?.hitIdx ?? -1) ||
+        (nextProbeHover?.segIdx ?? -1) !== (prevProbeHover?.segIdx ?? -1) ||
+        !!nextProbeHover !== !!prevProbeHover;
+      this.probeHover = nextProbeHover;
+
       const probeActive = this.selected?.kind === 'probe' || this.tool === 'laser';
-      if (this.settings.showRayInspector || (probeActive && this.probeCache?.hits?.length)) {
+      if (this.settings.showRayInspector || (probeActive && this.probeCache?.hits?.length) || nextProbeHover) {
         this.updateTooltip(screenX, screenY, wx, wy);
       } else {
         this.tooltip.style.display = 'none';
       }
+      if (probeHoverChanged) this.drawOverlay();
       let near = null;
       const hoverR = 32 / this.cam.zoom;
       for (const l of this.scene.lights) {
@@ -3458,6 +4950,7 @@ class PhotonLabApp {
     items.push({ sep: true });
     items.push({ label: 'Fit Scene to View', kbd: 'Shift+0', action: () => this.fitSceneToView() });
     items.push({ label: 'Reset View', kbd: '0', action: () => this.resetView({ notify: true }) });
+    items.push({ label: 'Reset UI Layout', action: () => this.resetUILayout() });
     items.push({ label: this.paused ? 'Resume Tracing' : 'Pause Tracing', kbd: 'Space', action: () => this.togglePause() });
 
     menu.innerHTML = items
@@ -3550,27 +5043,65 @@ class PhotonLabApp {
     this.drawOverlay();
   }
 
+  hitTestProbe(wx, wy) {
+    if (!this.scene?.probe?.enabled || !this.probeCache?.pts || this.probeCache.pts.length < 2) return null;
+    const z = Math.max(0.1, this.cam?.zoom || 1);
+    const hits = this.probeCache.hits || [];
+    let bestHitIdx = -1;
+    let bestHitD = 18 / z;
+    for (let i = 0; i < hits.length; i++) {
+      const d = Math.hypot(wx - hits[i].x, wy - hits[i].y);
+      if (d < bestHitD) { bestHitD = d; bestHitIdx = i; }
+    }
+    if (bestHitIdx >= 0) return { hitIdx: bestHitIdx, segIdx: bestHitIdx };
+    const pts = this.probeCache.pts;
+    let bestSegIdx = -1;
+    let bestSegD = 10 / z;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq < 1e-6) continue;
+      const t = clamp(((wx - a.x) * dx + (wy - a.y) * dy) / lenSq, 0, 1);
+      const px = a.x + dx * t, py = a.y + dy * t;
+      const d = Math.hypot(wx - px, wy - py);
+      if (d < bestSegD) { bestSegD = d; bestSegIdx = i; }
+    }
+    if (bestSegIdx >= 0) {
+      const mappedHit = hits.length > 0 ? Math.min(hits.length - 1, bestSegIdx) : -1;
+      return { hitIdx: mappedHit, segIdx: bestSegIdx };
+    }
+    return null;
+  }
+
   updateInspectorCache() {
     if (!this.scene) {
       this.inspectorCache = { rays: [], hits: [] };
       this.probeCache = null;
+      this.probeHover = null;
       return;
     }
     const bounds = this.getWorldBounds();
     if (this.settings.showRayInspector) {
-      this.inspectorCache = traceInspectorRays(this.scene, this.width, this.height, 18, bounds);
+      this.inspectorCache = traceInspectorRays(this.scene, this.width, this.height, 18, bounds, {
+        multiOrder: !!this.settings.multiOrderInspector,
+      });
     } else {
       this.inspectorCache = { rays: [], hits: [] };
     }
     this.probeCache = this.scene.probe?.enabled
       ? traceSingleProbeRay(this.scene, this.width, this.height, bounds)
       : null;
+    if (!this.probeCache) this.probeHover = null;
   }
 
   updateTooltip(screenX, screenY, wx, wy) {
     let best = null, bestD = 18 / this.cam.zoom, isProbe = false;
     const probeActive = this.selected?.kind === 'probe' || this.tool === 'laser';
-    if (probeActive && this.probeCache?.hits) {
+    if (this.probeHover && this.probeCache?.hits?.length && this.probeHover.hitIdx >= 0) {
+      best = this.probeCache.hits[this.probeHover.hitIdx];
+      isProbe = true;
+    } else if (probeActive && this.probeCache?.hits) {
       for (const h of this.probeCache.hits) {
         const d = Math.hypot(wx - h.x, wy - h.y);
         if (d < bestD) { bestD = d; best = h; isProbe = true; }
@@ -3582,19 +5113,36 @@ class PhotonLabApp {
         if (d < bestD) { bestD = d; best = h; }
       }
     }
+    if (!best && this.probeHover && this.probeCache) {
+      const lam = Number.isFinite(this.probeCache.lambda) ? Math.round(this.probeCache.lambda) : 550;
+      const len = Number.isFinite(this.probeCache.totalLen) ? Math.round(this.probeCache.totalLen) : 0;
+      this.tooltip.style.display = 'block';
+      this.tooltip.style.left = `${clamp(screenX + 14, 8, Math.max(8, this.width - 200))}px`;
+      this.tooltip.style.top = `${clamp(screenY - 58, 8, Math.max(8, this.height - 82))}px`;
+      this.tooltip.innerHTML = `<b>Laser Probe</b><br>λ = ${lam} nm · L = ${len} px<br>${this.probeCache.bounces || 0} bounces`;
+      return;
+    }
     if (!best) {
       this.tooltip.style.display = 'none';
       return;
     }
     this.tooltip.style.display = 'block';
-    this.tooltip.style.left = `${clamp(screenX + 14, 8, Math.max(8, this.width - 190))}px`;
-    this.tooltip.style.top = `${clamp(screenY - 58, 8, Math.max(8, this.height - 76))}px`;
+    this.tooltip.style.left = `${clamp(screenX + 14, 8, Math.max(8, this.width - 210))}px`;
+    this.tooltip.style.top = `${clamp(screenY - 68, 8, Math.max(8, this.height - 96))}px`;
     const head = isProbe ? `#${best.index} · ` : '';
-    const extra = isProbe && best.intensity !== undefined ? `<br>I = ${(best.intensity * 100).toFixed(1)}%` : '';
+    const angI = Number.isFinite(best.angleDeg) ? best.angleDeg.toFixed(1) : '0.0';
+    const angT = Number.isFinite(best.outAngleDeg) ? ` → ${best.outAngleDeg.toFixed(1)}°` : '';
+    const n1 = Number.isFinite(best.n1) ? best.n1.toFixed(2) : '1.00';
+    const n2 = Number.isFinite(best.n2) ? best.n2.toFixed(2) : '1.00';
+    const lamRow = isProbe && Number.isFinite(this.probeCache?.lambda) ? `<br>λ = ${Math.round(this.probeCache.lambda)} nm` : '';
+    const orderRow = best.kind === 'diffract' && best.order !== null && best.order !== undefined
+      ? `<br>m = ${best.order > 0 ? '+' : ''}${best.order}${best.gratingLines ? ` · ${Math.round(best.gratingLines)} l/mm` : ''}`
+      : '';
+    const extra = isProbe && Number.isFinite(best.intensity) ? `<br>I = ${(best.intensity * 100).toFixed(1)}%` : '';
     this.tooltip.innerHTML =
       `<b>${head}${best.tir ? 'Total Internal Refl.' : best.kind}</b><br>` +
-      `θ<sub>i</sub> = ${best.angleDeg.toFixed(1)}°<br>` +
-      `n: ${best.n1.toFixed(2)} → ${best.n2.toFixed(2)}${extra}`;
+      `θ<sub>i</sub> = ${angI}°${angT}<br>` +
+      `n: ${n1} → ${n2}${orderRow}${lamRow}${extra}`;
   }
 
   // ---- Live Sensor Screen Spectrum Plotter ----
@@ -3604,12 +5152,22 @@ class PhotonLabApp {
       this.sensorCard.style.display = 'none';
       return;
     }
-    this.sensorCard.style.display = 'block';
+    this.sensorCard.style.display = 'flex';
     const target = (this.selected?.kind === 'segment' && sensors.find((s) => s.id === this.selected.id)) || sensors[0];
     const data = this.lastSensorData?.[target.id];
+    const cssW = Math.max(120, Math.round(this.sensorCanvas.clientWidth || 220));
+    const cssH = Math.max(54, Math.round(this.sensorCanvas.clientHeight || 72));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const backW = Math.round(cssW * dpr);
+    const backH = Math.round(cssH * dpr);
+    if (this.sensorCanvas.width !== backW || this.sensorCanvas.height !== backH) {
+      this.sensorCanvas.width = backW;
+      this.sensorCanvas.height = backH;
+    }
     const ctx = this.sensorCtx;
-    const W = this.sensorCanvas.width;
-    const H = this.sensorCanvas.height;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const W = cssW;
+    const H = cssH;
     ctx.clearRect(0, 0, W, H);
 
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
@@ -3619,27 +5177,50 @@ class PhotonLabApp {
     ctx.moveTo(W * 0.5, 0); ctx.lineTo(W * 0.5, H);
     ctx.stroke();
 
-    if (!data || !data.length) {
-      this.sensorMeta.textContent = 'Waiting…';
+    const drawEmptyText = (text) => {
+      ctx.fillStyle = 'rgba(220, 226, 240, 0.5)';
+      ctx.font = '11px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, W * 0.5, H * 0.5);
+    };
+
+    const bins = data ? Math.floor(data.length / 3) : 0;
+    if (bins < 2) {
+      if (this._workerFailed) {
+        this.sensorMeta.textContent = 'Unavailable';
+        drawEmptyText('Sensor worker unavailable');
+      } else {
+        this.sensorMeta.textContent = 'Waiting…';
+        drawEmptyText('Waiting for light…');
+      }
       return;
     }
-    const bins = data.length / 3;
     let maxV = 1e-6;
     let peakIdx = 0;
     let peakLum = 0;
     for (let i = 0; i < bins; i++) {
-      const r = data[i * 3], g = data[i * 3 + 1], b = data[i * 3 + 2];
+      const r = Number.isFinite(data[i * 3]) ? Math.max(0, data[i * 3]) : 0;
+      const g = Number.isFinite(data[i * 3 + 1]) ? Math.max(0, data[i * 3 + 1]) : 0;
+      const b = Number.isFinite(data[i * 3 + 2]) ? Math.max(0, data[i * 3 + 2]) : 0;
       maxV = Math.max(maxV, r, g, b);
       const lum = r + g + b;
       if (lum > peakLum) { peakLum = lum; peakIdx = i; }
     }
-    this.sensorMeta.textContent = peakLum > 1e-4 ? `Peak ${Math.round((peakIdx / (bins - 1)) * 100)}%` : 'No hits';
+    if (peakLum <= 1e-4) {
+      this.sensorMeta.textContent = 'No hits';
+      drawEmptyText('No hits on sensor');
+      return;
+    }
+    this.sensorMeta.textContent = `Peak ${Math.round((peakIdx / (bins - 1)) * 100)}%`;
 
     const drawChannel = (offset, stroke, fill) => {
       ctx.beginPath();
       for (let i = 0; i < bins; i++) {
+        const raw = data[i * 3 + offset];
+        const v = Number.isFinite(raw) ? Math.max(0, raw) : 0;
         const x = (i / (bins - 1)) * W;
-        const y = H - 3 - (data[i * 3 + offset] / maxV) * (H - 8);
+        const y = H - 3 - clamp(v / maxV, 0, 1) * (H - 8);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
@@ -3718,9 +5299,9 @@ class PhotonLabApp {
   }
 
   // ---- Overlay Canvas Drawing ----
-  drawOverlay() {
-    const ctx = this.oCtx;
-    ctx.clearRect(0, 0, this.width, this.height);
+  drawOverlay(targetCtx = null, { forExport = false } = {}) {
+    const ctx = targetCtx || this.oCtx;
+    if (!targetCtx) ctx.clearRect(0, 0, this.width, this.height);
     if (!this.scene) return;
 
     if (this.settings.showGrid) this.drawGrid(ctx);
@@ -3739,25 +5320,28 @@ class PhotonLabApp {
     ctx.translate(-wcx, -wcy);
 
     if (this.settings.showRayInspector) {
+      const dimInspector = !forExport && !!this.probeHover;
       ctx.save();
-      ctx.lineWidth = 1.25 * invZ;
+      ctx.lineWidth = (dimInspector ? 1.0 : 1.25) * invZ;
       for (const ray of this.inspectorCache.rays) {
         if (ray.pts.length < 2) continue;
         const [r, g, b] = ray.color.map((v) => Math.round(v * 255));
-        ctx.strokeStyle = `rgba(${r},${g},${b},0.72)`;
+        ctx.strokeStyle = `rgba(${r},${g},${b},${dimInspector ? 0.16 : 0.72})`;
         ctx.beginPath();
         ctx.moveTo(ray.pts[0].x, ray.pts[0].y);
         for (let i = 1; i < ray.pts.length; i++) ctx.lineTo(ray.pts[i].x, ray.pts[i].y);
         ctx.stroke();
       }
-      ctx.strokeStyle = 'rgba(255, 220, 110, 0.55)';
+      ctx.strokeStyle = dimInspector ? 'rgba(255, 220, 110, 0.14)' : 'rgba(255, 220, 110, 0.55)';
       ctx.lineWidth = invZ;
       for (const h of this.inspectorCache.hits) {
         ctx.beginPath();
         ctx.moveTo(h.x - h.nx * 7 * invZ, h.y - h.ny * 7 * invZ);
         ctx.lineTo(h.x + h.nx * 10 * invZ, h.y + h.ny * 10 * invZ);
         ctx.stroke();
-        ctx.fillStyle = h.tir ? '#ff6b6b' : '#ffd86b';
+        ctx.fillStyle = h.tir
+          ? (dimInspector ? 'rgba(255, 107, 107, 0.2)' : '#ff6b6b')
+          : (dimInspector ? 'rgba(255, 216, 107, 0.2)' : '#ffd86b');
         ctx.beginPath();
         ctx.arc(h.x, h.y, 2 * invZ, 0, Math.PI * 2);
         ctx.fill();
@@ -3765,11 +5349,12 @@ class PhotonLabApp {
       ctx.restore();
     }
 
-    const showHandles = this.multiSelected.length <= 1;
+    const showHandles = !forExport && this.multiSelected.length <= 1;
+    const isEyeHover = (kind, id) => !forExport && this.hoverEyedropper?.kind === kind && this.hoverEyedropper?.id === id;
 
     if (this.settings.showOutlines) {
       for (const s of this.scene.segments) {
-        const isSel = this.isRefSelected('segment', s.id);
+        const isSel = (!forExport && this.isRefSelected('segment', s.id)) || isEyeHover('segment', s.id);
         ctx.save();
         ctx.strokeStyle = isSel
           ? '#6c8eff'
@@ -3782,8 +5367,14 @@ class PhotonLabApp {
         if (s.grating) ctx.setLineDash([4 * invZ, 4 * invZ]);
         else if (s.sensor) ctx.setLineDash([6 * invZ, 3 * invZ]);
         ctx.beginPath();
-        ctx.moveTo(s.x0, s.y0);
-        ctx.lineTo(s.x1, s.y1);
+        if (!s.grating && !s.sensor && (s.rippleAmp ?? 0) > 0.005) {
+          const wpts = segmentWavyPoints(s);
+          ctx.moveTo(wpts[0].x, wpts[0].y);
+          for (let i = 1; i < wpts.length; i++) ctx.lineTo(wpts[i].x, wpts[i].y);
+        } else {
+          ctx.moveTo(s.x0, s.y0);
+          ctx.lineTo(s.x1, s.y1);
+        }
         ctx.stroke();
         if (isSel && showHandles) {
           this.drawHandle(ctx, s.x0, s.y0);
@@ -3794,9 +5385,9 @@ class PhotonLabApp {
       }
 
       for (const m of this.scene.mirrors) {
-        const pts = parabolicMirrorPoints(m, 64);
+        const pts = (m.rippleAmp ?? 0) > 0.005 ? mirrorWavyPoints(m, 64) : parabolicMirrorPoints(m, 64);
         if (!pts) continue;
-        const isSel = this.isRefSelected('mirror', m.id);
+        const isSel = (!forExport && this.isRefSelected('mirror', m.id)) || isEyeHover('mirror', m.id);
         const col = m.color || [1, 1, 1];
         const isColored = col[0] < 0.985 || col[1] < 0.985 || col[2] < 0.985;
         ctx.save();
@@ -3820,9 +5411,9 @@ class PhotonLabApp {
       }
 
       for (const p of this.scene.prisms) {
-        const v = prismVertices(p);
-        if (!v) continue;
-        const isSel = this.isRefSelected('prism', p.id);
+        const v = (p.rippleAmp ?? 0) > 0.005 ? prismWavyPoints(p) : prismVertices(p);
+        if (!v || v.length < 3) continue;
+        const isSel = (!forExport && this.isRefSelected('prism', p.id)) || isEyeHover('prism', p.id);
         const oc = this.objectOverlayColors(p, isSel);
         ctx.save();
         ctx.strokeStyle = oc.stroke;
@@ -3830,8 +5421,7 @@ class PhotonLabApp {
         ctx.lineWidth = (isSel ? 2.2 : 1.3) * invZ;
         ctx.beginPath();
         ctx.moveTo(v[0].x, v[0].y);
-        ctx.lineTo(v[1].x, v[1].y);
-        ctx.lineTo(v[2].x, v[2].y);
+        for (let i = 1; i < v.length; i++) ctx.lineTo(v[i].x, v[i].y);
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
@@ -3844,7 +5434,7 @@ class PhotonLabApp {
       }
 
       for (const l of this.scene.lenses) {
-        const isSel = this.isRefSelected('lens', l.id);
+        const isSel = (!forExport && this.isRefSelected('lens', l.id)) || isEyeHover('lens', l.id);
         this.drawLensOutline(ctx, l, isSel);
         if (isSel && showHandles) {
           this.drawHandle(ctx, l.x0, l.y0);
@@ -3855,14 +5445,21 @@ class PhotonLabApp {
       }
 
       for (const c of this.scene.circles) {
-        const isSel = this.isRefSelected('circle', c.id);
+        const isSel = (!forExport && this.isRefSelected('circle', c.id)) || isEyeHover('circle', c.id);
         const oc = this.objectOverlayColors(c, isSel);
         ctx.save();
         ctx.strokeStyle = oc.stroke;
         ctx.fillStyle = oc.fill;
         ctx.lineWidth = (isSel ? 2.2 : 1.3) * invZ;
         ctx.beginPath();
-        ctx.arc(c.cx, c.cy, c.r, 0, Math.PI * 2);
+        if ((c.rippleAmp ?? 0) > 0.005) {
+          const pts = circlePerimeterPoints(c, 96);
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.closePath();
+        } else {
+          ctx.arc(c.cx, c.cy, c.r, 0, Math.PI * 2);
+        }
         ctx.fill();
         ctx.stroke();
         if (isSel && showHandles) this.drawHandle(ctx, c.cx + c.r, c.cy);
@@ -3871,7 +5468,7 @@ class PhotonLabApp {
 
       // Multi-slit / Aperture blockers
       for (const ap of this.scene.apertures || []) {
-        const isSel = this.isRefSelected('aperture', ap.id);
+        const isSel = (!forExport && this.isRefSelected('aperture', ap.id)) || isEyeHover('aperture', ap.id);
         const segs = compileApertureSegments(ap);
         ctx.save();
         ctx.strokeStyle = isSel ? '#6c8eff' : 'rgba(255, 210, 130, 0.5)';
@@ -3904,26 +5501,38 @@ class PhotonLabApp {
       for (const sh of this.scene.shapes || []) {
         const nodes = sh.nodes || [];
         if (nodes.length < 2) continue;
-        const isSel = this.isRefSelected('shape', sh.id);
+        const isSel = (!forExport && this.isRefSelected('shape', sh.id)) || isEyeHover('shape', sh.id);
         const oc = this.objectOverlayColors(sh, isSel);
         ctx.save();
         ctx.strokeStyle = sh.closed ? oc.stroke : (isSel ? '#6c8eff' : `rgba(${Math.round((sh.color?.[0] ?? 1) * 255)},${Math.round((sh.color?.[1] ?? 1) * 255)},${Math.round((sh.color?.[2] ?? 1) * 255)},0.7)`);
         ctx.fillStyle = sh.closed ? oc.fill : 'none';
         ctx.lineWidth = (isSel ? 2.2 : 1.5) * invZ;
         ctx.beginPath();
-        ctx.moveTo(nodes[0].x, nodes[0].y);
-        const spans = sh.closed && this.shapeCanClose(nodes) ? nodes.length : nodes.length - 1;
-        for (let i = 0; i < spans; i++) {
-          const a = nodes[i], b = nodes[(i + 1) % nodes.length];
-          ctx.bezierCurveTo(
-            a.x + (a.ox || 0), a.y + (a.oy || 0),
-            b.x + (b.ix || 0), b.y + (b.iy || 0),
-            b.x, b.y
-          );
-        }
-        if (sh.closed && this.shapeCanClose(nodes)) {
-          ctx.closePath();
-          ctx.fill();
+        if ((sh.rippleAmp ?? 0) > 0.005) {
+          const wpoly = shapeWavyData(sh).poly;
+          if (wpoly.length >= 2) {
+            ctx.moveTo(wpoly[0].x, wpoly[0].y);
+            for (let i = 1; i < wpoly.length; i++) ctx.lineTo(wpoly[i].x, wpoly[i].y);
+            if (sh.closed && this.shapeCanClose(nodes)) {
+              ctx.closePath();
+              ctx.fill();
+            }
+          }
+        } else {
+          ctx.moveTo(nodes[0].x, nodes[0].y);
+          const spans = sh.closed && this.shapeCanClose(nodes) ? nodes.length : nodes.length - 1;
+          for (let i = 0; i < spans; i++) {
+            const a = nodes[i], b = nodes[(i + 1) % nodes.length];
+            ctx.bezierCurveTo(
+              a.x + (a.ox || 0), a.y + (a.oy || 0),
+              b.x + (b.ix || 0), b.y + (b.iy || 0),
+              b.x, b.y
+            );
+          }
+          if (sh.closed && this.shapeCanClose(nodes)) {
+            ctx.closePath();
+            ctx.fill();
+          }
         }
         ctx.stroke();
         if (isSel && showHandles) {
@@ -4019,44 +5628,53 @@ class PhotonLabApp {
       ctx.restore();
     }
 
-    // Live Laser Pointer Probe ray (overlays shown only when selected or using Laser tool)
+    // Live Laser Pointer Probe ray (brightens & shows bounce readouts on hover, selection, or Laser tool)
     if (this.scene.probe?.enabled && this.probeCache) {
       const pr = this.scene.probe;
-      const probeActive = this.selected?.kind === 'probe' || this.tool === 'laser';
+      const probeHovered = !forExport && !!this.probeHover;
+      const probeActive = !forExport && (this.selected?.kind === 'probe' || this.tool === 'laser' || probeHovered);
       const pc = this.probeCache.color.map((v) => Math.round(clamp(v, 0, 1) * 255));
       const pHex = `rgb(${pc[0]},${pc[1]},${pc[2]})`;
       ctx.save();
       if (this.probeCache.pts.length >= 2) {
         ctx.strokeStyle = pHex;
         ctx.shadowColor = pHex;
-        ctx.shadowBlur = probeActive ? 8 : 5;
+        ctx.shadowBlur = probeHovered ? 16 : probeActive ? 8 : 5;
         ctx.globalAlpha = probeActive ? 1.0 : 0.78;
-        ctx.lineWidth = (probeActive ? 2.0 : 1.6) * invZ;
+        ctx.lineWidth = (probeHovered ? 3.2 : probeActive ? 2.0 : 1.6) * invZ;
         ctx.beginPath();
         ctx.moveTo(this.probeCache.pts[0].x, this.probeCache.pts[0].y);
         for (let i = 1; i < this.probeCache.pts.length; i++) {
           ctx.lineTo(this.probeCache.pts[i].x, this.probeCache.pts[i].y);
         }
         ctx.stroke();
+        if (probeHovered) {
+          ctx.shadowBlur = 0;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+          ctx.lineWidth = 1.15 * invZ;
+          ctx.stroke();
+        }
         ctx.shadowBlur = 0;
         ctx.globalAlpha = 1.0;
       }
       if (probeActive) {
         // Bounce markers + compact readouts
         ctx.font = `${10 * invZ}px sans-serif`;
-        for (const h of this.probeCache.hits) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-          ctx.lineWidth = invZ;
+        for (let hi = 0; hi < this.probeCache.hits.length; hi++) {
+          const h = this.probeCache.hits[hi];
+          const isHovHit = probeHovered && this.probeHover.hitIdx === hi;
+          ctx.strokeStyle = isHovHit ? 'rgba(255, 255, 255, 0.85)' : 'rgba(255, 255, 255, 0.45)';
+          ctx.lineWidth = (isHovHit ? 1.5 : 1) * invZ;
           ctx.beginPath();
           ctx.moveTo(h.x - h.nx * 7 * invZ, h.y - h.ny * 7 * invZ);
           ctx.lineTo(h.x + h.nx * 10 * invZ, h.y + h.ny * 10 * invZ);
           ctx.stroke();
 
           ctx.fillStyle = h.tir ? '#ff5f6d' : '#0b0e16';
-          ctx.strokeStyle = h.tir ? '#ffffff' : pHex;
-          ctx.lineWidth = 1.3 * invZ;
+          ctx.strokeStyle = isHovHit ? '#ffffff' : h.tir ? '#ffffff' : pHex;
+          ctx.lineWidth = (isHovHit ? 2.1 : 1.3) * invZ;
           ctx.beginPath();
-          ctx.arc(h.x, h.y, 7 * invZ, 0, Math.PI * 2);
+          ctx.arc(h.x, h.y, (isHovHit ? 8.5 : 7) * invZ, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
 
@@ -4099,11 +5717,11 @@ class PhotonLabApp {
       ctx.restore();
     }
 
-    // Light indicators (hidden cleanly when deselected)
+    // Light indicators (hidden cleanly when deselected or exporting)
     for (const l of this.scene.lights) {
-      const isSel = this.isRefSelected('light', l.id);
-      const isHover = this.hoverLightId === l.id;
-      const showDot = isSel || isHover || (this.tool === 'light' && this.settings.showOutlines);
+      const isSel = !forExport && this.isRefSelected('light', l.id);
+      const isHover = !forExport && this.hoverLightId === l.id;
+      const showDot = isSel || isHover || (!forExport && this.tool === 'light' && this.settings.showOutlines);
       if (!showDot) continue;
       const hex = rgbToHex(l.color);
       ctx.save();
@@ -4164,7 +5782,7 @@ class PhotonLabApp {
       ctx.restore();
     }
 
-    if (this.boxSelect) {
+    if (!forExport && this.boxSelect) {
       const x = Math.min(this.boxSelect.x0, this.boxSelect.x1);
       const y = Math.min(this.boxSelect.y0, this.boxSelect.y1);
       const w = Math.abs(this.boxSelect.x1 - this.boxSelect.x0);
@@ -4291,6 +5909,24 @@ class PhotonLabApp {
   }
 
   drawLensOutline(ctx, lens, isSel) {
+    const invZ = 1 / this.cam.zoom;
+    if ((lens.rippleAmp ?? 0) > 0.005) {
+      const wpts = lensWavyPoints(lens, 28);
+      if (!wpts || wpts.length < 3) return;
+      ctx.save();
+      const oc = this.objectOverlayColors(lens, isSel);
+      ctx.strokeStyle = oc.stroke;
+      ctx.fillStyle = oc.fill;
+      ctx.lineWidth = (isSel ? 2.2 : 1.3) * invZ;
+      ctx.beginPath();
+      ctx.moveTo(wpts[0].x, wpts[0].y);
+      for (let i = 1; i < wpts.length; i++) ctx.lineTo(wpts[i].x, wpts[i].y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
     const dx = lens.x1 - lens.x0, dy = lens.y1 - lens.y0;
     const L = Math.hypot(dx, dy);
     if (L <= 0.5) return;
@@ -4300,7 +5936,6 @@ class PhotonLabApp {
     const f = lens.f ?? 800;
     const tt = Math.min(a, a * Math.min(1, Math.abs(f) / 2500));
     const isPlano = lens.shape === 'plano';
-    const invZ = 1 / this.cam.zoom;
 
     ctx.save();
     ctx.translate(cx, cy);
@@ -4348,20 +5983,24 @@ class PhotonLabApp {
   }
 
   updateStats() {
-    const elapsed = Math.max(0.05, (performance.now() - this.startTime) * 1e-3);
-    const speed = Math.round(this.raysTraced / elapsed);
+    const start = Number.isFinite(this.startTime) ? this.startTime : performance.now();
+    const elapsed = Math.max(0.05, (performance.now() - start) * 1e-3);
+    const rays = Number.isFinite(this.raysTraced) ? Math.max(0, this.raysTraced) : 0;
+    const speed = rays / elapsed;
+    const fps = Number.isFinite(this.lastFPS) ? Math.max(0, Math.round(this.lastFPS)) : 0;
+    const renderMs = Number.isFinite(this.lastRenderMs) ? Math.max(0, Math.round(this.lastRenderMs)) : 0;
     const objCount =
-      this.scene.segments.length +
-      this.scene.lenses.length +
-      this.scene.prisms.length +
-      this.scene.mirrors.length +
-      this.scene.circles.length +
-      (this.scene.apertures?.length || 0) +
-      (this.scene.shapes?.length || 0);
-    document.getElementById('statRays').textContent = this.raysTraced.toLocaleString();
-    document.getElementById('statSpeed').textContent = speed.toLocaleString();
-    document.getElementById('statFPS').textContent = String(this.lastFPS);
-    document.getElementById('statRenderMs').textContent = String(this.lastRenderMs);
+      (this.scene?.segments?.length || 0) +
+      (this.scene?.lenses?.length || 0) +
+      (this.scene?.prisms?.length || 0) +
+      (this.scene?.mirrors?.length || 0) +
+      (this.scene?.circles?.length || 0) +
+      (this.scene?.apertures?.length || 0) +
+      (this.scene?.shapes?.length || 0);
+    document.getElementById('statRays').textContent = this.formatCompactCount(rays);
+    document.getElementById('statSpeed').textContent = this.formatCompactCount(speed);
+    document.getElementById('statFPS').textContent = String(fps);
+    document.getElementById('statRenderMs').textContent = String(renderMs);
     document.getElementById('statObjs').textContent = String(objCount);
   }
 }
