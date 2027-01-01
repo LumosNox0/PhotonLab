@@ -40,7 +40,7 @@ class BarSlider {
     this.value = value;
     this.dragging = false;
 
-    this.el.title = this.el.title || 'Drag to adjust · Scroll to nudge · Double-click to type';
+    this.el.title = this.el.title || 'Drag to adjust · Scroll to nudge · Click value to type';
     this.editing = false;
 
     const updateFromClientX = (clientX) => {
@@ -101,15 +101,13 @@ class BarSlider {
       }, 260);
     }, { passive: false });
 
-    // Double-click to type an exact value
-    this.el.addEventListener('dblclick', (e) => {
+    const openInlineEditor = () => {
       if (this.editing) return;
-      e.preventDefault();
-      e.stopPropagation();
       this.editing = true;
       this.el.classList.add('editing');
       const input = document.createElement('input');
       input.type = 'text';
+      input.inputMode = 'decimal';
       input.className = 'slider-inline-input';
       const decimals = this.step > 0 ? Math.max(0, (String(this.step).split('.')[1] || '').length) : 2;
       input.value = Number(this.value.toFixed(Math.min(4, decimals)));
@@ -143,6 +141,26 @@ class BarSlider {
         else if (ke.key === 'Escape') { ke.preventDefault(); finish(false); }
       });
       input.addEventListener('blur', () => finish(true));
+    };
+
+    // Single-click readout to type an exact value
+    if (this.valEl) {
+      this.valEl.title = 'Click to type exact value';
+      this.valEl.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+      });
+      this.valEl.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openInlineEditor();
+      });
+    }
+
+    // Double-click anywhere on the slider to type an exact value
+    this.el.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openInlineEditor();
     });
 
     this.setValue(value);
@@ -412,6 +430,8 @@ class PhotonLabApp {
   }
 
   startGPULoop() {
+    let batchScale = 1.0;
+    let lastTraceNow = 0;
     const tick = (now) => {
       if (this.usingGPUTrace() && this.scene && this.width > 0 && this.height > 0) {
         let didWork = false;
@@ -423,6 +443,8 @@ class PhotonLabApp {
           } else if (!this.display.sceneOverflow?.truncated) {
             this._warnedSceneOverflow = false;
           }
+          batchScale = 1.0;
+          lastTraceNow = 0;
           this.gpuSceneDirty = false;
           this.gpuResetDirty = true;
         }
@@ -434,12 +456,21 @@ class PhotonLabApp {
           this.gpuRenderDirty = true;
         }
         if (!this.paused && !this.reachedRayTarget()) {
+          if (lastTraceNow > 0) {
+            const dt = now - lastTraceNow;
+            if (dt > 36) batchScale = Math.max(0.25, batchScale * 0.78);
+            else if (dt < 20) batchScale = Math.min(1.0, batchScale * 1.12);
+          }
           const q = this.scene.quality || 2;
-          const batch = q === 1 ? 8192 : q === 2 ? 16384 : 32768;
+          const baseBatch = q === 1 ? 8192 : q === 2 ? 16384 : 32768;
+          const batch = Math.max(1024, Math.round(baseBatch * batchScale));
           this.display.traceBatch(batch, this.cam);
+          lastTraceNow = now;
           this.raysTraced = this.display.raysTraced;
           this.gpuRenderDirty = true;
           didWork = true;
+        } else {
+          lastTraceNow = 0;
         }
         if (this.gpuRenderDirty) {
           this.display.composite(this.scene);
@@ -452,23 +483,25 @@ class PhotonLabApp {
           this.updateStats();
         }
         // Lightweight live Sensor Screen spectrum sampling without slowing down GPU
-        const hasSensor = this.scene.segments?.some((s) => s.sensor);
-        if (hasSensor && !this.sensorPending && !this._workerFailed && (didWork || !this.lastSensorData) && now - this.lastSensorSampleTs > 140) {
-          const iw = this.ensureInteractiveWorker();
-          if (iw && iw._pending === 0) {
-            this.lastSensorSampleTs = now;
-            this.sensorPending = true;
-            iw._pending++;
-            iw.postMessage({
-              job: 'sensorOnly',
-              cookie: this.latestCookie,
-              width: this.width,
-              height: this.height,
-              numRays: 1200,
-              scene: this.scene,
-              view: { ...this.cam },
-              bounds: this.getWorldBounds(),
-            });
+        if (!this.sensorPending && !this._workerFailed && (didWork || !this.lastSensorData) && now - this.lastSensorSampleTs > 140) {
+          const hasSensor = this.scene.segments?.some((s) => s.sensor);
+          if (hasSensor) {
+            const iw = this.ensureInteractiveWorker();
+            if (iw && iw._pending === 0) {
+              this.lastSensorSampleTs = now;
+              this.sensorPending = true;
+              iw._pending++;
+              iw.postMessage({
+                job: 'sensorOnly',
+                cookie: this.latestCookie,
+                width: this.width,
+                height: this.height,
+                numRays: 1200,
+                scene: this.scene,
+                view: { ...this.cam },
+                bounds: this.getWorldBounds(),
+              });
+            }
           }
         }
       }
@@ -821,7 +854,7 @@ class PhotonLabApp {
           this.display.uploadLinearRGB(new Float32Array(msg.rgbBuf), this.width, this.height, msg.raysTraced, msg.zoom || this.cam.zoom);
           this.display.composite(this.scene);
         } else if (msg.pixels) {
-          this.display.presentRGBA(msg.pixels);
+          this.display.presentRGBA(msg.pixels, !!this.scene.invertColors);
         }
         if (msg.sensors !== undefined) {
           this.lastSensorData = msg.sensors;
@@ -923,6 +956,9 @@ class PhotonLabApp {
       this.gpuRenderDirty = true;
       return;
     }
+    if (this.display.mode === 'cpu-2d') {
+      this.display.presentRGBA(null, !!this.scene.invertColors);
+    }
     const iw = this.ensureInteractiveWorker();
     if (!iw) return;
     if (iw._pending === 0) {
@@ -1013,7 +1049,7 @@ class PhotonLabApp {
       gratingLines: clamp(fin(o.gratingLines, 600), 50, 2400),
       color: col3(o.color),
       rippleAmp: clamp(o.rippleAmp ?? 0, 0, 1),
-      rippleFreq: clamp(o.rippleFreq ?? 6, 0.5, 24),
+      rippleFreq: clamp(o.rippleFreq ?? 6, 0.01, 25),
     });
     return {
       lights: arr(safe.lights, 64).map((l, i) => this.normalizeLight(l, i)),
@@ -1040,7 +1076,7 @@ class PhotonLabApp {
         ior: clamp(o?.ior ?? 1.52, 1.0, 2.5),
         color: col3(o?.color),
         rippleAmp: clamp(o?.rippleAmp ?? 0, 0, 1),
-        rippleFreq: clamp(o?.rippleFreq ?? 6, 0.5, 24),
+        rippleFreq: clamp(o?.rippleFreq ?? 6, 0.01, 25),
       })),
       apertures: arr(safe.apertures, 32).map((o) => ({
         ...(o || {}),
@@ -1061,7 +1097,7 @@ class PhotonLabApp {
         reflective: clamp(o?.reflective ?? 0, 0, 1),
         transmissive: clamp(o?.transmissive ?? 1, 0, 1),
         rippleAmp: clamp(o?.rippleAmp ?? 0, 0, 1),
-        rippleFreq: clamp(o?.rippleFreq ?? 6, 0.5, 24),
+        rippleFreq: clamp(o?.rippleFreq ?? 6, 0.01, 25),
         color: col3(o?.color),
         nodes: arr(o?.nodes, 512).map((n) => ({
           x: safeCoord(n?.x), y: safeCoord(n?.y),
@@ -1088,6 +1124,8 @@ class PhotonLabApp {
       bloom: clamp(safe.bloom ?? 0.25, 0, 1.5),
       quality: clamp(Math.round(fin(safe.quality, 2)), 1, 3),
       maxRays: clamp(Math.round(fin(safe.maxRays, 0)), 0, 2000000),
+      maxBounces: clamp(Math.round(fin(safe.maxBounces, 64)), 8, 128),
+      invertColors: !!safe.invertColors,
     };
   }
 
@@ -1189,6 +1227,10 @@ class PhotonLabApp {
       const raw = localStorage.getItem(SETTINGS_KEY);
       if (raw) Object.assign(this.settings, JSON.parse(raw));
     } catch { /* ignore */ }
+    const allowedThemes = ['midnight', 'dark', 'sunset', 'ocean', 'forest'];
+    if (!allowedThemes.includes(this.settings.theme)) {
+      this.settings.theme = 'midnight';
+    }
   }
 
   saveSettings() {
@@ -1198,6 +1240,8 @@ class PhotonLabApp {
   }
 
   applySettings() {
+    const allowedThemes = ['midnight', 'dark', 'sunset', 'ocean', 'forest'];
+    if (!allowedThemes.includes(this.settings.theme)) this.settings.theme = 'midnight';
     document.body.className = `theme-${this.settings.theme} ui-${this.settings.uiStyle}`;
     document.getElementById('themeSelect').value = this.settings.theme;
     document.getElementById('uiStyleSelect').value = this.settings.uiStyle;
@@ -1608,7 +1652,7 @@ class PhotonLabApp {
         onEnd: () => this.updateHash(),
       }),
       rippleFreq: new BarSlider(document.getElementById('rippleFreqSlider'), {
-        min: 0.5, max: 24, step: 0.5, value: 6, format: (v) => `${v.toFixed(1).replace(/\.0$/, '')}×`,
+        min: 0.01, max: 25, step: 0.01, value: 6, format: (v) => `${v.toFixed(2).replace(/\.?0+$/, '')}×`,
         onBegin: () => this.checkpoint(),
         onChange: (v) => {
           this.brush.rippleFreq = v;
@@ -1746,6 +1790,13 @@ class PhotonLabApp {
         min: 0, max: 1.5, step: 0.05, value: 0.25,
         onBegin: () => this.checkpoint(),
         onChange: (v) => { this.scene.bloom = v; this.requestRender(); },
+        onEnd: () => this.updateHash(),
+      }),
+      maxBounces: new BarSlider(document.getElementById('maxBouncesSlider'), {
+        min: 8, max: 128, step: 1, value: 64,
+        format: (v) => `${Math.round(v)}`,
+        onBegin: () => this.checkpoint(),
+        onChange: (v) => { this.scene.maxBounces = clamp(Math.round(v), 8, 128); this.restartTrace(); },
         onEnd: () => this.updateHash(),
       }),
     };
@@ -1933,6 +1984,8 @@ class PhotonLabApp {
       this.saveSettings();
     });
 
+    document.getElementById('invertBtn')?.addEventListener('click', () => this.toggleInvertColors());
+
     const helpModal = document.getElementById('helpModal');
     document.getElementById('helpHudBtn').addEventListener('click', () => {
       helpModal.classList.add('open');
@@ -2096,8 +2149,33 @@ class PhotonLabApp {
         this.syncQualityButtons();
         this.updateHash();
         this.restartTrace();
+        return;
+      }
+      if (k === 'x') {
+        e.preventDefault();
+        this.toggleInvertColors();
+        return;
       }
     });
+  }
+
+  toggleInvertColors() {
+    this.checkpoint();
+    this.scene.invertColors = !this.scene.invertColors;
+    this.syncInvertUI();
+    this.updateHash();
+    this.requestRender();
+    this.drawOverlay();
+    this.showToast(`Invert Colors: ${this.scene.invertColors ? 'On' : 'Off'}`);
+  }
+
+  syncInvertUI() {
+    const on = !!this.scene?.invertColors;
+    const btn = document.getElementById('invertBtn');
+    if (btn) {
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
   }
 
   onWheel(e) {
@@ -3177,7 +3255,8 @@ class PhotonLabApp {
         `</filter></defs>`
       );
     }
-    parts.push(`<rect width="${W}" height="${H}" fill="#08090f"/>`);
+    const invSvg = !!this.scene.invertColors;
+    parts.push(`<rect width="${W}" height="${H}" fill="${invSvg ? '#ffffff' : '#08090f'}"/>`);
 
     // Grid
     if (incOverlays && this.settings.showGrid) {
@@ -3194,7 +3273,7 @@ class PhotonLabApp {
         const [x1, y1] = this.worldToScreen(vr.maxX, wy);
         gLines += `M${x0.toFixed(1)} ${y0.toFixed(1)}L${x1.toFixed(1)} ${y1.toFixed(1)}`;
       }
-      parts.push(`<path d="${gLines}" stroke="rgba(255,255,255,0.06)" stroke-width="1" fill="none"/>`);
+      parts.push(`<path d="${gLines}" stroke="${invSvg ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.06)'}" stroke-width="1" fill="none"/>`);
     }
 
     // Crisp vector rays weighted by light intensity, exposure, tone map, gamma, blending & bloom
@@ -3203,7 +3282,7 @@ class PhotonLabApp {
     });
     const filterAttr = useBloomFilter ? ' filter="url(#plBloom)"' : '';
     const strokeW = (1.15 + blend * 0.85).toFixed(2);
-    parts.push(`<g fill="none" stroke-linecap="round" stroke-linejoin="round" style="mix-blend-mode:screen"${filterAttr}>`);
+    parts.push(`<g fill="none" stroke-linecap="round" stroke-linejoin="round" style="mix-blend-mode:${invSvg ? 'multiply' : 'screen'}"${filterAttr}>`);
     let svgRayCount = 0;
     for (const r of traced.rays) {
       if (svgRayCount >= 400) break;
@@ -3218,7 +3297,8 @@ class PhotonLabApp {
       const colRgb = safeCol.slice(0, 3).map((ch) => {
         const c = Number.isFinite(ch) ? Math.max(0, ch) : 0;
         const m = mapTone(c * lin);
-        return clamp(Math.pow(m, invGamma) / Math.max(0.05, opacity), 0, 1);
+        const v = clamp(Math.pow(m, invGamma) / Math.max(0.05, opacity), 0, 1);
+        return invSvg ? 1 - v : v;
       });
       const col = rgbToHex(colRgb);
       const pts = validPts.map((p) => `${tx(p.x, p.y)},${ty(p.x, p.y)}`).join(' ');
@@ -3365,6 +3445,7 @@ class PhotonLabApp {
     this.sliders.exposure.setValue(this.scene.exposure);
     this.sliders.gamma.setValue(this.scene.gamma);
     this.sliders.bloom.setValue(this.scene.bloom);
+    this.sliders.maxBounces?.setValue(this.scene.maxBounces ?? 64);
     this.sliders.dispersionStrength.setValue(this.scene.dispersionStrength);
     this.sliders.blend?.setValue(this.scene.spectrumBlend ?? 0.5);
     this.syncBgControls();
@@ -3390,6 +3471,7 @@ class PhotonLabApp {
     document.getElementById('toneMapSelect').value = this.scene.toneMap;
     document.getElementById('maxRaysSelect').value = String(this.scene.maxRays || 0);
     this.syncColorSplitUI();
+    this.syncInvertUI();
     document.getElementById('fresnelBtn').classList.toggle('active', this.scene.fresnel);
     this.syncQualityButtons();
     this.syncLightControls();
@@ -3448,7 +3530,7 @@ class PhotonLabApp {
     if (Array.isArray(obj.color)) this.brush.color = obj.color.slice(0, 3);
     if (kind !== 'aperture' && !obj.sensor && !obj.grating) {
       this.brush.rippleAmp = clamp(obj.rippleAmp ?? 0, 0, 1);
-      this.brush.rippleFreq = clamp(obj.rippleFreq ?? 6, 0.5, 24);
+      this.brush.rippleFreq = clamp(obj.rippleFreq ?? 6, 0.01, 25);
     }
     if (obj.grating && obj.gratingLines) this.brush.gratingLines = obj.gratingLines;
     this.syncAllControls();
@@ -3490,7 +3572,7 @@ class PhotonLabApp {
     if (Array.isArray(srcObj.color)) this.brush.color = srcObj.color.slice(0, 3);
     if (srcKind !== 'aperture' && !srcObj.sensor && !srcObj.grating) {
       this.brush.rippleAmp = clamp(srcObj.rippleAmp ?? 0, 0, 1);
-      this.brush.rippleFreq = clamp(srcObj.rippleFreq ?? 6, 0.5, 24);
+      this.brush.rippleFreq = clamp(srcObj.rippleFreq ?? 6, 0.01, 25);
     }
     if (srcObj.grating && srcObj.gratingLines) this.brush.gratingLines = srcObj.gratingLines;
 
@@ -3729,7 +3811,7 @@ class PhotonLabApp {
     const canRipple = kind !== 'aperture' && !obj.grating && !obj.sensor;
     if (canRipple) {
       this.brush.rippleAmp = clamp(obj.rippleAmp ?? 0, 0, 1);
-      this.brush.rippleFreq = clamp(obj.rippleFreq ?? 6, 0.5, 24);
+      this.brush.rippleFreq = clamp(obj.rippleFreq ?? 6, 0.01, 25);
       this.sliders.rippleAmp?.setValue(this.brush.rippleAmp);
       this.sliders.rippleFreq?.setValue(this.brush.rippleFreq);
     }
@@ -5259,8 +5341,9 @@ class PhotonLabApp {
     ctx.translate(-wcx, -wcy);
     ctx.lineWidth = 1 / z;
 
+    const inv = !!this.scene?.invertColors;
     // Minor grid lines
-    ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+    ctx.strokeStyle = inv ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.045)';
     ctx.beginPath();
     for (let wx = startX; wx <= vr.maxX; wx += step) {
       ctx.moveTo(wx, vr.minY);
@@ -5273,7 +5356,7 @@ class PhotonLabApp {
     ctx.stroke();
 
     // Major grid lines
-    ctx.strokeStyle = 'rgba(255,255,255,0.095)';
+    ctx.strokeStyle = inv ? 'rgba(0,0,0,0.12)' : 'rgba(255,255,255,0.095)';
     ctx.beginPath();
     for (let wx = Math.floor(vr.minX / major) * major; wx <= vr.maxX; wx += major) {
       ctx.moveTo(wx, vr.minY);
@@ -5983,6 +6066,17 @@ class PhotonLabApp {
   }
 
   updateStats() {
+    if (!this.settings?.showStats) return;
+    if (!this._statEls) {
+      this._statEls = {
+        rays: document.getElementById('statRays'),
+        speed: document.getElementById('statSpeed'),
+        fps: document.getElementById('statFPS'),
+        ms: document.getElementById('statRenderMs'),
+        objs: document.getElementById('statObjs'),
+      };
+      this._statLast = { rays: '', speed: '', fps: '', ms: '', objs: '' };
+    }
     const start = Number.isFinite(this.startTime) ? this.startTime : performance.now();
     const elapsed = Math.max(0.05, (performance.now() - start) * 1e-3);
     const rays = Number.isFinite(this.raysTraced) ? Math.max(0, this.raysTraced) : 0;
@@ -5997,11 +6091,18 @@ class PhotonLabApp {
       (this.scene?.circles?.length || 0) +
       (this.scene?.apertures?.length || 0) +
       (this.scene?.shapes?.length || 0);
-    document.getElementById('statRays').textContent = this.formatCompactCount(rays);
-    document.getElementById('statSpeed').textContent = this.formatCompactCount(speed);
-    document.getElementById('statFPS').textContent = String(fps);
-    document.getElementById('statRenderMs').textContent = String(renderMs);
-    document.getElementById('statObjs').textContent = String(objCount);
+    const nextRays = this.formatCompactCount(rays);
+    const nextSpeed = this.formatCompactCount(speed);
+    const nextFps = String(fps);
+    const nextMs = String(renderMs);
+    const nextObjs = String(objCount);
+    const els = this._statEls;
+    const last = this._statLast;
+    if (last.rays !== nextRays) { els.rays.textContent = nextRays; last.rays = nextRays; }
+    if (last.speed !== nextSpeed) { els.speed.textContent = nextSpeed; last.speed = nextSpeed; }
+    if (last.fps !== nextFps) { els.fps.textContent = nextFps; last.fps = nextFps; }
+    if (last.ms !== nextMs) { els.ms.textContent = nextMs; last.ms = nextMs; }
+    if (last.objs !== nextObjs) { els.objs.textContent = nextObjs; last.objs = nextObjs; }
   }
 }
 

@@ -12,7 +12,7 @@ import {
   clamp,
 } from './optics.js';
 
-const MAX_BOUNCES = 14;
+const DEFAULT_MAX_BOUNCES = 64;
 const RAY_ENERGY_SCALE_16F = 1 / 512; // Prevents RGBA16F overflow over 10M+ rays while staying well above FP16 normal floor
 const MAX_RAYS_16F = 10_000_000;
 const SAFE_MAX_RAYS_32F = 20_000_000;
@@ -58,10 +58,13 @@ const float TWO_PI = 6.28318530718;
 const float LAMBDA_RED = ${LAMBDA_RED.toFixed(1)};
 const float LAMBDA_VIOLET = ${LAMBDA_VIOLET.toFixed(1)};
 
+const float INV_LAM_RED2 = 1.0 / (LAMBDA_RED * LAMBDA_RED);
+const float INV_LAM_VIO2 = 1.0 / (LAMBDA_VIOLET * LAMBDA_VIOLET);
+const float INV_DISP_SPAN = 1.0 / (INV_LAM_VIO2 - INV_LAM_RED2);
+
 vec4 fetchTex(int idx) {
-  int y = idx / uTexW;
-  int x = idx - y * uTexW;
-  return texelFetch(uData, ivec2(x, y), 0);
+  // dataTexW is fixed power-of-two (256): bitwise mask/shift replaces expensive integer division
+  return texelFetch(uData, ivec2(idx & 255, idx >> 8), 0);
 }
 
 // Fast PCG-inspired hash RNG (zero striping / banding across millions of photons)
@@ -92,9 +95,7 @@ vec3 wavelengthToRGB(float w) {
 float dispersionOffset(float lambda, float strength) {
   if (strength <= 0.0) return 0.0;
   float invLam = 1.0 / (lambda * lambda);
-  float invRed = 1.0 / (LAMBDA_RED * LAMBDA_RED);
-  float invVio = 1.0 / (LAMBDA_VIOLET * LAMBDA_VIOLET);
-  float t = clamp((invLam - invRed) / (invVio - invRed), 0.0, 1.0);
+  float t = clamp((invLam - INV_LAM_RED2) * INV_DISP_SPAN, 0.0, 1.0);
   return t * 0.14 * strength;
 }
 
@@ -239,6 +240,21 @@ vec2 evalBezWavePt(vec2 p0, vec2 p1, vec2 p2, vec2 p3, float u, float windSign, 
   return p + n * (amp * sin(omega * u));
 }
 
+vec2 evalWaveEdge(float u, float L, float amp, float omega, float td) {
+  float ph = omega * u;
+  float sn = sin(ph);
+  float cs = cos(ph);
+  if (td <= 0.0) return vec2(amp * sn, amp * omega * cs);
+  float dEnd = min(u, L - u);
+  if (dEnd <= 0.0) return vec2(0.0);
+  if (dEnd >= td) return vec2(amp * sn, amp * omega * cs);
+  float s = dEnd / td;
+  float env = s * s * (3.0 - 2.0 * s);
+  float sgn = (u < L - u) ? 1.0 : -1.0;
+  float dEnv = (sgn * 6.0 * s * (1.0 - s)) / td;
+  return vec2(amp * env * sn, amp * (dEnv * sn + env * omega * cs));
+}
+
 int wavySegCrossings(vec2 pos, vec4 s0, vec4 s1, vec4 s5) {
   float pyT = pos.y + 1.2345e-4;
   float L = s5.z;
@@ -252,27 +268,28 @@ int wavySegCrossings(vec2 pos, vec4 s0, vec4 s1, vec4 s5) {
   float dv = nVec.x;
   float amp = s5.x;
   float omega = s5.y;
+  float td = s5.w;
   float tLo, tHi;
   if (!clipRayAABB(vec2(u0, v0), vec2(du, dv), vec2(0.0, -amp - 0.1), vec2(L, amp + 0.1), tLo, tHi)) return 0;
   if (tHi <= 0.0) return 0;
   tLo = max(0.0, tLo);
   float span = tHi - tLo;
   if (span <= 0.0) return 0;
-  float phaseStep = abs(du) > 1e-5 ? (PI * 0.42) / (omega * abs(du)) : span;
+  float phaseStep = abs(du) > 1e-5 ? (PI * 0.32) / (omega * abs(du)) : span;
   float dt = min(phaseStep, span / 8.0);
-  int steps = int(clamp(ceil(span / max(1e-3, dt)), 8.0, 128.0));
+  int steps = int(clamp(ceil(span / max(1e-3, dt)), 8.0, 256.0));
   int count = 0;
   float tPrev = tLo;
-  float gPrev = (v0 + dv * tLo) - amp * sin(omega * (u0 + du * tLo));
-  for (int i = 1; i <= 128; i++) {
+  float gPrev = (v0 + dv * tLo) - evalWaveEdge(u0 + du * tLo, L, amp, omega, td).x;
+  for (int i = 1; i <= 256; i++) {
     if (i > steps) break;
     float tCur = tLo + (span * float(i)) / float(steps);
-    float gCur = (v0 + dv * tCur) - amp * sin(omega * (u0 + du * tCur));
+    float gCur = (v0 + dv * tCur) - evalWaveEdge(u0 + du * tCur, L, amp, omega, td).x;
     if ((gPrev < 0.0 && gCur >= 0.0) || (gPrev >= 0.0 && gCur < 0.0)) {
       float lo = tPrev, hi = tCur, gLo = gPrev;
       for (int it = 0; it < 7; it++) {
         float mid = 0.5 * (lo + hi);
-        float gMid = (v0 + dv * mid) - amp * sin(omega * (u0 + du * mid));
+        float gMid = (v0 + dv * mid) - evalWaveEdge(u0 + du * mid, L, amp, omega, td).x;
         if ((gLo < 0.0 && gMid >= 0.0) || (gLo >= 0.0 && gMid < 0.0)) hi = mid;
         else { lo = mid; gLo = gMid; }
       }
@@ -308,10 +325,10 @@ int bezCrossings(vec2 pos, vec4 b0, vec4 b1, vec4 b4, vec4 b5) {
     return count;
   }
   float cycles = omega / TWO_PI;
-  int steps = int(clamp(ceil(cycles * 14.0), 24.0, 112.0));
+  int steps = int(clamp(ceil(cycles * 20.0), 32.0, 192.0));
   float uPrev = 0.0;
   float fPrev = evalBezWavePt(p0, p1, p2, p3, 0.0, windSign, amp, omega).y - pyT;
-  for (int i = 1; i <= 112; i++) {
+  for (int i = 1; i <= 192; i++) {
     if (i > steps) break;
     float uCur = float(i) / float(steps);
     float fCur = evalBezWavePt(p0, p1, p2, p3, uCur, windSign, amp, omega).y - pyT;
@@ -331,28 +348,49 @@ int bezCrossings(vec2 pos, vec4 b0, vec4 b1, vec4 b4, vec4 b5) {
   return count;
 }
 
-void lensFaceXSlope(vec4 d1, vec4 d2, vec4 d6, bool isFront, float y, out float fx, out float dxdy) {
+void lensBaseFaceXSlope(vec4 d1, vec4 d2, bool isFront, float y, out float fx, out float dxdy) {
   int flags = int(d2.x + 0.5);
   bool isFlat = (flags & 1) != 0;
   bool isConvex = (flags & 2) != 0;
   bool isPlano = (flags & 4) != 0;
-  float a = d1.x, R = d1.y;
-  float amp = d6.x, omega = d6.y;
-  float wSign = isFront ? -1.0 : 1.0;
-  float wOff = amp > 0.0 ? wSign * amp * sin(omega * (y + a)) : 0.0;
-  float wSlope = amp > 0.0 ? wSign * amp * omega * cos(omega * (y + a)) : 0.0;
+  float R = d1.y;
   bool faceFlat = isFlat || (isPlano && !isFront);
   if (faceFlat) {
-    float bx = isFlat ? (isFront ? d2.y : d2.z) : (isConvex ? 0.0 : d2.z);
-    fx = bx + wOff;
-    dxdy = wSlope;
+    fx = isFlat ? (isFront ? d2.y : d2.z) : (isConvex ? 0.0 : d2.z);
+    dxdy = 0.0;
     return;
   }
   float scx = isFront ? d1.z : d1.w;
   float s = sqrt(max(1e-5, R * R - y * y));
   float sgn = isFront ? (isConvex ? -1.0 : 1.0) : (isConvex ? 1.0 : -1.0);
-  fx = scx + sgn * s + wOff;
-  dxdy = (-sgn * y) / s + wSlope;
+  fx = scx + sgn * s;
+  dxdy = (-sgn * y) / s;
+}
+
+void lensFaceXSlope(vec4 d1, vec4 d2, vec4 d6, bool isFront, float y, out float fx, out float dxdy) {
+  float bx, bsl;
+  lensBaseFaceXSlope(d1, d2, isFront, y, bx, bsl);
+  float amp = d6.x, omega = d6.y;
+  if (amp <= 0.0) {
+    fx = bx;
+    dxdy = bsl;
+    return;
+  }
+  float ox, osl;
+  lensBaseFaceXSlope(d1, d2, !isFront, y, ox, osl);
+  float thick = isFront ? (ox - bx) : (bx - ox);
+  float dThick = isFront ? (osl - bsl) : (bsl - osl);
+  float thresh = max(1e-4, amp * 2.5);
+  float s = clamp(thick / thresh, 0.0, 1.0);
+  float env = s * s * (3.0 - 2.0 * s);
+  float dEnv = (s > 0.0 && s < 1.0) ? ((6.0 * s * (1.0 - s) * dThick) / thresh) : 0.0;
+  float a = d1.x;
+  float ph = omega * (y + a);
+  float sn = sin(ph);
+  float cs = cos(ph);
+  float wSign = isFront ? -1.0 : 1.0;
+  fx = bx + wSign * amp * env * sn;
+  dxdy = bsl + wSign * amp * (dEnv * sn + env * omega * cs);
 }
 
 bool pointInLens(vec2 p, int li) {
@@ -603,19 +641,21 @@ void main() {
     if (i >= uSegCount) break;
     int base = uSegOff + i * 6;
     vec4 s0 = fetchTex(base);     // x0, y0, x1, y1
-    vec4 s1 = fetchTex(base + 1); // xn, yn, ior, flags(1=bound,2=grating,4=sensor,8=prism,16=smoothN)
-    vec4 s5 = fetchTex(base + 5); // waveAmp, waveOmega, segLen, 0
-    if (s5.x > 0.0) {
+    vec4 s1 = fetchTex(base + 1); // xn, yn, ior, flags(1=bound,2=grating,4=sensor,8=prism,16=smoothN,32=wave)
+    int segFlag = int(floor(s1.w + 0.5));
+    if ((segFlag & 32) != 0) {
+      vec4 s5 = fetchTex(base + 5); // waveAmp, waveOmega, segLen, waveTaper
       float L = s5.z;
       if (L < 1e-5) continue;
-      vec2 tVec = (s0.zw - s0.xy) / L;
+      float invL = 1.0 / L;
+      vec2 tVec = (s0.zw - s0.xy) * invL;
       vec2 nVec = s1.xy;
       vec2 oc = pos - s0.xy;
       float u0 = dot(oc, tVec);
       float v0 = dot(oc, nVec);
       float du = dot(dir, tVec);
       float dv = dot(dir, nVec);
-      float amp = s5.x, omega = s5.y;
+      float amp = s5.x, omega = s5.y, td = s5.w;
       float tLo, tHi;
       if (!clipRayAABB(vec2(u0, v0), vec2(du, dv), vec2(0.0, -amp - 0.1), vec2(L, amp + 0.1), tLo, tHi)) continue;
       float minT = (i == lastHit) ? 0.02 : 1e-3;
@@ -623,27 +663,27 @@ void main() {
       tHi = min(bestT, tHi);
       if (tLo >= tHi) continue;
       float span = tHi - tLo;
-      float phaseStep = abs(du) > 1e-5 ? (PI * 0.42) / (omega * abs(du)) : span;
+      float phaseStep = abs(du) > 1e-5 ? (PI * 0.32) / (omega * abs(du)) : span;
       float dt = min(phaseStep, span / 8.0);
-      int steps = int(clamp(ceil(span / max(1e-3, dt)), 8.0, 128.0));
+      int steps = int(clamp(ceil(span / max(1e-3, dt)), 8.0, 256.0));
       float tPrev = tLo;
-      float gPrev = (v0 + dv * tLo) - amp * sin(omega * (u0 + du * tLo));
-      for (int k = 1; k <= 128; k++) {
+      float gPrev = (v0 + dv * tLo) - evalWaveEdge(u0 + du * tLo, L, amp, omega, td).x;
+      for (int k = 1; k <= 256; k++) {
         if (k > steps) break;
         float tCur = tLo + (span * float(k)) / float(steps);
-        float gCur = (v0 + dv * tCur) - amp * sin(omega * (u0 + du * tCur));
+        float gCur = (v0 + dv * tCur) - evalWaveEdge(u0 + du * tCur, L, amp, omega, td).x;
         if ((gPrev <= 0.0 && gCur >= 0.0) || (gPrev >= 0.0 && gCur <= 0.0)) {
           float lo = tPrev, hi = tCur, gLo = gPrev;
           for (int it = 0; it < 8; it++) {
             float mid = 0.5 * (lo + hi);
-            float gMid = (v0 + dv * mid) - amp * sin(omega * (u0 + du * mid));
+            float gMid = (v0 + dv * mid) - evalWaveEdge(u0 + du * mid, L, amp, omega, td).x;
             if ((gLo <= 0.0 && gMid >= 0.0) || (gLo >= 0.0 && gMid <= 0.0)) hi = mid;
             else { lo = mid; gLo = gMid; }
           }
           float tHit = 0.5 * (lo + hi);
           float uh = u0 + du * tHit;
           if (tHit > minT && tHit < bestT && uh >= -1e-3 && uh <= L + 1e-3) {
-            float slope = amp * omega * cos(omega * uh);
+            float slope = evalWaveEdge(clamp(uh, 0.0, L), L, amp, omega, td).y;
             float inv = inversesqrt(slope * slope + 1.0);
             bestT = tHit;
             bestU = clamp(uh / L, 0.0, 1.0);
@@ -718,10 +758,10 @@ void main() {
       }
     } else {
       float cycles = omega / TWO_PI;
-      int steps = int(clamp(ceil(cycles * 14.0), 24.0, 128.0));
+      int steps = int(clamp(ceil(cycles * 20.0), 32.0, 192.0));
       float uPrev = 0.0;
       float fPrev = dot(evalBezWavePt(p0, p1, p2, p3, 0.0, windSign, amp, omega) - pos, nP);
-      for (int k = 1; k <= 128; k++) {
+      for (int k = 1; k <= 192; k++) {
         if (k > steps) break;
         float uCur = float(k) / float(steps);
         float fCur = dot(evalBezWavePt(p0, p1, p2, p3, uCur, windSign, amp, omega) - pos, nP);
@@ -785,12 +825,12 @@ void main() {
       tHi = min(bestT, tHi);
       if (tLo >= tHi) continue;
       float span = tHi - tLo;
-      float phaseStep = abs(du) > 1e-5 ? (PI * 0.42) / (omega * abs(du)) : span;
+      float phaseStep = abs(du) > 1e-5 ? (PI * 0.32) / (omega * abs(du)) : span;
       float dt = min(phaseStep, span / 12.0);
-      int steps = int(clamp(ceil(span / max(1e-3, dt)), 12.0, 128.0));
+      int steps = int(clamp(ceil(span / max(1e-3, dt)), 12.0, 256.0));
       float tPrev = tLo;
       float gPrev = (v0 + dv * tLo) - (sag - k * (u0 + du * tLo) * (u0 + du * tLo) + amp * sin(omega * (u0 + du * tLo + a)));
-      for (int s = 1; s <= 128; s++) {
+      for (int s = 1; s <= 256; s++) {
         if (s > steps) break;
         float tCur = tLo + (span * float(s)) / float(steps);
         float uCur = u0 + du * tCur;
@@ -879,7 +919,7 @@ void main() {
       float tOut0 = -b - sqOut, tOut1 = -b + sqOut;
       if (tOut1 < minT || tOut0 > bestT) continue;
       float dIn = b * b - (dot(oc, oc) - rMin * rMin);
-      float arcStep = (PI * 0.35 * rMin) / max(1.0, cycles);
+      float arcStep = (PI * 0.28 * rMin) / max(1.0, cycles);
       bool hitC = false;
       for (int segI = 0; segI < 2; segI++) {
         float loI = 0.0, hiI = -1.0;
@@ -893,11 +933,11 @@ void main() {
         }
         if (loI >= hiI || hitC) continue;
         float span = hiI - loI;
-        int steps = int(clamp(ceil(span / max(0.5, arcStep)), 10.0, 96.0));
+        int steps = int(clamp(ceil(span / max(0.5, arcStep)), 12.0, 192.0));
         float tPrev = loI;
         vec2 pPrev = oc + dir * loI;
         float fPrev = length(pPrev) - (r0 + amp * sin(cycles * atan(pPrev.y, pPrev.x)));
-        for (int s = 1; s <= 96; s++) {
+        for (int s = 1; s <= 192; s++) {
           if (s > steps) break;
           float tCur = loI + (span * float(s)) / float(steps);
           vec2 pCur = oc + dir * tCur;
@@ -984,16 +1024,16 @@ void main() {
       tHi = min(bestT, tHi);
       if (tLo < tHi) {
         float span = tHi - tLo;
-        float phaseStep = abs(ld.y) > 1e-5 ? (PI * 0.42) / (omega * abs(ld.y)) : span;
+        float phaseStep = abs(ld.y) > 1e-5 ? (PI * 0.32) / (omega * abs(ld.y)) : span;
         float dt = min(phaseStep, span / 10.0);
-        int steps = int(clamp(ceil(span / max(1e-3, dt)), 10.0, 128.0));
+        int steps = int(clamp(ceil(span / max(1e-3, dt)), 10.0, 256.0));
         for (int sf = 0; sf < 2; sf++) {
           bool isFront = (sf == 0);
           float tPrev = tLo;
           float fx0, sl0;
           lensFaceXSlope(d1, d2, d6, isFront, clamp(lo.y + ld.y * tLo, -a, a), fx0, sl0);
           float fPrev = (lo.x + ld.x * tLo) - fx0;
-          for (int s = 1; s <= 128; s++) {
+          for (int s = 1; s <= 256; s++) {
             if (s > steps) break;
             float tCur = tLo + (span * float(s)) / float(steps);
             float fxc, slc;
@@ -1325,9 +1365,9 @@ layout(location = 0) in vec4 aSegA; // p0.xy, p1.xy
 layout(location = 1) in vec4 aSegC; // rgb.xyz, valid
 layout(location = 2) in vec4 aSegE; // optical depth ext.xyz * bestT
 
-uniform vec2 uCam;
+uniform vec2 uWorldCenter;
 uniform float uZoom;
-uniform float uRot;
+uniform vec2 uRotCS;
 uniform vec2 uRes;
 uniform float uEnergyScale;
 
@@ -1335,9 +1375,9 @@ flat out vec3 vCol0;
 flat out vec3 vExtDist;
 out float vSegT;
 
-vec2 worldToScreenPos(vec2 wp, vec2 halfRes, vec2 worldCenter, float cs, float sn) {
-  vec2 d = (wp - worldCenter) * uZoom;
-  return halfRes + vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+vec2 worldToScreenPos(vec2 wp, vec2 halfRes) {
+  vec2 d = (wp - uWorldCenter) * uZoom;
+  return halfRes + vec2(d.x * uRotCS.x - d.y * uRotCS.y, d.x * uRotCS.y + d.y * uRotCS.x);
 }
 
 void main() {
@@ -1349,11 +1389,8 @@ void main() {
     return;
   }
   vec2 halfRes = uRes * 0.5;
-  vec2 worldCenter = uCam + halfRes / uZoom;
-  float cs = cos(uRot);
-  float sn = sin(uRot);
-  vec2 p0s = worldToScreenPos(aSegA.xy, halfRes, worldCenter, cs, sn);
-  vec2 p1s = worldToScreenPos(aSegA.zw, halfRes, worldCenter, cs, sn);
+  vec2 p0s = worldToScreenPos(aSegA.xy, halfRes);
+  vec2 p1s = worldToScreenPos(aSegA.zw, halfRes);
   vec2 sp = (gl_VertexID == 0) ? p0s : p1s;
   vec2 ndc = (sp / uRes) * 2.0 - 1.0;
   ndc.y = -ndc.y;
@@ -1382,7 +1419,10 @@ flat in vec3 vExtDist;
 in float vSegT;
 out vec4 outCol;
 void main() {
-  vec3 c = vCol0 * exp(-max(vExtDist, vec3(0.0)) * clamp(vSegT, 0.0, 1.0));
+  // Fast bypass avoids 3 transcendental exp() ops per pixel for clear glass / air rays
+  vec3 c = (vExtDist.x + vExtDist.y + vExtDist.z > 0.0)
+    ? vCol0 * exp(-max(vExtDist, vec3(0.0)) * clamp(vSegT, 0.0, 1.0))
+    : vCol0;
   outCol = vec4(
     (c.r == c.r) ? clamp(c.r, 0.0, 60000.0) : 0.0,
     (c.g == c.g) ? clamp(c.g, 0.0, 60000.0) : 0.0,
@@ -1417,18 +1457,18 @@ vec3 sampleHdr(vec2 uv) {
   vec3 sharp = texelFetch(uAccum, p, 0).rgb;
   if (uBlend <= 0.005) return sharp * uScale;
   if (uKernelScale <= 1.01) {
-    // 5x5 binomial Gaussian (sigma = 1.0 px) blended smoothly against sharp HDR
-    const float w[5] = float[5](1.0, 4.0, 6.0, 4.0, 1.0);
+    // 3x3 binomial pre-blur (9 taps instead of 25; feeds half-res separable Gaussian blur)
+    const float w[3] = float[3](1.0, 2.0, 1.0);
     vec3 sum = vec3(0.0);
-    for (int dy = -2; dy <= 2; dy++) {
-      float wy = w[dy + 2];
+    for (int dy = -1; dy <= 1; dy++) {
+      float wy = w[dy + 1];
       int yy = clamp(p.y + dy, 0, maxP.y);
-      for (int dx = -2; dx <= 2; dx++) {
+      for (int dx = -1; dx <= 1; dx++) {
         int xx = clamp(p.x + dx, 0, maxP.x);
-        sum += texelFetch(uAccum, ivec2(xx, yy), 0).rgb * (wy * w[dx + 2]);
+        sum += texelFetch(uAccum, ivec2(xx, yy), 0).rgb * (wy * w[dx + 1]);
       }
     }
-    return mix(sharp, sum * (1.0 / 256.0), clamp(uBlend, 0.0, 1.0)) * uScale;
+    return mix(sharp, sum * (1.0 / 16.0), clamp(uBlend, 0.0, 1.0)) * uScale;
   }
   // Supersampled export: continuous Gaussian scaled to match live sigma=1.0px footprint
   float sigma = uKernelScale;
@@ -1506,6 +1546,7 @@ uniform int uToneMap; // 0=linear, 1=reinhard, 2=aces
 uniform float uBlend;
 uniform float uKernelScale;
 uniform int uFlipY;
+uniform int uInvert;
 uniform vec2 uTexSize;
 in vec2 vUv;
 out vec4 outCol;
@@ -1516,18 +1557,31 @@ vec3 sampleHdr(vec2 uv) {
   vec3 sharp = texelFetch(uAccum, p, 0).rgb;
   if (uBlend <= 0.005) return sharp * uScale;
   if (uKernelScale <= 1.01) {
-    // 5x5 binomial Gaussian (sigma = 1.0 px) blended smoothly against sharp HDR
-    const float w[5] = float[5](1.0, 4.0, 6.0, 4.0, 1.0);
-    vec3 sum = vec3(0.0);
-    for (int dy = -2; dy <= 2; dy++) {
-      float wy = w[dy + 2];
-      int yy = clamp(p.y + dy, 0, maxP.y);
-      for (int dx = -2; dx <= 2; dx++) {
-        int xx = clamp(p.x + dx, 0, maxP.x);
-        sum += texelFetch(uAccum, ivec2(xx, yy), 0).rgb * (wy * w[dx + 2]);
-      }
-    }
-    return mix(sharp, sum * (1.0 / 256.0), clamp(uBlend, 0.0, 1.0)) * uScale;
+    // 13-tap isotropic Gaussian (98.4% of 5x5 binomial mass; ~1.92x fewer fetches)
+    int xm1 = max(0, p.x - 1), xp1 = min(maxP.x, p.x + 1);
+    int xm2 = max(0, p.x - 2), xp2 = min(maxP.x, p.x + 2);
+    int ym1 = max(0, p.y - 1), yp1 = min(maxP.y, p.y + 1);
+    int ym2 = max(0, p.y - 2), yp2 = min(maxP.y, p.y + 2);
+    vec3 sum = sharp * 36.0;
+    sum += (
+      texelFetch(uAccum, ivec2(xm1, p.y), 0).rgb +
+      texelFetch(uAccum, ivec2(xp1, p.y), 0).rgb +
+      texelFetch(uAccum, ivec2(p.x, ym1), 0).rgb +
+      texelFetch(uAccum, ivec2(p.x, yp1), 0).rgb
+    ) * 24.0;
+    sum += (
+      texelFetch(uAccum, ivec2(xm1, ym1), 0).rgb +
+      texelFetch(uAccum, ivec2(xp1, ym1), 0).rgb +
+      texelFetch(uAccum, ivec2(xm1, yp1), 0).rgb +
+      texelFetch(uAccum, ivec2(xp1, yp1), 0).rgb
+    ) * 16.0;
+    sum += (
+      texelFetch(uAccum, ivec2(xm2, p.y), 0).rgb +
+      texelFetch(uAccum, ivec2(xp2, p.y), 0).rgb +
+      texelFetch(uAccum, ivec2(p.x, ym2), 0).rgb +
+      texelFetch(uAccum, ivec2(p.x, yp2), 0).rgb
+    ) * 6.0;
+    return mix(sharp, sum * (1.0 / 220.0), clamp(uBlend, 0.0, 1.0)) * uScale;
   }
   // Supersampled export: continuous Gaussian scaled to match live sigma=1.0px footprint
   float sigma = uKernelScale;
@@ -1577,6 +1631,9 @@ void main() {
   c = toneMap(c);
   if (abs(uInvGamma - 1.0) > 0.02) {
     c = pow(max(c, vec3(0.0)), vec3(uInvGamma));
+  }
+  if (uInvert != 0) {
+    c = vec3(1.0) - c;
   }
   outCol = vec4(c, 1.0);
 }
@@ -1720,6 +1777,7 @@ export class PhotonGPURenderer {
         blend: gl.getUniformLocation(this.compProg, 'uBlend'),
         kernelScale: gl.getUniformLocation(this.compProg, 'uKernelScale'),
         flipY: gl.getUniformLocation(this.compProg, 'uFlipY'),
+        invert: gl.getUniformLocation(this.compProg, 'uInvert'),
         texSize: gl.getUniformLocation(this.compProg, 'uTexSize'),
       };
 
@@ -1731,6 +1789,7 @@ export class PhotonGPURenderer {
       this.bloomTexB = gl.createTexture();
       this.bloomFboB = gl.createFramebuffer();
       this.dataTex = gl.createTexture();
+      this._lastDataTexH = 0;
       this.dataTexW = 256;
 
       if (this.canRenderHDR) {
@@ -1772,9 +1831,9 @@ export class PhotonGPURenderer {
             texW: gl.getUniformLocation(this.traceProg, 'uTexW'),
           };
           this.uLine = {
-            cam: gl.getUniformLocation(this.lineProg, 'uCam'),
+            worldCenter: gl.getUniformLocation(this.lineProg, 'uWorldCenter'),
             zoom: gl.getUniformLocation(this.lineProg, 'uZoom'),
-            rot: gl.getUniformLocation(this.lineProg, 'uRot'),
+            rotCS: gl.getUniformLocation(this.lineProg, 'uRotCS'),
             res: gl.getUniformLocation(this.lineProg, 'uRes'),
             energyScale: gl.getUniformLocation(this.lineProg, 'uEnergyScale'),
           };
@@ -1978,7 +2037,13 @@ export class PhotonGPURenderer {
     };
 
     const texH = Math.min(maxTex, Math.ceil(totalTexels / texW));
-    const data = new Float32Array(texW * texH * 4);
+    const needed = texW * texH * 4;
+    if (!this._sceneTexScratch || this._sceneTexScratch.length !== needed) {
+      this._sceneTexScratch = new Float32Array(needed);
+    } else {
+      this._sceneTexScratch.fill(0);
+    }
+    const data = this._sceneTexScratch;
     const fval = (v, fb = 0) => (Number.isFinite(v) ? v : fb);
     const put = (idx, a, b, c, d) => {
       if (idx < 0 || idx >= texW * texH) return;
@@ -1994,14 +2059,15 @@ export class PhotonGPURenderer {
         (s.grating ? 2 : 0) |
         (s.sensor ? 4 : 0) |
         (s.bodyType === 'prism' ? 8 : 0) |
-        (s.smoothN ? 16 : 0);
+        (s.smoothN ? 16 : 0) |
+        ((s.waveAmp ?? 0) > 0 ? 32 : 0);
       const base = segOff + i * 6;
       put(base, s.x0, s.y0, s.x1, s.y1);
       put(base + 1, s.xn, s.yn, s.ior ?? 1.5, flags);
       put(base + 2, s.d1 ?? 0, s.r2 ?? 0, s.t3 ?? 0, s.gratingLines ?? 600);
       put(base + 3, s.cr ?? 1, s.cg ?? 1, s.cb ?? 1, s.bodyType === 'prism' ? (s.bodyId ?? 0) : -1);
       put(base + 4, s.nx0 ?? s.xn, s.ny0 ?? s.yn, s.nx1 ?? s.xn, s.ny1 ?? s.yn);
-      put(base + 5, s.waveAmp ?? 0, s.waveOmega ?? 0, s.segLen ?? 0, 0);
+      put(base + 5, s.waveAmp ?? 0, s.waveOmega ?? 0, s.segLen ?? 0, s.waveTaper ?? 0);
     }
 
     for (let i = 0; i < lensLen; i++) {
@@ -2079,11 +2145,16 @@ export class PhotonGPURenderer {
     }
 
     gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, texW, texH, 0, gl.RGBA, gl.FLOAT, data);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (this._lastDataTexH === texH) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, texW, texH, gl.RGBA, gl.FLOAT, data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, texW, texH, 0, gl.RGBA, gl.FLOAT, data);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      this._lastDataTexH = texH;
+    }
 
     this.sceneMeta = {
       segOff, segCount: safeSegLen,
@@ -2098,6 +2169,7 @@ export class PhotonGPURenderer {
       dispersionStrength: clamp(scene.dispersionStrength ?? 0.65, 0, 2),
       bgIor: clamp(scene.bgIor ?? 1.0, 1.0, 2.5),
       bgDispersion: clamp(scene.bgDispersion ?? 0.0, 0.0, 2.0),
+      maxBounces: clamp(Math.round(scene.maxBounces ?? DEFAULT_MAX_BOUNCES), 8, 128),
       totalWeight,
     };
   }
@@ -2141,40 +2213,52 @@ export class PhotonGPURenderer {
     gl.viewport(0, 0, this.width, this.height);
     gl.blendFunc(gl.ONE, gl.ONE);
 
-    for (let bounce = 0; bounce < MAX_BOUNCES; bounce++) {
+    // Set invariant traceProg and lineProg uniforms once per batch instead of per bounce
+    gl.useProgram(this.traceProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
+    gl.uniform1i(this.uTrace.data, 0);
+    gl.uniform1i(this.uTrace.segOff, m.segOff);
+    gl.uniform1i(this.uTrace.segCount, m.segCount);
+    gl.uniform1i(this.uTrace.lensOff, m.lensOff);
+    gl.uniform1i(this.uTrace.lensCount, m.lensCount);
+    gl.uniform1i(this.uTrace.circOff, m.circOff);
+    gl.uniform1i(this.uTrace.circCount, m.circCount);
+    gl.uniform1i(this.uTrace.paraOff, m.paraOff);
+    gl.uniform1i(this.uTrace.paraCount, m.paraCount);
+    gl.uniform1i(this.uTrace.bezOff, m.bezOff);
+    gl.uniform1i(this.uTrace.bezCount, m.bezCount);
+    gl.uniform1i(this.uTrace.lightOff, m.lightOff);
+    gl.uniform1i(this.uTrace.lightCount, m.lightCount);
+    gl.uniform1i(this.uTrace.prismOff, m.prismOff);
+    gl.uniform1i(this.uTrace.prismCount, m.prismCount);
+    gl.uniform1f(this.uTrace.totalWeight, m.totalWeight);
+    gl.uniform1i(this.uTrace.frameSeed, this.frameSeed);
+    gl.uniform1i(this.uTrace.colorSplit, m.colorSplit);
+    gl.uniform1i(this.uTrace.useFresnel, m.useFresnel);
+    gl.uniform1f(this.uTrace.dispersionStrength, m.colorSplit ? m.dispersionStrength : 0.0);
+    gl.uniform1f(this.uTrace.bgIor, m.bgIor);
+    gl.uniform1f(this.uTrace.bgDispersion, m.colorSplit ? m.bgDispersion : 0.0);
+    gl.uniform3f(this.uTrace.specNorm, SPECTRUM_NORM[0], SPECTRUM_NORM[1], SPECTRUM_NORM[2]);
+    gl.uniform1i(this.uTrace.texW, this.dataTexW);
+
+    gl.useProgram(this.lineProg);
+    const zLine = cam.zoom;
+    const rotRad = cam.rot || 0;
+    gl.uniform2f(this.uLine.worldCenter, cam.x + (this.width * 0.5) / zLine, cam.y + (this.height * 0.5) / zLine);
+    gl.uniform1f(this.uLine.zoom, zLine);
+    gl.uniform2f(this.uLine.rotCS, Math.cos(rotRad), Math.sin(rotRad));
+    gl.uniform2f(this.uLine.res, this.width, this.height);
+    gl.uniform1f(this.uLine.energyScale, this.energyScale);
+
+    const maxBounces = clamp(Math.round(m.maxBounces ?? DEFAULT_MAX_BOUNCES), 8, 128);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.tf);
+    for (let bounce = 0; bounce < maxBounces; bounce++) {
       // 1. Transform Feedback bounce step (parallel GPU ray tracing, single interleaved buffer)
       gl.useProgram(this.traceProg);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
-      gl.uniform1i(this.uTrace.data, 0);
-      gl.uniform1i(this.uTrace.segOff, m.segOff);
-      gl.uniform1i(this.uTrace.segCount, m.segCount);
-      gl.uniform1i(this.uTrace.lensOff, m.lensOff);
-      gl.uniform1i(this.uTrace.lensCount, m.lensCount);
-      gl.uniform1i(this.uTrace.circOff, m.circOff);
-      gl.uniform1i(this.uTrace.circCount, m.circCount);
-      gl.uniform1i(this.uTrace.paraOff, m.paraOff);
-      gl.uniform1i(this.uTrace.paraCount, m.paraCount);
-      gl.uniform1i(this.uTrace.bezOff, m.bezOff);
-      gl.uniform1i(this.uTrace.bezCount, m.bezCount);
-      gl.uniform1i(this.uTrace.lightOff, m.lightOff);
-      gl.uniform1i(this.uTrace.lightCount, m.lightCount);
-      gl.uniform1i(this.uTrace.prismOff, m.prismOff);
-      gl.uniform1i(this.uTrace.prismCount, m.prismCount);
-      gl.uniform1f(this.uTrace.totalWeight, m.totalWeight);
       gl.uniform1i(this.uTrace.bounce, bounce);
-      gl.uniform1i(this.uTrace.frameSeed, this.frameSeed);
-      gl.uniform1i(this.uTrace.colorSplit, m.colorSplit);
-      gl.uniform1i(this.uTrace.useFresnel, m.useFresnel);
-      gl.uniform1f(this.uTrace.dispersionStrength, m.colorSplit ? m.dispersionStrength : 0.0);
-      gl.uniform1f(this.uTrace.bgIor, m.bgIor);
-      gl.uniform1f(this.uTrace.bgDispersion, m.colorSplit ? m.bgDispersion : 0.0);
-      gl.uniform3f(this.uTrace.specNorm, SPECTRUM_NORM[0], SPECTRUM_NORM[1], SPECTRUM_NORM[2]);
-      gl.uniform1i(this.uTrace.texW, this.dataTexW);
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, null);
       gl.bindVertexArray(inVao);
-      gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.tf);
       gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, outBuf);
 
       gl.enable(gl.RASTERIZER_DISCARD);
@@ -2184,17 +2268,11 @@ export class PhotonGPURenderer {
       gl.disable(gl.RASTERIZER_DISCARD);
 
       gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
-      gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
       gl.bindVertexArray(null);
 
       // 2. Additive hardware line rasterization directly from interleaved TF output buffer
       gl.enable(gl.BLEND);
       gl.useProgram(this.lineProg);
-      gl.uniform2f(this.uLine.cam, cam.x, cam.y);
-      gl.uniform1f(this.uLine.zoom, cam.zoom);
-      gl.uniform1f(this.uLine.rot, cam.rot || 0);
-      gl.uniform2f(this.uLine.res, this.width, this.height);
-      gl.uniform1f(this.uLine.energyScale, this.energyScale);
 
       gl.bindVertexArray(outLineVao);
       gl.drawArraysInstanced(gl.LINES, 0, 2, numRays);
@@ -2207,6 +2285,7 @@ export class PhotonGPURenderer {
       const tl = outLineVao; outLineVao = nextOutLineVao; nextOutLineVao = tl;
     }
 
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     if (!this.checkedFirstDraw) {
@@ -2243,13 +2322,28 @@ export class PhotonGPURenderer {
   }
 
   // Fallback CPU 2D Canvas present (already tone-mapped RGBA bytes)
-  presentRGBA(buffer) {
+  presentRGBA(buffer, invert = false) {
     if (this.mode !== 'cpu-2d' || !this.ctx2d || !this.imageData) return;
-    const pixels = new Uint8ClampedArray(buffer);
-    if (pixels.length === this.imageData.data.length) {
-      this.imageData.data.set(pixels);
-      this.ctx2d.putImageData(this.imageData, 0, 0);
+    if (buffer) {
+      const pixels = new Uint8ClampedArray(buffer);
+      if (pixels.length === this.imageData.data.length) {
+        this._lastCpuPixels = pixels;
+      }
     }
+    const src = this._lastCpuPixels;
+    if (!src || src.length !== this.imageData.data.length) return;
+    const dst = this.imageData.data;
+    if (invert) {
+      for (let i = 0; i < src.length; i += 4) {
+        dst[i] = 255 - src[i];
+        dst[i + 1] = 255 - src[i + 1];
+        dst[i + 2] = 255 - src[i + 2];
+        dst[i + 3] = src[i + 3];
+      }
+    } else {
+      dst.set(src);
+    }
+    this.ctx2d.putImageData(this.imageData, 0, 0);
   }
 
   getPostParams(scene, zoom, raysTraced, scaleRatio = 1) {
@@ -2264,7 +2358,8 @@ export class PhotonGPURenderer {
     const blend = colorSplit ? clamp(scene.spectrumBlend ?? 0.5, 0, 1) : 0;
     const toneMap = scene.toneMap === 'aces' ? 2 : scene.toneMap === 'reinhard' ? 1 : 0;
     const invGamma = 1 / clamp(scene.gamma ?? 2.2, 0.8, 3.2);
-    return { scale, bloom, blend, toneMap, invGamma, kernelScale: scaleRatio };
+    const invert = scene.invertColors ? 1 : 0;
+    return { scale, bloom, blend, toneMap, invGamma, invert, kernelScale: scaleRatio };
   }
 
   runPostPass({ accumTex, texW, texH, bw, bh, bloomTexA, bloomFboA, bloomTexB, bloomFboB, outFbo, params, flipY, raysTraced }) {
@@ -2315,6 +2410,7 @@ export class PhotonGPURenderer {
     gl.uniform1f(this.uComp.blend, params.blend);
     gl.uniform1f(this.uComp.kernelScale, params.kernelScale);
     gl.uniform1i(this.uComp.flipY, flipY);
+    gl.uniform1i(this.uComp.invert, params.invert ? 1 : 0);
     gl.uniform2f(this.uComp.texSize, texW, texH);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);

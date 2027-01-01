@@ -63,7 +63,10 @@
       <div class="tb-divider" aria-hidden="true"></div>
 
       <!-- Right Actions -->
-      <div class="tb-group tb-actions" role="group" aria-label="Help">
+      <div class="tb-group tb-actions" role="group" aria-label="View and help">
+        <button class="btn tb-icon" id="invertBtn" title="Invert colors (X)" aria-label="Invert colors" aria-pressed="false">
+          <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none"/></svg>
+        </button>
         <button class="btn" id="helpHudBtn" title="Keyboard shortcuts (H)">Help</button>
       </div>
     </header>
@@ -313,6 +316,7 @@
                       <option value="500000">500k</option>
                     </select>
                   </div>
+                  <div class="slider-box" id="maxBouncesSlider"><div class="fill"></div><span class="s-label">Max Bounces</span><span class="s-val"></span></div>
                 </div>
               </section>
 
@@ -355,7 +359,6 @@
                     <select id="themeSelect">
                       <option value="midnight">Midnight</option>
                       <option value="dark">Dark</option>
-                      <option value="light">Light</option>
                       <option value="sunset">Sunset</option>
                       <option value="ocean">Ocean</option>
                       <option value="forest">Forest</option>
@@ -497,7 +500,7 @@
             <kbd>Drag Panel Header</kbd><span>Float or re-dock panels</span>
             <kbd>Drag Panel Edge</kbd><span>Resize width or height</span>
             <kbd>Space</kbd><span>Pause / resume trace</span>
-            <kbd>I / C / Q</kbd><span>Rays · Color Split · Quality</span>
+            <kbd>I / C / Q / X</kbd><span>Rays · Color Split · Quality · Invert</span>
           </div>
         </div>
         <div class="help-group">

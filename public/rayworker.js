@@ -216,27 +216,28 @@ function traceScene(msg) {
   const normG = SPECTRUM_NORM[1] || 0.33;
   const normB = SPECTRUM_NORM[2] || 0.33;
 
-  // Beer-Lambert extinction coefficients for tinted volumetric glass bodies
+  // Beer-Lambert volumetric extinction coefficients for tinted volumetric glass bodies
   const INV_BEER_DIST = 1 / 72;
   for (const l of lenses) {
     l.extR = l.cr < 0.999 ? -Math.log(Math.max(0.02, l.cr)) * INV_BEER_DIST : 0;
     l.extG = l.cg < 0.999 ? -Math.log(Math.max(0.02, l.cg)) * INV_BEER_DIST : 0;
     l.extB = l.cb < 0.999 ? -Math.log(Math.max(0.02, l.cb)) * INV_BEER_DIST : 0;
+    l.hasExt = l.extR > 0 || l.extG > 0 || l.extB > 0;
   }
   for (const c of circles) {
     c.extR = c.cr < 0.999 ? -Math.log(Math.max(0.02, c.cr)) * INV_BEER_DIST : 0;
     c.extG = c.cg < 0.999 ? -Math.log(Math.max(0.02, c.cg)) * INV_BEER_DIST : 0;
     c.extB = c.cb < 0.999 ? -Math.log(Math.max(0.02, c.cb)) * INV_BEER_DIST : 0;
+    c.hasExt = c.extR > 0 || c.extG > 0 || c.extB > 0;
   }
   const prismExt = prisms.map((p) => {
     const cr = p.cr ?? p.color?.[0] ?? 1;
     const cg = p.cg ?? p.color?.[1] ?? 1;
     const cb = p.cb ?? p.color?.[2] ?? 1;
-    return [
-      cr < 0.999 ? -Math.log(Math.max(0.02, cr)) * INV_BEER_DIST : 0,
-      cg < 0.999 ? -Math.log(Math.max(0.02, cg)) * INV_BEER_DIST : 0,
-      cb < 0.999 ? -Math.log(Math.max(0.02, cb)) * INV_BEER_DIST : 0,
-    ];
+    const er = cr < 0.999 ? -Math.log(Math.max(0.02, cr)) * INV_BEER_DIST : 0;
+    const eg = cg < 0.999 ? -Math.log(Math.max(0.02, cg)) * INV_BEER_DIST : 0;
+    const eb = cb < 0.999 ? -Math.log(Math.max(0.02, cb)) * INV_BEER_DIST : 0;
+    return er > 0 || eg > 0 || eb > 0 ? [er, eg, eb] : null;
   });
 
   let totalWeight = 0;
@@ -352,7 +353,7 @@ function traceScene(msg) {
           ? prisms[initPrismId].ior + bOffset
           : bgN;
 
-        let bounces = 64;
+        let bounces = clamp(Math.round(scene.maxBounces ?? 64), 8, 128);
         while (bounces-- > 0) {
           let bestDist = 1e30;
           let bestType = 0; // 1 = seg, 2 = lens, 3 = circle, 4 = parabola, 5 = bezier
@@ -377,8 +378,8 @@ function traceScene(msg) {
               continue;
             }
             if (s === lastSeg) continue;
-            const sdx = s.x1 - s.x0;
-            const sdy = s.y1 - s.y0;
+            const sdx = s.sdx;
+            const sdy = s.sdy;
             const det = sdx * rdy - sdy * rdx;
             if (det > -1e-12 && det < 1e-12) continue;
             const cox = s.x0 - rx;
@@ -436,8 +437,8 @@ function traceScene(msg) {
             const dx = rdx * l.cos + rdy * l.sin;
             const dy = -rdx * l.sin + rdy * l.cos;
             const a = l.a;
-            const R = l.R;
-            const R2 = R * R;
+            const R2 = l.R2 !== undefined ? l.R2 : l.R * l.R;
+            const invR = l.invR !== undefined ? l.invR : (l.R > 0 ? 1 / l.R : 0);
 
             for (let sf = 0; sf < 2; sf++) {
               const isFront = sf === 0;
@@ -477,8 +478,8 @@ function traceScene(msg) {
                 } else {
                   if (l.convex ? px < l.rimX : px > l.rimX) continue;
                 }
-                let lnx = (px - scx) / R;
-                let lny = py / R;
+                let lnx = (px - scx) * invR;
+                let lny = py * invR;
                 if (!l.convex) { lnx = -lnx; lny = -lny; }
                 const wnx = lnx * l.cos - lny * l.sin;
                 const wny = lnx * l.sin + lny * l.cos;
@@ -529,6 +530,7 @@ function traceScene(msg) {
             const disc = bv * bv - cv;
             if (disc < 0) continue;
             const sd = sqrt(disc);
+            const invCR = c.invR !== undefined ? c.invR : (c.r > 0 ? 1 / c.r : 0);
             for (let rIdx = 0; rIdx < 2; rIdx++) {
               const t = rIdx === 0 ? -bv - sd : -bv + sd;
               if (t <= 1e-5 || t >= bestDist) continue;
@@ -537,8 +539,8 @@ function traceScene(msg) {
               bestDist = t;
               bestType = 3;
               bestObj = c;
-              bestNX = (hx - c.cx) / c.r;
-              bestNY = (hy - c.cy) / c.r;
+              bestNX = (hx - c.cx) * invCR;
+              bestNY = (hy - c.cy) * invCR;
             }
           }
 
@@ -613,13 +615,17 @@ function traceScene(msg) {
           // Beer-Lambert volumetric thickness absorption inside tinted glass bodies
           let extDR = 0, extDG = 0, extDB = 0;
           if (insideLens) {
-            extDR = insideLens.extR * bestDist;
-            extDG = insideLens.extG * bestDist;
-            extDB = insideLens.extB * bestDist;
+            if (insideLens.hasExt) {
+              extDR = insideLens.extR * bestDist;
+              extDG = insideLens.extG * bestDist;
+              extDB = insideLens.extB * bestDist;
+            }
           } else if (insideCircle) {
-            extDR = insideCircle.extR * bestDist;
-            extDG = insideCircle.extG * bestDist;
-            extDB = insideCircle.extB * bestDist;
+            if (insideCircle.hasExt) {
+              extDR = insideCircle.extR * bestDist;
+              extDG = insideCircle.extG * bestDist;
+              extDB = insideCircle.extB * bestDist;
+            }
           } else if (insidePrismId >= 0) {
             const ex = prismExt[insidePrismId];
             if (ex) {

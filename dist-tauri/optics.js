@@ -213,10 +213,42 @@ export function parabolicMirrorPoints(m, steps = 64) {
 
 const RIPPLE_MAX_WORLD_AMP = 18;
 const RIPPLE_TWO_PI_OVER_100 = (Math.PI * 2) / 100;
+const RIPPLE_SAMPLES_PER_CYCLE = 24;
 
 export function rippleWorldAmp(rippleAmp, maxScale = RIPPLE_MAX_WORLD_AMP) {
   const a = clamp(rippleAmp ?? 0, 0, 1);
   return a > 0.005 ? a * maxScale : 0;
+}
+
+// Smooth C1 corner envelope for polygonal edges (e.g. prisms) so tall ripples
+// taper cleanly to 0 at vertices and never crisscross across adjacent 60° corners.
+export function waveTaperDist(amp, len) {
+  return amp > 0 && len > 0 ? Math.min(len * 0.35, Math.max(amp * 2.6, 1)) : 0;
+}
+
+function evalWaveEdgeV(u, len, amp, omega, td) {
+  if (td <= 0) return amp * Math.sin(omega * u);
+  const dEnd = u < len - u ? u : len - u;
+  if (dEnd <= 0) return 0;
+  const sn = Math.sin(omega * u);
+  if (dEnd >= td) return amp * sn;
+  const s = dEnd / td;
+  return amp * (s * s * (3 - 2 * s)) * sn;
+}
+
+function evalWaveEdgeSlope(u, len, amp, omega, td) {
+  if (td <= 0) return amp * omega * Math.cos(omega * u);
+  const dEnd = u < len - u ? u : len - u;
+  if (dEnd <= 0) return 0;
+  if (dEnd >= td) return amp * omega * Math.cos(omega * u);
+  const ph = omega * u;
+  const sn = Math.sin(ph);
+  const cs = Math.cos(ph);
+  const s = dEnd / td;
+  const env = s * s * (3 - 2 * s);
+  const sgn = u < len - u ? 1 : -1;
+  const dEnv = (sgn * 6 * s * (1 - s)) / td;
+  return amp * (dEnv * sn + env * omega * cs);
 }
 
 function polySignedArea(pts) {
@@ -287,7 +319,7 @@ export function sampleWavyPolyline(basePts, {
   rippleAmp = 0,
   rippleFreq = 6,
   maxAmp = RIPPLE_MAX_WORLD_AMP,
-  maxSegs = 220,
+  maxSegs = 2400,
 } = {}) {
   const srcN = basePts ? basePts.length : 0;
   if (srcN < 2) return { poly: basePts || [], segments: [] };
@@ -295,7 +327,7 @@ export function sampleWavyPolyline(basePts, {
   if (amp <= 0.05) {
     return { poly: basePts, segments: buildSegmentsFromPoly(basePts, closed, false) };
   }
-  const freq = clamp(rippleFreq ?? 6, 0.5, 24);
+  const freq = clamp(rippleFreq ?? 6, 0.01, 25);
   const edgeCount = closed ? srcN : srcN - 1;
   const cum = [0];
   let totalLen = 0;
@@ -310,7 +342,7 @@ export function sampleWavyPolyline(basePts, {
   }
 
   const cycles = closed ? Math.max(1, Math.round((totalLen * freq) / 100)) : (totalLen * freq) / 100;
-  const desiredSegs = Math.ceil(cycles * 12);
+  const desiredSegs = Math.ceil(cycles * RIPPLE_SAMPLES_PER_CYCLE);
   const segCount = clamp(Math.max(desiredSegs, closed ? Math.max(srcN, 36) : 24), 16, Math.max(24, maxSegs));
   const ptCount = closed ? segCount : segCount + 1;
   const flipSign = closed && polySignedArea(basePts) > 0 ? -1 : 1;
@@ -374,17 +406,17 @@ export function sampleWavyPolyline(basePts, {
   return { poly, segments: buildSegmentsFromPoly(poly, closed, true) };
 }
 
-export function circlePerimeterPoints(c, steps = 96) {
+export function circlePerimeterPoints(c, steps = 96, maxSegs = 2400) {
   const r0 = Math.max(2, c.r ?? 40);
   const rAmp = clamp(c.rippleAmp ?? 0, 0, 1);
-  const rFreq = clamp(c.rippleFreq ?? 6, 0.5, 24);
-  const amp = Math.min(rippleWorldAmp(rAmp), r0 * 0.35);
-  const cycles = amp > 0.05 ? Math.max(1, Math.round((Math.PI * 2 * r0 * rFreq) / 100)) : 0;
-  const n = amp > 0.05 ? clamp(Math.max(steps, cycles * 12), 48, 220) : steps;
+  const rFreq = clamp(c.rippleFreq ?? 6, 0.01, 25);
+  const amp = rAmp > 0.005 ? Math.min(rippleWorldAmp(rAmp), r0 * 0.35) : 0;
+  const cycles = amp > 0 ? Math.max(1, Math.round((Math.PI * 2 * r0 * rFreq) / 100)) : 0;
+  const n = amp > 0 ? clamp(Math.max(steps, cycles * RIPPLE_SAMPLES_PER_CYCLE), 48, Math.max(48, maxSegs)) : steps;
   const pts = new Array(n);
   for (let i = 0; i < n; i++) {
     const th = (i / n) * Math.PI * 2;
-    const r = amp > 0.05 ? r0 + amp * Math.sin(th * cycles) : r0;
+    const r = amp > 0 ? r0 + amp * Math.sin(th * cycles) : r0;
     pts[i] = { x: c.cx + Math.cos(th) * r, y: c.cy + Math.sin(th) * r };
   }
   return pts;
@@ -545,23 +577,61 @@ export function evalBezierWavePt(b, u) {
   return { x: p.x + n.x * w, y: p.y + n.y * w };
 }
 
+// Zero-allocation scalar Bezier wave evaluator writing into module scalars _bwx/_bwy
+let _bwx = 0;
+let _bwy = 0;
+function evalBezWaveXY(b, u) {
+  const mu = 1 - u;
+  const mu2 = mu * mu;
+  const u2 = u * u;
+  const px = mu2 * mu * b.p0x + 3 * mu2 * u * b.p1x + 3 * mu * u2 * b.p2x + u2 * u * b.p3x;
+  const py = mu2 * mu * b.p0y + 3 * mu2 * u * b.p1y + 3 * mu * u2 * b.p2y + u2 * u * b.p3y;
+  const amp = b.waveAmp;
+  if (!amp || amp <= 0) {
+    _bwx = px;
+    _bwy = py;
+    return;
+  }
+  let dx = 3 * mu2 * (b.p1x - b.p0x) + 6 * mu * u * (b.p2x - b.p1x) + 3 * u2 * (b.p3x - b.p2x);
+  let dy = 3 * mu2 * (b.p1y - b.p0y) + 6 * mu * u * (b.p2y - b.p1y) + 3 * u2 * (b.p3y - b.p2y);
+  let len = Math.sqrt(dx * dx + dy * dy);
+  if (len < 1e-5) {
+    const u2p = u <= 0.5 ? Math.min(1, u + 0.02) : Math.max(0, u - 0.02);
+    const m2 = 1 - u2p;
+    dx = 3 * m2 * m2 * (b.p1x - b.p0x) + 6 * m2 * u2p * (b.p2x - b.p1x) + 3 * u2p * u2p * (b.p3x - b.p2x);
+    dy = 3 * m2 * m2 * (b.p1y - b.p0y) + 6 * m2 * u2p * (b.p2y - b.p1y) + 3 * u2p * u2p * (b.p3y - b.p2y);
+    len = Math.sqrt(dx * dx + dy * dy);
+  }
+  if (len < 1e-5) {
+    dx = b.p3x - b.p0x;
+    dy = b.p3y - b.p0y;
+    len = Math.sqrt(dx * dx + dy * dy) || 1;
+  }
+  const s = b.windSign ?? 1;
+  const ws = (amp * Math.sin(b.waveOmega * u) * s) / len;
+  _bwx = px - dy * ws;
+  _bwy = py + dx * ws;
+}
+
 function evalBezierWaveNormal(b, u) {
   if (!b.waveAmp || b.waveAmp <= 0) return evalBezierNormal(b, u);
   const eps = 1e-4;
-  const u0 = Math.max(0, u - eps);
-  const u1 = Math.min(1, u + eps);
-  const p0 = evalBezierWavePt(b, u0);
-  const p1 = evalBezierWavePt(b, u1);
-  const dx = p1.x - p0.x, dy = p1.y - p0.y;
-  const len = Math.hypot(dx, dy) || 1;
-  const s = b.windSign ?? 1;
-  return { x: (-dy / len) * s, y: (dx / len) * s };
+  evalBezWaveXY(b, u > eps ? u - eps : 0);
+  const x0 = _bwx, y0 = _bwy;
+  evalBezWaveXY(b, u < 1 - eps ? u + eps : 1);
+  const dx = _bwx - x0, dy = _bwy - y0;
+  const len = Math.sqrt(dx * dx + dy * dy) || 1;
+  const s = (b.windSign ?? 1) / len;
+  return { x: -dy * s, y: dx * s };
 }
 
+// Zero-allocation AABB slab clip writing into module scalars _clipT0/_clipT1
+let _clipT0 = 0;
+let _clipT1 = 0;
 function clipRayAABB(ox, oy, dx, dy, minX, minY, maxX, maxY) {
   let t0 = -1e30, t1 = 1e30;
-  if (Math.abs(dx) < 1e-12) {
-    if (ox < minX || ox > maxX) return null;
+  if (dx > -1e-12 && dx < 1e-12) {
+    if (ox < minX || ox > maxX) return false;
   } else {
     const inv = 1 / dx;
     let a = (minX - ox) * inv;
@@ -569,10 +639,10 @@ function clipRayAABB(ox, oy, dx, dy, minX, minY, maxX, maxY) {
     if (a > b) { const tmp = a; a = b; b = tmp; }
     if (a > t0) t0 = a;
     if (b < t1) t1 = b;
-    if (t0 > t1) return null;
+    if (t0 > t1) return false;
   }
-  if (Math.abs(dy) < 1e-12) {
-    if (oy < minY || oy > maxY) return null;
+  if (dy > -1e-12 && dy < 1e-12) {
+    if (oy < minY || oy > maxY) return false;
   } else {
     const inv = 1 / dy;
     let a = (minY - oy) * inv;
@@ -580,15 +650,16 @@ function clipRayAABB(ox, oy, dx, dy, minX, minY, maxX, maxY) {
     if (a > b) { const tmp = a; a = b; b = tmp; }
     if (a > t0) t0 = a;
     if (b < t1) t1 = b;
-    if (t0 > t1) return null;
+    if (t0 > t1) return false;
   }
-  return [t0, t1];
+  _clipT0 = t0;
+  _clipT1 = t1;
+  return true;
 }
 
 // Exact equation-driven ray-cubic Bezier intersection (supports optional normal sine wave)
 export function intersectRayBezier(rx, ry, rdx, rdy, b, minT, maxT) {
-  const box = clipRayAABB(rx, ry, rdx, rdy, b.minX, b.minY, b.maxX, b.maxY);
-  if (!box || box[1] < minT || box[0] > maxT) return null;
+  if (!clipRayAABB(rx, ry, rdx, rdy, b.minX, b.minY, b.maxX, b.maxY) || _clipT1 < minT || _clipT0 > maxT) return null;
   const nxP = -rdy, nyP = rdx;
 
   if (!b.waveAmp || b.waveAmp <= 0) {
@@ -617,23 +688,23 @@ export function intersectRayBezier(rx, ry, rdx, rdy, b, minT, maxT) {
     return { t: bestT, u: bestU, nx: n.x, ny: n.y };
   }
 
-  // Rippled Bezier: bracket u in [0, 1] by wave cycles and bisect exact crossings
+  // Rippled Bezier: zero-GC scalar stepping + bisection
   const cycles = b.waveOmega / (Math.PI * 2);
-  const steps = clamp(Math.ceil(cycles * 14), 24, 144);
-  const fn = (u) => {
-    const pt = evalBezierWavePt(b, u);
-    return (pt.x - rx) * nxP + (pt.y - ry) * nyP;
-  };
+  const steps = clamp(Math.ceil(cycles * 20), 32, 384);
   let bestT = maxT, bestU = -1;
-  let uPrev = 0, fPrev = fn(0);
+  let uPrev = 0;
+  evalBezWaveXY(b, 0);
+  let fPrev = (_bwx - rx) * nxP + (_bwy - ry) * nyP;
   for (let i = 1; i <= steps; i++) {
     const uCur = i / steps;
-    const fCur = fn(uCur);
+    evalBezWaveXY(b, uCur);
+    const fCur = (_bwx - rx) * nxP + (_bwy - ry) * nyP;
     if ((fPrev <= 0 && fCur >= 0) || (fPrev >= 0 && fCur <= 0)) {
       let lo = uPrev, hi = uCur, fLo = fPrev;
       for (let it = 0; it < 8; it++) {
         const mid = (lo + hi) * 0.5;
-        const fMid = fn(mid);
+        evalBezWaveXY(b, mid);
+        const fMid = (_bwx - rx) * nxP + (_bwy - ry) * nyP;
         if ((fLo <= 0 && fMid >= 0) || (fLo >= 0 && fMid <= 0)) {
           hi = mid;
         } else {
@@ -642,8 +713,8 @@ export function intersectRayBezier(rx, ry, rdx, rdy, b, minT, maxT) {
         }
       }
       const uHit = (lo + hi) * 0.5;
-      const pt = evalBezierWavePt(b, uHit);
-      const t = (pt.x - rx) * rdx + (pt.y - ry) * rdy;
+      evalBezWaveXY(b, uHit);
+      const t = (_bwx - rx) * rdx + (_bwy - ry) * rdy;
       if (t > minT && t < bestT) {
         bestT = t;
         bestU = uHit;
@@ -681,20 +752,25 @@ export function bezierHorizontalCrossings(px, py, b) {
     return count;
   }
   const cycles = b.waveOmega / (Math.PI * 2);
-  const steps = clamp(Math.ceil(cycles * 14), 24, 144);
-  let uPrev = 0, fPrev = evalBezierWavePt(b, 0).y - pyT;
+  const steps = clamp(Math.ceil(cycles * 20), 32, 384);
+  let uPrev = 0;
+  evalBezWaveXY(b, 0);
+  let fPrev = _bwy - pyT;
   for (let i = 1; i <= steps; i++) {
     const uCur = i / steps;
-    const fCur = evalBezierWavePt(b, uCur).y - pyT;
+    evalBezWaveXY(b, uCur);
+    const fCur = _bwy - pyT;
     if ((fPrev < 0 && fCur >= 0) || (fPrev >= 0 && fCur < 0)) {
       let lo = uPrev, hi = uCur, fLo = fPrev;
       for (let it = 0; it < 7; it++) {
         const mid = (lo + hi) * 0.5;
-        const fMid = evalBezierWavePt(b, mid).y - pyT;
+        evalBezWaveXY(b, mid);
+        const fMid = _bwy - pyT;
         if ((fLo < 0 && fMid >= 0) || (fLo >= 0 && fMid < 0)) hi = mid;
         else { lo = mid; fLo = fMid; }
       }
-      if (evalBezierWavePt(b, (lo + hi) * 0.5).x > px) count++;
+      evalBezWaveXY(b, (lo + hi) * 0.5);
+      if (_bwx > px) count++;
     }
     uPrev = uCur;
     fPrev = fCur;
@@ -702,11 +778,11 @@ export function bezierHorizontalCrossings(px, py, b) {
   return count;
 }
 
-// Exact equation-driven ray vs sine-wave segment: v(u) = A * sin(omega * u), u in [0, L]
+// Exact equation-driven ray vs sine-wave segment: v(u) = A * env(u) * sin(omega * u), u in [0, L]
 export function intersectRayWavySeg(rx, ry, rdx, rdy, s, minT, maxT) {
   const L = s.segLen;
-  const tx = (s.x1 - s.x0) / L;
-  const ty = (s.y1 - s.y0) / L;
+  const tx = s.tx !== undefined ? s.tx : (s.x1 - s.x0) / L;
+  const ty = s.ty !== undefined ? s.ty : (s.y1 - s.y0) / L;
   const nxB = s.xn, nyB = s.yn;
   const ox = rx - s.x0, oy = ry - s.y0;
   const u0 = ox * tx + oy * ty;
@@ -715,34 +791,35 @@ export function intersectRayWavySeg(rx, ry, rdx, rdy, s, minT, maxT) {
   const dv = rdx * nxB + rdy * nyB;
   const amp = s.waveAmp;
   const omega = s.waveOmega;
-  const box = clipRayAABB(u0, v0, du, dv, 0, -amp - 0.1, L, amp + 0.1);
-  if (!box) return null;
-  const tLo = Math.max(minT, box[0]);
-  const tHi = Math.min(maxT, box[1]);
+  const td = s.waveTaper || 0;
+  if (!clipRayAABB(u0, v0, du, dv, 0, -amp - 0.1, L, amp + 0.1)) return null;
+  const tLo = Math.max(minT, _clipT0);
+  const tHi = Math.min(maxT, _clipT1);
   if (tLo >= tHi) return null;
   const span = tHi - tLo;
-  const phaseStep = Math.abs(du) > 1e-5 ? (Math.PI * 0.42) / (omega * Math.abs(du)) : span;
-  const dt = Math.min(phaseStep, span / 8);
-  const steps = Math.max(8, Math.min(256, Math.ceil(span / Math.max(1e-4, dt))));
-  const g = (t) => (v0 + dv * t) - amp * Math.sin(omega * (u0 + du * t));
+  const absDu = du < 0 ? -du : du;
+  const phaseStep = absDu > 1e-5 ? (Math.PI * 0.32) / (omega * absDu) : span;
+  const dt = phaseStep < span * 0.125 ? phaseStep : span * 0.125;
+  const steps = Math.max(8, Math.min(512, Math.ceil(span / (dt > 1e-4 ? dt : 1e-4))));
 
-  let tPrev = tLo, gPrev = g(tLo);
+  let tPrev = tLo;
+  let gPrev = (v0 + dv * tLo) - evalWaveEdgeV(u0 + du * tLo, L, amp, omega, td);
   for (let i = 1; i <= steps; i++) {
     const tCur = tLo + (span * i) / steps;
-    const gCur = g(tCur);
+    const gCur = (v0 + dv * tCur) - evalWaveEdgeV(u0 + du * tCur, L, amp, omega, td);
     if ((gPrev <= 0 && gCur >= 0) || (gPrev >= 0 && gCur <= 0)) {
       let lo = tPrev, hi = tCur, gLo = gPrev;
       for (let it = 0; it < 8; it++) {
         const mid = (lo + hi) * 0.5;
-        const gMid = g(mid);
+        const gMid = (v0 + dv * mid) - evalWaveEdgeV(u0 + du * mid, L, amp, omega, td);
         if ((gLo <= 0 && gMid >= 0) || (gLo >= 0 && gMid <= 0)) hi = mid;
         else { lo = mid; gLo = gMid; }
       }
       const tHit = (lo + hi) * 0.5;
       const uh = u0 + du * tHit;
       if (tHit > minT && tHit < maxT && uh >= -1e-3 && uh <= L + 1e-3) {
-        const slope = amp * omega * Math.cos(omega * uh);
-        const inv = 1 / Math.hypot(slope, 1);
+        const slope = evalWaveEdgeSlope(uh < 0 ? 0 : uh > L ? L : uh, L, amp, omega, td);
+        const inv = 1 / Math.sqrt(slope * slope + 1);
         const lnx = -slope * inv, lny = inv;
         return {
           t: tHit,
@@ -760,8 +837,8 @@ export function intersectRayWavySeg(rx, ry, rdx, rdy, s, minT, maxT) {
 export function wavySegHorizontalCrossings(px, py, s) {
   const pyT = py + 1.2345e-4;
   const L = s.segLen;
-  const tx = (s.x1 - s.x0) / L;
-  const ty = (s.y1 - s.y0) / L;
+  const tx = s.tx !== undefined ? s.tx : (s.x1 - s.x0) / L;
+  const ty = s.ty !== undefined ? s.ty : (s.y1 - s.y0) / L;
   const nxB = s.xn, nyB = s.yn;
   const ox = px - s.x0, oy = pyT - s.y0;
   const u0 = ox * tx + oy * ty;
@@ -770,25 +847,26 @@ export function wavySegHorizontalCrossings(px, py, s) {
   const dv = nxB;
   const amp = s.waveAmp;
   const omega = s.waveOmega;
-  const box = clipRayAABB(u0, v0, du, dv, 0, -amp - 0.1, L, amp + 0.1);
-  if (!box || box[1] <= 0) return 0;
-  const tLo = Math.max(0, box[0]);
-  const tHi = box[1];
+  const td = s.waveTaper || 0;
+  if (!clipRayAABB(u0, v0, du, dv, 0, -amp - 0.1, L, amp + 0.1) || _clipT1 <= 0) return 0;
+  const tLo = _clipT0 > 0 ? _clipT0 : 0;
+  const tHi = _clipT1;
   const span = tHi - tLo;
   if (span <= 0) return 0;
-  const phaseStep = Math.abs(du) > 1e-5 ? (Math.PI * 0.4) / (omega * Math.abs(du)) : span;
-  const dt = Math.min(phaseStep, span / 8);
-  const steps = Math.max(8, Math.min(256, Math.ceil(span / Math.max(1e-4, dt))));
-  const g = (t) => (v0 + dv * t) - amp * Math.sin(omega * (u0 + du * t));
-  let count = 0, tPrev = tLo, gPrev = g(tLo);
+  const absDu = du < 0 ? -du : du;
+  const phaseStep = absDu > 1e-5 ? (Math.PI * 0.32) / (omega * absDu) : span;
+  const dt = phaseStep < span * 0.125 ? phaseStep : span * 0.125;
+  const steps = Math.max(8, Math.min(512, Math.ceil(span / (dt > 1e-4 ? dt : 1e-4))));
+  let count = 0, tPrev = tLo;
+  let gPrev = (v0 + dv * tLo) - evalWaveEdgeV(u0 + du * tLo, L, amp, omega, td);
   for (let i = 1; i <= steps; i++) {
     const tCur = tLo + (span * i) / steps;
-    const gCur = g(tCur);
+    const gCur = (v0 + dv * tCur) - evalWaveEdgeV(u0 + du * tCur, L, amp, omega, td);
     if ((gPrev < 0 && gCur >= 0) || (gPrev >= 0 && gCur < 0)) {
       let lo = tPrev, hi = tCur, gLo = gPrev;
       for (let it = 0; it < 7; it++) {
         const mid = (lo + hi) * 0.5;
-        const gMid = g(mid);
+        const gMid = (v0 + dv * mid) - evalWaveEdgeV(u0 + du * mid, L, amp, omega, td);
         if ((gLo < 0 && gMid >= 0) || (gLo >= 0 && gMid < 0)) hi = mid;
         else { lo = mid; gLo = gMid; }
       }
@@ -812,28 +890,28 @@ export function intersectRayWavyParabola(rx, ry, rdx, rdy, pm, minT, maxT) {
   const amp = pm.waveAmp, omega = pm.waveOmega;
   const vMin = Math.min(0, sag) - amp - 0.1;
   const vMax = Math.max(0, sag) + amp + 0.1;
-  const box = clipRayAABB(u0, v0, du, dv, -a, vMin, a, vMax);
-  if (!box) return null;
-  const tLo = Math.max(minT, box[0]);
-  const tHi = Math.min(maxT, box[1]);
+  if (!clipRayAABB(u0, v0, du, dv, -a, vMin, a, vMax)) return null;
+  const tLo = Math.max(minT, _clipT0);
+  const tHi = Math.min(maxT, _clipT1);
   if (tLo >= tHi) return null;
   const span = tHi - tLo;
-  const phaseStep = Math.abs(du) > 1e-5 ? (Math.PI * 0.42) / (omega * Math.abs(du)) : span;
+  const absDu = du < 0 ? -du : du;
+  const phaseStep = absDu > 1e-5 ? (Math.PI * 0.32) / (omega * absDu) : span;
   const dt = Math.min(phaseStep, span / 12);
-  const steps = Math.max(12, Math.min(256, Math.ceil(span / Math.max(1e-4, dt))));
-  const g = (t) => {
-    const u = u0 + du * t;
-    return (v0 + dv * t) - (sag - k * u * u + amp * Math.sin(omega * (u + a)));
-  };
-  let tPrev = tLo, gPrev = g(tLo);
+  const steps = Math.max(12, Math.min(512, Math.ceil(span / Math.max(1e-4, dt))));
+  const uStart = u0 + du * tLo;
+  let tPrev = tLo;
+  let gPrev = (v0 + dv * tLo) - (sag - k * uStart * uStart + amp * Math.sin(omega * (uStart + a)));
   for (let i = 1; i <= steps; i++) {
     const tCur = tLo + (span * i) / steps;
-    const gCur = g(tCur);
+    const uCur = u0 + du * tCur;
+    const gCur = (v0 + dv * tCur) - (sag - k * uCur * uCur + amp * Math.sin(omega * (uCur + a)));
     if ((gPrev <= 0 && gCur >= 0) || (gPrev >= 0 && gCur <= 0)) {
       let lo = tPrev, hi = tCur, gLo = gPrev;
       for (let it = 0; it < 8; it++) {
         const mid = (lo + hi) * 0.5;
-        const gMid = g(mid);
+        const uMid = u0 + du * mid;
+        const gMid = (v0 + dv * mid) - (sag - k * uMid * uMid + amp * Math.sin(omega * (uMid + a)));
         if ((gLo <= 0 && gMid >= 0) || (gLo >= 0 && gMid <= 0)) hi = mid;
         else { lo = mid; gLo = gMid; }
       }
@@ -897,11 +975,11 @@ export function intersectRayWavyCircle(rx, ry, rdx, rdy, c, minT, maxT) {
     return dist - (r0 + amp * Math.sin(cycles * Math.atan2(py, px)));
   };
 
-  const arcStep = (Math.PI * 0.35 * rMin) / Math.max(1, cycles);
+  const arcStep = (Math.PI * 0.28 * rMin) / Math.max(1, cycles);
   for (const [loI, hiI] of intervals) {
     if (loI >= hiI) continue;
     const span = hiI - loI;
-    const steps = Math.max(10, Math.min(128, Math.ceil(span / Math.max(0.5, arcStep))));
+    const steps = Math.max(12, Math.min(256, Math.ceil(span / Math.max(0.5, arcStep))));
     let tPrev = loI, fPrev = fn(loI);
     for (let i = 1; i <= steps; i++) {
       const tCur = loI + (span * i) / steps;
@@ -936,66 +1014,116 @@ export function intersectRayWavyCircle(rx, ry, rdx, rdy, c, minT, maxT) {
   return null;
 }
 
-// Exact wavy lens face x(y) and derivative x'(y) with zero displacement at y = ±a
-export function lensFaceXAndSlope(l, isFront, y) {
-  const amp = l.waveAmp || 0;
-  const omega = l.waveOmega || 0;
-  const wOff = amp > 0 ? (isFront ? -amp : amp) * Math.sin(omega * (y + l.a)) : 0;
-  const wSlope = amp > 0 ? (isFront ? -amp : amp) * omega * Math.cos(omega * (y + l.a)) : 0;
+// Exact wavy lens face x(y) and derivative x'(y) with thickness-aware C1 taper
+// so thin lenses never fold their front and back faces across each other near the rim.
+function lensBaseFaceXAndSlope(l, isFront, y) {
   const isFlat = isFront ? l.frontFlat : l.backFlat;
   if (isFlat) {
     const bx = l.flat ? (isFront ? l.frontX : l.backX) : (l.convex ? 0 : l.backX);
-    return { x: bx + wOff, dxdy: wSlope };
+    return { x: bx, dxdy: 0 };
   }
   const scx = isFront ? l.frontCx : l.backCx;
   const s = Math.sqrt(Math.max(1e-6, l.R * l.R - y * y));
   const sign = isFront ? (l.convex ? -1 : 1) : (l.convex ? 1 : -1);
-  return { x: scx + sign * s + wOff, dxdy: (-sign * y) / s + wSlope };
+  return { x: scx + sign * s, dxdy: (-sign * y) / s };
+}
+
+export function lensFaceXAndSlope(l, isFront, y) {
+  const base = lensBaseFaceXAndSlope(l, isFront, y);
+  const amp = l.waveAmp || 0;
+  if (amp <= 0) return base;
+  const omega = l.waveOmega || 0;
+  const other = lensBaseFaceXAndSlope(l, !isFront, y);
+  const thick = isFront ? (other.x - base.x) : (base.x - other.x);
+  const dThick = isFront ? (other.dxdy - base.dxdy) : (base.dxdy - other.dxdy);
+  const thresh = Math.max(1e-4, amp * 2.5);
+  const s = clamp(thick / thresh, 0, 1);
+  const env = s * s * (3 - 2 * s);
+  const dEnv = s > 0 && s < 1 ? (6 * s * (1 - s) * dThick) / thresh : 0;
+  const phase = omega * (y + l.a);
+  const sn = Math.sin(phase);
+  const cs = Math.cos(phase);
+  const wSign = isFront ? -1 : 1;
+  return {
+    x: base.x + wSign * amp * env * sn,
+    dxdy: base.dxdy + wSign * amp * (dEnv * sn + env * omega * cs),
+  };
+}
+
+// Zero-allocation scalar lens face position x(y) with thickness-aware C1 taper
+function lensBaseFaceX(l, isFront, y) {
+  if (isFront ? l.frontFlat : l.backFlat) {
+    return l.flat ? (isFront ? l.frontX : l.backX) : (l.convex ? 0 : l.backX);
+  }
+  const scx = isFront ? l.frontCx : l.backCx;
+  const R2 = l.R2 !== undefined ? l.R2 : l.R * l.R;
+  const d2 = R2 - y * y;
+  const s = Math.sqrt(d2 > 1e-6 ? d2 : 1e-6);
+  return scx + (isFront ? (l.convex ? -s : s) : (l.convex ? s : -s));
+}
+
+function lensFaceX(l, isFront, y) {
+  const bx = lensBaseFaceX(l, isFront, y);
+  const amp = l.waveAmp || 0;
+  if (amp <= 0) return bx;
+  const ox = lensBaseFaceX(l, !isFront, y);
+  const thick = isFront ? (ox - bx) : (bx - ox);
+  const invThresh = l.invWaveThresh !== undefined ? l.invWaveThresh : 1 / Math.max(1e-4, amp * 2.5);
+  let s = thick * invThresh;
+  if (s <= 0) return bx;
+  if (s > 1) s = 1;
+  const env = s * s * (3 - 2 * s);
+  const sn = Math.sin(l.waveOmega * (y + l.a));
+  return bx + (isFront ? -1 : 1) * amp * env * sn;
 }
 
 export function intersectRayWavyLens(rx, ry, rdx, rdy, l, minT, maxT) {
-  const lox = (rx - l.cx) * l.cos + (ry - l.cy) * l.sin;
-  const loy = -(rx - l.cx) * l.sin + (ry - l.cy) * l.cos;
+  const oxW = rx - l.cx, oyW = ry - l.cy;
+  const lox = oxW * l.cos + oyW * l.sin;
+  const loy = -oxW * l.sin + oyW * l.cos;
   const ldx = rdx * l.cos + rdy * l.sin;
   const ldy = -rdx * l.sin + rdy * l.cos;
   const a = l.a;
   const amp = l.waveAmp;
   const omega = l.waveOmega;
-  const xMin = l.flat ? l.frontX : l.convex ? (l.frontCx - l.R) : -(l.frontRimX ?? l.rimX);
-  const xMax = l.flat ? l.backX : l.convex ? (l.isPlano ? 0 : l.backCx + l.R) : (l.isPlano ? l.backX : l.rimX);
-  const box = clipRayAABB(lox, loy, ldx, ldy, xMin - amp - 0.1, -a, xMax + amp + 0.1, a);
-  if (!box) return null;
-  const tLo = Math.max(minT, box[0]);
-  const tHi = Math.min(maxT, box[1]);
+  const xMin = l.xMin !== undefined ? l.xMin : (l.flat ? l.frontX : l.convex ? (l.frontCx - l.R) : -(l.frontRimX ?? l.rimX));
+  const xMax = l.xMax !== undefined ? l.xMax : (l.flat ? l.backX : l.convex ? (l.isPlano ? 0 : l.backCx + l.R) : (l.isPlano ? l.backX : l.rimX));
+  if (!clipRayAABB(lox, loy, ldx, ldy, xMin - amp - 0.1, -a, xMax + amp + 0.1, a)) return null;
+  const tLo = Math.max(minT, _clipT0);
+  const tHi = Math.min(maxT, _clipT1);
   if (tLo >= tHi) return null;
   const span = tHi - tLo;
-  const phaseStep = Math.abs(ldy) > 1e-5 ? (Math.PI * 0.42) / (omega * Math.abs(ldy)) : span;
-  const dt = Math.min(phaseStep, span / 10);
-  const steps = Math.max(10, Math.min(200, Math.ceil(span / Math.max(1e-4, dt))));
+  const absLdy = ldy < 0 ? -ldy : ldy;
+  const phaseStep = absLdy > 1e-5 ? (Math.PI * 0.32) / (omega * absLdy) : span;
+  const dt = Math.min(phaseStep, span * 0.1);
+  const steps = Math.max(10, Math.min(512, Math.ceil(span / (dt > 1e-4 ? dt : 1e-4))));
 
   let bestT = maxT, bestNX = 0, bestNY = 1, found = false;
   for (let sf = 0; sf < 2; sf++) {
     const isFront = sf === 0;
-    const fn = (t) => (lox + ldx * t) - lensFaceXAndSlope(l, isFront, clamp(loy + ldy * t, -a, a)).x;
-    let tPrev = tLo, fPrev = fn(tLo);
+    const y0 = loy + ldy * tLo;
+    let tPrev = tLo;
+    let fPrev = (lox + ldx * tLo) - lensFaceX(l, isFront, y0 < -a ? -a : y0 > a ? a : y0);
     for (let i = 1; i <= steps; i++) {
       const tCur = tLo + (span * i) / steps;
-      const fCur = fn(tCur);
+      const yc = loy + ldy * tCur;
+      const fCur = (lox + ldx * tCur) - lensFaceX(l, isFront, yc < -a ? -a : yc > a ? a : yc);
       if ((fPrev <= 0 && fCur >= 0) || (fPrev >= 0 && fCur <= 0)) {
         let lo = tPrev, hi = tCur, fLo = fPrev;
         for (let it = 0; it < 8; it++) {
           const mid = (lo + hi) * 0.5;
-          const fMid = fn(mid);
+          const ym = loy + ldy * mid;
+          const fMid = (lox + ldx * mid) - lensFaceX(l, isFront, ym < -a ? -a : ym > a ? a : ym);
           if ((fLo <= 0 && fMid >= 0) || (fLo >= 0 && fMid <= 0)) hi = mid;
           else { lo = mid; fLo = fMid; }
         }
         const tHit = (lo + hi) * 0.5;
         const hy = loy + ldy * tHit;
         if (tHit > minT && tHit < bestT && hy >= -a - 1e-3 && hy <= a + 1e-3) {
-          const { dxdy } = lensFaceXAndSlope(l, isFront, clamp(hy, -a, a));
+          const { dxdy } = lensFaceXAndSlope(l, isFront, hy < -a ? -a : hy > a ? a : hy);
           const lnx = isFront ? -1 : 1;
           const lny = isFront ? dxdy : -dxdy;
-          const inv = 1 / Math.hypot(lnx, lny);
+          const inv = 1 / Math.sqrt(lnx * lnx + lny * lny);
           const nxL = lnx * inv, nyL = lny * inv;
           bestT = tHit;
           bestNX = nxL * l.cos - nyL * l.sin;
@@ -1027,7 +1155,7 @@ export function intersectRayWavyLens(rx, ry, rdx, rdy, l, minT, maxT) {
   return found ? { t: bestT, nx: bestNX, ny: bestNY } : null;
 }
 
-export function lensWavyPoints(l, arcSteps = 48) {
+export function lensWavyPoints(l, arcSteps = 48, maxSegs = 2400) {
   const dx = l.x1 - l.x0, dy = l.y1 - l.y0;
   const L = Math.hypot(dx, dy);
   if (L <= 0.5) return null;
@@ -1041,7 +1169,7 @@ export function lensWavyPoints(l, arcSteps = 48) {
   const isPlano = l.shape === 'plano';
   const convex = f >= 0;
   const flat = tt < 0.5;
-  const rFreq = clamp(l.rippleFreq ?? 6, 0.5, 24);
+  const rFreq = clamp(l.rippleFreq ?? 6, 0.01, 25);
   const safeMax = Math.min(RIPPLE_MAX_WORLD_AMP, Math.max(2, Math.min(a * 0.18, Math.max(tt * 0.45, 5))));
   const amp = rippleWorldAmp(rAmp, safeMax);
   const cycles = Math.max(1, Math.round((2 * a * rFreq) / 100));
@@ -1057,7 +1185,7 @@ export function lensWavyPoints(l, arcSteps = 48) {
     tmp.R = Math.abs(cxF + ct / 2);
     tmp.frontCx = cxF; tmp.backCx = -cxF; tmp.backX = ct * 0.5;
   }
-  const steps = Math.max(arcSteps, cycles * 12);
+  const steps = clamp(Math.max(arcSteps, cycles * RIPPLE_SAMPLES_PER_CYCLE), arcSteps, Math.max(arcSteps, maxSegs));
   const toW = (lx, ly) => ({ x: cx + lx * cs - ly * sn, y: cy + lx * sn + ly * cs });
   const pts = [];
   for (let i = 0; i <= steps; i++) {
@@ -1071,7 +1199,7 @@ export function lensWavyPoints(l, arcSteps = 48) {
   return pts;
 }
 
-export function segmentWavyPoints(s, maxSegs = 160) {
+export function segmentWavyPoints(s, maxSegs = 2400) {
   if (!s || s.grating || s.sensor || (s.rippleAmp ?? 0) <= 0.005) {
     return [{ x: s.x0, y: s.y0 }, { x: s.x1, y: s.y1 }];
   }
@@ -1080,10 +1208,10 @@ export function segmentWavyPoints(s, maxSegs = 160) {
   if (L < 0.5) return [{ x: s.x0, y: s.y0 }, { x: s.x1, y: s.y1 }];
   const tx = dx / L, ty = dy / L, nx = -ty, ny = tx;
   const amp = Math.min(rippleWorldAmp(s.rippleAmp), L * 0.18);
-  const freq = clamp(s.rippleFreq ?? 6, 0.5, 24);
+  const freq = clamp(s.rippleFreq ?? 6, 0.01, 25);
   const omega = freq * RIPPLE_TWO_PI_OVER_100;
   const cycles = (L * freq) / 100;
-  const steps = clamp(Math.ceil(cycles * 12), 24, Math.max(24, maxSegs));
+  const steps = clamp(Math.ceil(cycles * RIPPLE_SAMPLES_PER_CYCLE), 24, Math.max(24, maxSegs));
   const pts = new Array(steps + 1);
   for (let i = 0; i <= steps; i++) {
     const u = (L * i) / steps;
@@ -1093,7 +1221,7 @@ export function segmentWavyPoints(s, maxSegs = 160) {
   return pts;
 }
 
-export function mirrorWavyPoints(m, steps = 64, maxSegs = 160) {
+export function mirrorWavyPoints(m, steps = 64, maxSegs = 2400) {
   const dx = m.x1 - m.x0, dy = m.y1 - m.y0;
   const L = Math.hypot(dx, dy);
   if (L < 1) return null;
@@ -1104,10 +1232,10 @@ export function mirrorWavyPoints(m, steps = 64, maxSegs = 160) {
   const sag = clamp((m.f ?? 600) / 2500, -1, 1) * a * 0.65;
   const k = sag / (a * a);
   const amp = Math.min(rippleWorldAmp(m.rippleAmp), L * 0.18);
-  const freq = clamp(m.rippleFreq ?? 6, 0.5, 24);
+  const freq = clamp(m.rippleFreq ?? 6, 0.01, 25);
   const omega = freq * RIPPLE_TWO_PI_OVER_100;
   const cycles = (L * freq) / 100;
-  const n = clamp(Math.max(steps, Math.ceil(cycles * 12)), 24, Math.max(24, maxSegs));
+  const n = clamp(Math.max(steps, Math.ceil(cycles * RIPPLE_SAMPLES_PER_CYCLE)), 24, Math.max(24, maxSegs));
   const pts = new Array(n + 1);
   for (let i = 0; i <= n; i++) {
     const u = -a + (2 * a * i) / n;
@@ -1117,14 +1245,15 @@ export function mirrorWavyPoints(m, steps = 64, maxSegs = 160) {
   return pts;
 }
 
-export function prismWavyPoints(p, maxSegs = 180) {
+export function prismWavyPoints(p, maxSegs = 3600) {
   const v = prismVertices(p);
   if (!v || (p.rippleAmp ?? 0) <= 0.005) return v;
   const side = Math.hypot(p.x1 - p.x0, p.y1 - p.y0);
   const amp = Math.min(rippleWorldAmp(p.rippleAmp, Math.min(RIPPLE_MAX_WORLD_AMP, Math.max(2, side * 0.14))), side * 0.14);
-  const freq = clamp(p.rippleFreq ?? 6, 0.5, 24);
+  const freq = clamp(p.rippleFreq ?? 6, 0.01, 25);
   const cx = (v[0].x + v[1].x + v[2].x) / 3;
   const cy = (v[0].y + v[1].y + v[2].y) / 3;
+  const perEdgeMax = Math.max(64, Math.floor(maxSegs / 3));
   const pts = [];
   for (let i = 0; i < 3; i++) {
     const a = v[i], b = v[(i + 1) % 3];
@@ -1135,10 +1264,11 @@ export function prismWavyPoints(p, maxSegs = 180) {
     if (nx * (mx - cx) + ny * (my - cy) < 0) { nx = -nx; ny = -ny; }
     const cycles = Math.max(1, Math.round((len * freq) / 100));
     const omega = (Math.PI * 2 * cycles) / len;
-    const steps = clamp(Math.ceil(cycles * 12), 16, Math.max(24, Math.floor(maxSegs / 3)));
+    const td = waveTaperDist(amp, len);
+    const steps = clamp(Math.ceil(cycles * RIPPLE_SAMPLES_PER_CYCLE), 24, perEdgeMax);
     for (let s = 0; s < steps; s++) {
       const u = (len * s) / steps;
-      const w = amp * Math.sin(omega * u);
+      const w = evalWaveEdgeV(u, len, amp, omega, td);
       pts.push({ x: a.x + (dx / len) * u + nx * w, y: a.y + (dy / len) * u + ny * w });
     }
   }
@@ -1146,12 +1276,12 @@ export function prismWavyPoints(p, maxSegs = 180) {
 }
 
 // Compute exact Bezier & straight span display data (matches equation raytracing exactly)
-export function shapeWavyData(sh, maxSegs = 220) {
+export function shapeWavyData(sh, maxSegs = 2400) {
   const nodes = sh && Array.isArray(sh.nodes) ? sh.nodes : [];
   if (nodes.length < 2) return { poly: [], segments: [], isClosed: false };
   const rAmp = clamp(sh.rippleAmp ?? 0, 0, 1);
   if (rAmp <= 0.005) return compileShapeSegments(sh, 36);
-  const rFreq = clamp(sh.rippleFreq ?? 6, 0.5, 24);
+  const rFreq = clamp(sh.rippleFreq ?? 6, 0.01, 25);
   const base = compileShapeSegments(sh, 36);
   const windSign = base.isClosed && polySignedArea(base.poly) > 0 ? -1 : 1;
   const amp = rippleWorldAmp(rAmp);
@@ -1167,7 +1297,7 @@ export function shapeWavyData(sh, maxSegs = 220) {
       const cycles = Math.max(1, Math.round((len * rFreq) / 100));
       const omega = (Math.PI * 2 * cycles) / len;
       const eAmp = Math.min(amp, len * 0.16);
-      const steps = clamp(Math.ceil(cycles * 12), 12, Math.max(24, maxSegs));
+      const steps = clamp(Math.ceil(cycles * RIPPLE_SAMPLES_PER_CYCLE), 24, Math.max(24, maxSegs));
       for (let s = 0; s < steps; s++) {
         const u = (len * s) / steps;
         const w = eAmp * Math.sin(omega * u);
@@ -1181,7 +1311,7 @@ export function shapeWavyData(sh, maxSegs = 220) {
       const omega = Math.PI * 2 * cycles;
       const eAmp = Math.min(amp, approxLen * 0.16);
       const bez = { p0x: a.x, p0y: a.y, p1x: c1x, p1y: c1y, p2x: c2x, p2y: c2y, p3x: b.x, p3y: b.y, windSign, waveAmp: eAmp, waveOmega: omega };
-      const steps = clamp(Math.ceil(cycles * 12), 20, Math.max(32, maxSegs));
+      const steps = clamp(Math.ceil(cycles * RIPPLE_SAMPLES_PER_CYCLE), 32, Math.max(32, maxSegs));
       for (let s = 0; s < steps; s++) poly.push(evalBezierWavePt(bez, s / steps));
     }
   }
@@ -1242,7 +1372,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     const t = clamp(s.transmissive ?? 0, 0, 1);
     const col = s.color || [1, 1, 1];
     const rAmp = clamp(s.rippleAmp ?? 0, 0, 1);
-    const rFreq = clamp(s.rippleFreq ?? 6, 0.5, 24);
+    const rFreq = clamp(s.rippleFreq ?? 6, 0.01, 25);
     const isWave = !s.grating && !s.sensor && rAmp > 0.005;
     segments.push({
       x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1,
@@ -1272,7 +1402,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     const t = clamp(m.transmissive ?? 0, 0, 1);
     const col = m.color || [1, 1, 1];
     const rAmp = clamp(m.rippleAmp ?? 0, 0, 1);
-    const rFreq = clamp(m.rippleFreq ?? 6, 0.5, 24);
+    const rFreq = clamp(m.rippleFreq ?? 6, 0.01, 25);
     const tx = dx / L;
     const ty = dy / L;
     const nx = -ty;
@@ -1305,7 +1435,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     const ior = clamp(p.ior ?? 1.62, 1.0, 2.5);
     const pid = prisms.length;
     const rAmp = clamp(p.rippleAmp ?? 0, 0, 1);
-    const rFreq = clamp(p.rippleFreq ?? 6, 0.5, 24);
+    const rFreq = clamp(p.rippleFreq ?? 6, 0.01, 25);
     const side = Math.hypot(p.x1 - p.x0, p.y1 - p.y0);
     const baseAmp = rAmp > 0.005 ? Math.min(rippleWorldAmp(rAmp, Math.min(RIPPLE_MAX_WORLD_AMP, Math.max(2, side * 0.14))), side * 0.14) : 0;
     prisms.push({ verts, ior, d1: d, r2: d + r, t3: d + r + t, cr: col[0], cg: col[1], cb: col[2], srcId: p.id });
@@ -1334,6 +1464,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
         srcId: p.id,
         waveAmp: baseAmp,
         waveOmega: baseAmp > 0 ? (Math.PI * 2 * cycles) / len : 0,
+        waveTaper: baseAmp > 0 ? waveTaperDist(baseAmp, len) : 0,
         segLen: len,
       });
     }
@@ -1367,7 +1498,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     const nodes = sh && Array.isArray(sh.nodes) ? sh.nodes : [];
     if (nodes.length < 2) continue;
     const canClose = !!sh.closed && (nodes.length >= 3 || (nodes.length === 2 && (spanHasCurve(nodes[0], nodes[1]) || spanHasCurve(nodes[1], nodes[0]))));
-    const baseCompiled = compileShapeSegments(sh, 16);
+    const baseCompiled = compileShapeSegments(sh, 36);
     if (!baseCompiled.poly || baseCompiled.poly.length < 2) continue;
     const isClosed = canClose && baseCompiled.poly.length >= 3;
     const windSign = isClosed && polySignedArea(baseCompiled.poly) > 0 ? -1 : 1;
@@ -1377,7 +1508,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     const col = sh.color || [1, 1, 1];
     const ior = clamp(sh.ior ?? 1.517, 1.0, 2.5);
     const rAmp = clamp(sh.rippleAmp ?? 0, 0, 1);
-    const rFreq = clamp(sh.rippleFreq ?? 6, 0.5, 24);
+    const rFreq = clamp(sh.rippleFreq ?? 6, 0.01, 25);
     const amp = rAmp > 0.005 ? rippleWorldAmp(rAmp) : 0;
     const bodyId = isClosed ? prisms.length : -1;
     if (isClosed) {
@@ -1450,7 +1581,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     const convex = f >= 0;
     const flat = tt < 0.5;
     const rAmp = clamp(l.rippleAmp ?? 0, 0, 1);
-    const rFreq = clamp(l.rippleFreq ?? 6, 0.5, 24);
+    const rFreq = clamp(l.rippleFreq ?? 6, 0.01, 25);
     const safeMax = Math.min(RIPPLE_MAX_WORLD_AMP, Math.max(2, Math.min(a * 0.18, Math.max(tt * 0.45, 5))));
     const waveAmp = rAmp > 0.005 ? rippleWorldAmp(rAmp, safeMax) : 0;
     const waveCycles = waveAmp > 0 ? Math.max(1, Math.round((2 * a * rFreq) / 100)) : 0;
@@ -1511,7 +1642,7 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     const col = c.color || [1, 1, 1];
     const ior = clamp(c.ior ?? 1.5, 1.0, 2.5);
     const rAmp = clamp(c.rippleAmp ?? 0, 0, 1);
-    const rFreq = clamp(c.rippleFreq ?? 6, 0.5, 24);
+    const rFreq = clamp(c.rippleFreq ?? 6, 0.01, 25);
     const waveAmp = rAmp > 0.005 ? Math.min(rippleWorldAmp(rAmp), r * 0.35) : 0;
     const waveCycles = waveAmp > 0 ? Math.max(1, Math.round((Math.PI * 2 * r * rFreq) / 100)) : 0;
     circles.push({
@@ -1525,6 +1656,30 @@ export function compileScenePrimitives(scene, width, height, bounds = null) {
     });
   }
 
+  // Precompute hot-loop segment deltas/tangents and lens local X bounds once per compile
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    const sdx = s.x1 - s.x0;
+    const sdy = s.y1 - s.y0;
+    s.sdx = sdx;
+    s.sdy = sdy;
+    const inv = s.segLen > 1e-9 ? 1 / s.segLen : 0;
+    s.tx = sdx * inv;
+    s.ty = sdy * inv;
+  }
+  for (let i = 0; i < lenses.length; i++) {
+    const l = lenses[i];
+    l.R2 = l.R * l.R;
+    l.invR = l.R > 0 ? 1 / l.R : 0;
+    l.invWaveThresh = l.waveAmp > 0 ? 1 / Math.max(1e-4, l.waveAmp * 2.5) : 0;
+    l.xMin = l.flat ? l.frontX : l.convex ? (l.frontCx - l.R) : -(l.frontRimX ?? l.rimX);
+    l.xMax = l.flat ? l.backX : l.convex ? (l.isPlano ? 0 : l.backCx + l.R) : (l.isPlano ? l.backX : l.rimX);
+  }
+  for (let i = 0; i < circles.length; i++) {
+    const c = circles[i];
+    c.invR = c.r > 0 ? 1 / c.r : 0;
+  }
+
   return { segments, lenses, circles, prisms, parabolas, beziers };
 }
 
@@ -1533,8 +1688,8 @@ export function pointInLens(px, py, lens) {
   const loy = -(px - lens.cx) * lens.sin + (py - lens.cy) * lens.cos;
   if (Math.abs(loy) > lens.a) return false;
   if (lens.waveAmp > 0) {
-    const xf = lensFaceXAndSlope(lens, true, loy).x;
-    const xb = lensFaceXAndSlope(lens, false, loy).x;
+    const xf = lensFaceX(lens, true, loy);
+    const xb = lensFaceX(lens, false, loy);
     return lox > xf && lox < xb;
   }
   if (lens.flat) {
@@ -1712,7 +1867,7 @@ export function traceInspectorRays(scene, width, height, rayCount = 16, bounds =
           currentMedium,
           lastSeg, lastParabola, lastBezier,
           insideLens, insideCircle, lastBodyId,
-          bouncesLeft: 14,
+          bouncesLeft: clamp(Math.round(scene.maxBounces ?? 64), 8, 128),
           order: null,
           weight: 1,
           pts: [{ x: rx, y: ry }],
@@ -2358,7 +2513,8 @@ export function traceSingleProbeRay(scene, width, height, bounds = null) {
   const pts = [{ x: rx, y: ry }];
   const hits = [];
 
-  for (let b = 0; b < 24; b++) {
+  const maxBounces = clamp(Math.round(scene.maxBounces ?? 64), 8, 128);
+  for (let b = 0; b < maxBounces; b++) {
     let bestT = 1e30, bestType = null, bestObj = null, nx = 0, ny = 0, isEntry = true;
     for (const s of segments) {
       if (s.waveAmp > 0) {

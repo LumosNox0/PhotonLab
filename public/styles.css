@@ -1,5 +1,5 @@
 /* Photon Lab — Clean Topbar + Smooth Slide-and-Fade Docked Sidebar Stylesheet
-   Preserves all 6 themes & 3 UI density modes with crisp hairline precision. */
+   Preserves all 5 themes & 3 UI density modes with crisp hairline precision. */
 
 @font-face {
   font-family: 'Roboto';
@@ -61,12 +61,6 @@ body.theme-dark {
   --bg-hover: rgba(255,255,255,0.09); --text: rgba(248,245,235,0.92); --text-dim: rgba(235,230,215,0.6);
   --text-faint: rgba(235,230,215,0.4); --border: #2f2f34; --accent: #e0a050; --accent-text: #0b0b0c;
   --slider-fill: rgba(224,160,80,0.42);
-}
-body.theme-light {
-  --bg: #e7e8ef; --bg-sidebar: #f3f4f8; --bg-surface: rgba(255,255,255,0.88); --bg-input: #ffffff;
-  --bg-hover: rgba(48,80,192,0.1); --text: rgba(20,24,42,0.92); --text-dim: rgba(40,46,72,0.72);
-  --text-faint: rgba(40,46,72,0.48); --border: #cfd2df; --accent: #3050c0; --accent-text: #ffffff;
-  --slider-fill: rgba(48,80,192,0.26);
 }
 body.theme-sunset {
   --bg: #170b08; --bg-sidebar: #20120e; --bg-surface: rgba(45,24,18,0.72); --bg-input: #2b1812;
@@ -932,11 +926,19 @@ input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; margin: 0
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   font-size: 10px;
-  pointer-events: none;
-  transition: color 0.14s ease;
+  pointer-events: auto;
+  cursor: text;
+  padding: 1px 4px;
+  margin-right: -4px;
+  border-radius: 3px;
+  transition: color 0.14s ease, background 0.14s ease;
 }
 .slider-box:hover { border-color: color-mix(in srgb, var(--accent) 75%, var(--border)); }
 .slider-box:hover .s-val { color: var(--text); }
+.slider-box .s-val:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
 .slider-box.dragging { border-color: var(--accent); }
 .slider-box.editing { padding: 0; cursor: text; border-color: var(--accent); }
 .slider-inline-input {
